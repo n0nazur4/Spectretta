@@ -1752,9 +1752,20 @@
     const stuckClaim = new Map();
     for (const c of d.giftClaims || []) {
       const stuck = c.kind === 'stuck';
-      const win = stuck ? quotaWindowRows(d, c.providerId).find((x) => (x.key || x.group || '') === (c.windowKey || '')) : null;
+      const wins = stuck ? quotaWindowRows(d, c.providerId) : [];
+      const win = wins.find((x) => (x.key || x.group || '') === (c.windowKey || ''));
       // 出路文案在才合并进常规额度行；升级前的旧登记没有文案，提示行留着，别把出路吞掉。
-      if (win && c.advice) { stuckClaim.set(c.providerId + '|' + (win.key || win.group || ''), c); continue; }
+      if (win && c.advice) {
+        // 同一个组窗口可能有多行（gemini 官方模型窗口）：已读入口只挂该组 usedPercent 最高的那一行，
+        // 其余同组行只留出路文案，免得点了没用完的行也停掉提醒、还多一个 Tab 停靠点。
+        let idx = -1;
+        for (let i = 0; i < wins.length; i++) {
+          if ((wins[i].key || wins[i].group || '') !== (c.windowKey || '')) continue;
+          if (idx < 0 || (Number(wins[i].usedPercent) || 0) > (Number(wins[idx].usedPercent) || 0)) idx = i;
+        }
+        stuckClaim.set(c.providerId + '|' + (win.key || win.group || ''), { claim: c, idx });
+        continue;
+      }
       const val = stuck
         ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || (win && win.resetsAtLabel) || '重置') : '点击知道了')
         : (Number.isFinite(c.remaining) ? '剩 ' + c.remaining.toLocaleString() + ' · ' : '') + (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后过期' : '点击领取');
@@ -1795,10 +1806,12 @@
           // usedPercent 是「已用」口径，裸百分比会被读成「剩余」，因此补前缀。
           const percent = geminiOfficial ? `剩 ${Math.round(100 - w.usedPercent)}%` : `已用 ${Math.round(w.usedPercent)}%`;
           // 出路提示合并进来的这行自己就是「标记已读」入口：点一下停止提醒，键盘 Enter/Space 同价。
-          const claim = stuckClaim.get(p.id + '|' + (w.key || w.group || ''));
-          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', percent, w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : '', claim && claim.advice].filter(Boolean).join(' · ');
-          const rowAttrs = claim ? { 'data-claim': claim.key, title: tip + ' · 点一下标记已读，停止提醒', role: 'button', tabindex: '0' } : {};
-          rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: claim ? {} : (tip ? { title: tip } : {}), html: percent + ` <span class="k">${rem}${reset}</span>` }, rowAttrs));
+          const entry = stuckClaim.get(p.id + '|' + (w.key || w.group || ''));
+          // 同组多行时只有 usedPercent 最高的那一行是「标记已读」入口，其余同组行只留出路文案。
+          const claim = entry && entry.idx === i ? entry.claim : null;
+          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', percent, w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : '', entry && entry.claim.advice].filter(Boolean).join(' · ');
+          const rowAttrs = claim ? { 'data-claim': claim.key, title: tip + ' · 点一下标记已读，停止提醒', role: 'button', tabindex: '0' } : (entry ? { title: tip } : {});
+          rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: entry ? {} : (tip ? { title: tip } : {}), html: percent + ` <span class="k">${rem}${reset}</span>` }, rowAttrs));
         }
       }
       // 快照只是变旧时给出截至时间；刷新失败（无数据或带错误）仍显示失败并沿用最近值。

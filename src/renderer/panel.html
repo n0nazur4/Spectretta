@@ -50,6 +50,8 @@ html, body { margin: 0; background: transparent; font-family: var(--font-sans); 
 .info .v.hot { color: var(--panel-hot-ink); }
 /* 送额度待领取 / 额度卡住：整行可点，暖色但文字保持可读 */
 .info .row.claim { cursor: pointer; background: var(--panel-claim-soft); border: 1px solid color-mix(in srgb, var(--color-warn) 24%, transparent); }
+/* 合并进常规额度行的已读入口没有 .claim 外观：只补鼠标手型，颜色/边框/动效一概不动 */
+.info .row[data-claim] { cursor: pointer; }
 .info .row.claim:hover { background: color-mix(in srgb, var(--color-warn) 26%, var(--color-surface)); border-color: color-mix(in srgb, var(--color-warn) 42%, transparent); }
 .info .row.claim:active { background: color-mix(in srgb, var(--color-warn) 34%, var(--color-surface)); }
 .info .row.claim .v { color: var(--panel-claim-ink); white-space: normal; text-align: right; line-height: 1.35; }
