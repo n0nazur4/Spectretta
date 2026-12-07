@@ -811,13 +811,15 @@ function pushData() {
     || (typeof recent !== 'undefined' && recent && recent.label) || '';
   // 已禁用 provider 的旧快照/通知不再下发给任何窗口（state.json 里残留也不渲染）。
   const enabledIds = new Set(sources.map((source) => source.id));
+  // 额度行只认工具还活着的源；赠送提示跟着同一口径，避免面板上出现没有对应行的提示。
+  const quotaIds = sources.filter(toolBoundProviderAlive).map((p) => p.id);
   const visibleNotifications = state.data.notifications.filter((n) => !n.providerId || enabledIds.has(n.providerId));
   const payload = {
     snapshots: Object.fromEntries(Object.entries(state.data.snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
-    usageRates, quotaProviderIds: sources.filter(toolBoundProviderAlive).map((p) => p.id), quotaRoute,
+    usageRates, quotaProviderIds: quotaIds, quotaRoute,
     portrait,
-    giftClaims: (state.data.giftClaims || []).filter((c) => !c.claimed && !c.resolved && (!c.providerId || enabledIds.has(c.providerId))),
+    giftClaims: (state.data.giftClaims || []).filter((c) => !c.claimed && !c.resolved && (!c.providerId || quotaIds.includes(c.providerId))),
     snapAvailable: winsnap.available(), refreshing, launchLabel: (launcher.resolve(launchTarget, launchCfg()) || {}).label || null,
     colors: (allCharacters().find((c) => c.id === character) || CHARACTERS[0]).colors, why: whyCharacter(), activeProviders: activeProviderIds(),
     providerFamilies, providerFamilyById, currentModelLabel, harnessKinds, currentHarness,

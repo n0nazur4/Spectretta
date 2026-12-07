@@ -3744,10 +3744,16 @@ test('quota rows drop providers whose tool was deleted (quotaProviderIds) while 
   assert.deepEqual(payload.quotaProviderIds, [], '工具被删掉的额度源不占额度行');
   assert.deepEqual(payload.config.providers.map((p) => p.id), ['qoder'], 'config.providers 保留原条目，设置页仍可管理');
 
+  // 赠送提示跟着同一口径：没有额度行的源，面板上也不该留下悬空的提示行
+  ctx.state.data.giftClaims = [{ key: 'c1', providerId: 'qoder', claimed: false, resolved: false }];
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).giftClaims, [], '额度行没有的源，赠送提示也不下发');
+
   // 工具条目还在 → 额度源照旧占行
   ctx.config.data.agents = [{ id: 'qoder' }];
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(sent.at(-1).quotaProviderIds, ['qoder'], '工具条目还在时额度源照旧渲染');
+  assert.deepEqual(sent.at(-1).giftClaims.map((c) => c.key), ['c1'], '额度源还在时赠送提示照旧下发');
 });
 
 test('API-key sources without a local tool are never filtered out of quotaProviderIds', () => {
@@ -3923,6 +3929,56 @@ test('relay quota card falls back to cumulative usage with the source host, and 
   assert.match(html, /网络失败/);
 });
 
+test('stuck claim merges into the quota row instead of adding a second line', () => {
+  const usage = require('../src/shared/usage');
+  const nodes = new Map();
+  function element() {
+    return { value: '', innerHTML: '', textContent: '', hidden: false, checked: false, title: '', style: {}, scrollWidth: 0, clientWidth: 10, scrollHeight: 300, children: [], listeners: {}, classList: { toggle() {} },
+      addEventListener(name, cb) { this.listeners[name] = cb; }, append(child) { this.children.push(child); }, replaceChildren() { this.children = []; }, setAttribute() {} };
+  }
+  const query = (selector) => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); };
+  let dataHandler = null;
+  const ctx = vm.createContext({
+    document: {
+      querySelector: query,
+      documentElement: { style: { setProperty() {} } },
+      createElement: element, createElementNS: (_ns, _tag) => element(),
+      addEventListener() {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    localStorage: { getItem: () => '', setItem() {} },
+    requestAnimationFrame: (cb) => cb(),
+    window: {
+      pet: { invoke: async () => ({}), on(ch, cb) { if (ch === 'data') dataHandler = cb; }, send() {} },
+      PetUsage: usage,
+      addEventListener() {},
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
+  const provider = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
+  const claim = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600, resetsAtLabel: '到期', advice: '套餐额度用完了，2天后到期。' };
+  const payload = (snapshot) => ({
+    colors: ['#111111', '#222222', '#333333'], character: 'claude', why: '', giftClaims: [claim],
+    config: {
+      appearance: { character: 'claude', scale: 1, sound: 'off', volume: 0.5, peakMode: 'default', bubbleOn: true, quipsOn: true, snapWindows: true, alwaysOnTop: true },
+      providers: [provider],
+    },
+    snapshots: { qoder: snapshot }, ledgers: {}, quotaProviderIds: ['qoder'],
+    availableCharacters: [], characters: [], quotaOnly: false,
+  });
+  const card = (snapshot) => { dataHandler(payload(snapshot)); return query('#info').innerHTML; };
+
+  // 常规额度行在 → 不再单起提示行，出路建议进那一行的悬停提示。
+  let html = card({ ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] });
+  assert.doesNotMatch(html, /💡/, '同一个源不再出两行');
+  assert.match(html, /已用 100%/);
+  assert.match(html, /title="[^"]*套餐额度用完了/, '出路建议挂到常规行的悬停提示上');
+  assert.match(html, /后到期/, '套餐到期不写成重置');
+
+  // 额度行没了（刷新失败）→ 提示行照旧保留，不丢信息。
+  html = card({ ok: false, error: 'fetch failed: ERR_NETWORK timeout' });
+  assert.match(html, /💡/);
+});
 test('sessions started by a takeover prompt are named by its task label, not the whole command', () => {
   const { sessionName } = require('../src/main/handoff-api');
   // 现在的指令只有「技能命令 + 任务名」，任务名就是会话名

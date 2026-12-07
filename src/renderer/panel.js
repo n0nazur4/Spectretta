@@ -8,6 +8,19 @@
   const BADGE_TEXT = { official: '官方', api: 'API', relay: '中转' };
   const familyKind = (family) => family === 'harness' ? 'official' : (family === 'api' || family === 'relay') ? family : null;
   const srcBadge = (kind) => (BADGE_TEXT[kind] ? `<span class="src-badge" data-kind="${kind}">${BADGE_TEXT[kind]}</span>` : '');
+  // 这个源会不会渲染常规额度窗口行：合并「出路提示」行前先确认常规行真的在，
+  // 免得提示跟着消失（源被停用、只剩余额行、刷新出错都各自保留提示行）。
+  const quotaWindowRows = (d, providerId) => {
+    const p = (d.config.providers || []).find((x) => x.id === providerId);
+    if (!p) return [];
+    if (d.quotaProviderIds ? !d.quotaProviderIds.includes(p.id) : !p.enabled) return [];
+    const s = d.snapshots && d.snapshots[providerId];
+    if (!s || (!s.ok && !s.stale)) return [];
+    const official = p.type === 'gemini' && !s.relay && s.windows?.length;
+    if (!official && window.PetUsage.isRelay(p, s)) return [];
+    if (s.balance !== null && s.balance !== undefined) return [];
+    return (official && s.geminiModelWindows?.length ? s.geminiModelWindows : s.windows) || [];
+  };
   const tokenColor = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const projectView = $('#project-view');
   const projectRoot = $('#project-root');
@@ -1731,10 +1744,17 @@
     const badgeFor = (p) => srcBadge(familyKind(families[p.type]));
     const nowSec = Date.now() / 1000;
     // 送额度待领取 / 额度卡住的出路提示：点一下标记已读，停止重复提醒
+    // 卡住提示与常规额度行指向同一个源时不再单起一行（同一个源两行、口径还会打架）；
+    // 出路建议改挂在常规行的悬停提示上，信息不丢。
+    const stuckAdvice = new Map();
     for (const c of d.giftClaims || []) {
       const stuck = c.kind === 'stuck';
+      if (stuck) {
+        const row = quotaWindowRows(d, c.providerId).find((x) => (x.key || x.group || '') === (c.windowKey || ''));
+        if (row) { stuckAdvice.set(c.providerId + '|' + (row.key || row.group || ''), c.advice); continue; }
+      }
       const val = stuck
-        ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后重置' : '点击知道了')
+        ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || '重置') : '点击知道了')
         : (Number.isFinite(c.remaining) ? '剩 ' + c.remaining.toLocaleString() + ' · ' : '') + (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后过期' : '点击领取');
       rows.push(infoRow('claim:' + c.key, 'row claim ' + (stuck ? 'claim-stuck' : 'claim-gift'),
         (stuck ? '💡' : '🎁') + ' ' + esc(c.providerName) + ' ' + (stuck ? esc(c.label) + '用完了' : '待领取'),
@@ -1753,13 +1773,13 @@
         rows.push(infoRow(rowKey, 'row q-missing', badge + esc(p.name) + ' · API Key 直连', { cls: 'v stale', html: '额度不可查询' }));
         continue;
       }
-      if (!s.ok && !s.stale) { const ek = window.PetUsage.errorKind(s.error); const stateClass = s.unconfigured ? 'q-missing' : 'q-' + ek.kind; rows.push(infoRow(rowKey, 'row ' + stateClass, badge + esc(p.name), { cls: s.unconfigured ? 'v stale' : 'v err', attrs: { title: String(s.error ?? '') }, html: s.unconfigured ? '未配置' : esc(ek.label + ' · ' + String(s.error || '').slice(0, 16)) })); continue; }
+      if (!s.ok && !s.stale) { const ek = window.PetUsage.errorKind(s.error); const stateClass = s.unconfigured ? 'q-missing' : 'q-' + ek.kind; rows.push(infoRow(rowKey, 'row ' + stateClass, badge + esc(p.name), { cls: s.unconfigured ? 'v stale' : 'v err', attrs: { title: String(s.error ?? '') }, html: s.unconfigured ? '未配置' : esc(ek.label + (ek.advice ? ' · ' + ek.advice : '')) })); continue; }
       const geminiOfficial = p.type === 'gemini' && !s.relay && s.windows?.length;
       if (!geminiOfficial && window.PetUsage.isRelay(p, s)) {
         const metric = window.PetUsage.relayMetric(s, led);
         const known = Number.isFinite(metric.value);
         const used = metric.kind === 'used';
-        const detail = used ? [window.PetUsage.providerHostname(p), metric.hint].filter(Boolean).join(' · ') : '';
+        const detail = used ? window.PetUsage.providerHostname(p) : '';
         rows.push(infoRow(rowKey, 'row ' + (s.stale ? 'q-stale' : 'q-ok'), badge + esc(p.name), { cls: s.stale ? 'v stale' : 'v', attrs: { title: String(metric.hint ?? '') }, html: (known ? `${metric.label} ${fmtMoney(metric.value, metric.currency)}` : '余额不可查询') + (detail ? ` <span class="k">${esc(detail)}</span>` : '') }));
       }
       else if (s.balance !== null && s.balance !== undefined) rows.push(infoRow(rowKey, 'row ' + (s.stale ? 'q-stale' : 'q-ok'), badge + esc(p.name), { cls: s.stale ? 'v stale' : 'v', html: fmtMoney(s.balance, s.currency) + (led && led.todayUsage ? ` <span class="k">今 -${fmtMoney(led.todayUsage, s.currency)}</span>` : '') }));
@@ -1769,9 +1789,11 @@
           const w = windows[i];
           const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()} · ` : '';
           const reset = w.resetsAt ? `${fmtLeft(w.resetsAt - nowSec)}后${w.resetsAtLabel || '重置'}` : '';
-          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : ''].filter(Boolean).join(' · ');
           const hot = w.usedPercent >= (Number(p.warnPercent) || 90);
-          const percent = geminiOfficial ? `剩 ${Math.round(100 - w.usedPercent)}%` : `${Math.round(w.usedPercent)}%`;
+          // usedPercent 是「已用」口径，裸百分比会被读成「剩余」，因此补前缀。
+          const percent = geminiOfficial ? `剩 ${Math.round(100 - w.usedPercent)}%` : `已用 ${Math.round(w.usedPercent)}%`;
+          const advice = stuckAdvice.get(p.id + '|' + (w.key || w.group || ''));
+          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', percent, w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : '', advice].filter(Boolean).join(' · ');
           rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: tip ? { title: tip } : {}, html: percent + ` <span class="k">${rem}${reset}</span>` }));
         }
       }
