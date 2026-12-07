@@ -1748,12 +1748,13 @@
     // 送额度待领取 / 额度卡住的出路提示：点一下标记已读，停止重复提醒
     // 卡住提示与常规额度行指向同一个源时不再单起一行（同一个源两行、口径还会打架）；
     // 出路建议改挂在常规行的悬停提示上，信息不丢。
-    const stuckAdvice = new Map();
+    // 合并进常规行的这行自己就是「标记已读」入口（data-claim），不然出路提示一合并就没人能停提醒了。
+    const stuckClaim = new Map();
     for (const c of d.giftClaims || []) {
       const stuck = c.kind === 'stuck';
       const win = stuck ? quotaWindowRows(d, c.providerId).find((x) => (x.key || x.group || '') === (c.windowKey || '')) : null;
       // 出路文案在才合并进常规额度行；升级前的旧登记没有文案，提示行留着，别把出路吞掉。
-      if (win && c.advice) { stuckAdvice.set(c.providerId + '|' + (win.key || win.group || ''), c.advice); continue; }
+      if (win && c.advice) { stuckClaim.set(c.providerId + '|' + (win.key || win.group || ''), c); continue; }
       const val = stuck
         ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || (win && win.resetsAtLabel) || '重置') : '点击知道了')
         : (Number.isFinite(c.remaining) ? '剩 ' + c.remaining.toLocaleString() + ' · ' : '') + (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后过期' : '点击领取');
@@ -1793,9 +1794,11 @@
           const hot = w.usedPercent >= (Number(p.warnPercent) || 90);
           // usedPercent 是「已用」口径，裸百分比会被读成「剩余」，因此补前缀。
           const percent = geminiOfficial ? `剩 ${Math.round(100 - w.usedPercent)}%` : `已用 ${Math.round(w.usedPercent)}%`;
-          const advice = stuckAdvice.get(p.id + '|' + (w.key || w.group || ''));
-          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', percent, w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : '', advice].filter(Boolean).join(' · ');
-          rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: tip ? { title: tip } : {}, html: percent + ` <span class="k">${rem}${reset}</span>` }));
+          // 出路提示合并进来的这行自己就是「标记已读」入口：点一下停止提醒，键盘 Enter/Space 同价。
+          const claim = stuckClaim.get(p.id + '|' + (w.key || w.group || ''));
+          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', percent, w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : '', claim && claim.advice].filter(Boolean).join(' · ');
+          const rowAttrs = claim ? { 'data-claim': claim.key, title: tip + ' · 点一下标记已读，停止提醒', role: 'button', tabindex: '0' } : {};
+          rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: claim ? {} : (tip ? { title: tip } : {}), html: percent + ` <span class="k">${rem}${reset}</span>` }, rowAttrs));
         }
       }
       // 快照只是变旧时给出截至时间；刷新失败（无数据或带错误）仍显示失败并沿用最近值。

@@ -3959,26 +3959,55 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
   const provider = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
   const claim = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600, resetsAtLabel: '到期', advice: '套餐额度用完了，2天后到期。' };
-  const payload = (snapshot) => ({
-    colors: ['#111111', '#222222', '#333333'], character: 'claude', why: '', giftClaims: [claim],
+  const payload = (snapshots, claims = [claim], provs = [provider]) => ({
+    colors: ['#111111', '#222222', '#333333'], character: 'claude', why: '', giftClaims: claims,
     config: {
       appearance: { character: 'claude', scale: 1, sound: 'off', volume: 0.5, peakMode: 'default', bubbleOn: true, quipsOn: true, snapWindows: true, alwaysOnTop: true },
-      providers: [provider],
+      providers: provs,
     },
-    snapshots: { qoder: snapshot }, ledgers: {}, quotaProviderIds: ['qoder'],
+    snapshots, ledgers: {}, quotaProviderIds: provs.map((p) => p.id),
     availableCharacters: [], characters: [], quotaOnly: false,
   });
-  const card = (snapshot) => { dataHandler(payload(snapshot)); return query('#info').innerHTML; };
+  const card = (snapshots, claims, provs) => { dataHandler(payload(snapshots, claims, provs)); return query('#info').innerHTML; };
+  // 断言只看行本身（title / data-claim 都挂在行上），不靠整表里别处出现的同一串。
+  const rowCount = (html) => (html.match(/<div class="row/g) || []).length;
+  const claimRow = (html) => (html.match(/<div class="row[^"]*"[^>]*data-claim="[^"]*"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
+  const claimTitle = (html) => (claimRow(html).match(/title="([^"]*)"/) || ['', ''])[1];
 
-  // 常规额度行在 → 不再单起提示行，出路建议进那一行的悬停提示。
-  let html = card({ ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] });
+  // (a) 有出路文案 + 有常规额度行 → 提示行合并进那一行，那一行自己就是已读入口。
+  let html = card({ qoder: { ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
   assert.doesNotMatch(html, /💡/, '同一个源不再出两行');
+  assert.equal(rowCount(html), 1, '同一个源只渲染一行');
   assert.match(html, /已用 100%/);
   assert.match(html, /title="[^"]*套餐额度用完了/, '出路建议挂到常规行的悬停提示上');
   assert.match(html, /后到期/, '套餐到期不写成重置');
+  assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '合并行自己带已读入口（点一下标记已读）');
+  const title = claimTitle(html);
+  assert.match(title, /套餐额度用完了/, '那一行的悬停提示带出路文案');
+  assert.match(title, /点一下标记已读，停止提醒/, '同一行的悬停提示写明怎么停提醒');
+
+  // (b) legacy（升级前落库、没有出路文案）：提示行照旧单起一行，且仍带已读入口。
+  const legacy = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600 };
+  html = card({ qoder: { ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } }, [legacy]);
+  const tipRow = (html.match(/<div class="row claim claim-stuck"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
+  assert.ok(tipRow, '没有出路的旧登记仍单起提示行');
+  assert.match(tipRow, /data-claim="stuck:qoder:primary:1799337600"/, '提示行仍带已读入口');
+
+  // (c) gemini 官方模型窗口：出路文案落到模型行，那一行同样带已读入口。
+  const gprov = { id: 'gcli', type: 'gemini', name: 'Gemini CLI', enabled: true };
+  const gclaim = { key: 'stuck:gcli:pro:1799337600', kind: 'stuck', windowKey: 'pro', label: 'Pro', providerId: 'gcli', providerName: 'Gemini CLI', resetsAt: 1799337600, resetsAtLabel: '重置', advice: 'Pro 用完了，2天后重置。' };
+  html = card({ gcli: { ok: true, windows: [{ key: 'pro', label: 'Pro', usedPercent: 100, resetsAt: 1799337600 }], geminiModelWindows: [{ label: 'gemini-3-pro', group: 'pro', usedPercent: 100, resetsAt: 1799337600 }] } }, [gclaim], [gprov]);
+  assert.match(html, /gemini-3-pro/, '官方模型行照旧渲染');
+  assert.match(html, /data-claim="stuck:gcli:pro:1799337600"/, 'gemini 模型窗口那一行也带已读入口');
+  assert.match(claimTitle(html), /Pro 用完了/, '模型行的悬停提示带出路文案');
+  assert.match(claimTitle(html), /点一下标记已读，停止提醒/);
+
+  // (d) 快照变旧：合并行照旧带已读入口。
+  html = card({ qoder: { ok: true, stale: true, at: Date.now(), windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
+  assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '快照变旧时合并行仍带已读入口');
 
   // 额度行没了（刷新失败）→ 提示行照旧保留，不丢信息。
-  html = card({ ok: false, error: 'fetch failed: ERR_NETWORK timeout' });
+  html = card({ qoder: { ok: false, error: 'fetch failed: ERR_NETWORK timeout' } });
   assert.match(html, /💡/);
 });
 
