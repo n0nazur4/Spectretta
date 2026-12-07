@@ -6,6 +6,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 // 一天内没有真人输入的工具，不再代表「当前项目」：面板打开时不该被闲置工具的旧会话抢占。
 // 24 小时覆盖正常的一天工作节奏；更久的只剩历史会话，宁可保留上次有效目录。
@@ -15,6 +16,79 @@ function hasTeam(dir) {
   try { return fs.statSync(path.join(String(dir || ''), '.team')).isDirectory(); } catch (_) { return false; }
 }
 
+// ---------- 工作树 → 主仓根 ----------
+// Qoder / MiniMax Code / Codex 的当前目录经常是 <repo>.wt/<worker> 或 ~/.codex/worktrees/*，
+// 这类工作树自己没有 .team。git 的 --git-common-dir 指回主仓的 .git，主仓根才是 PM 项目根。
+const GIT_TIMEOUT_MS = 3000;
+const ROOT_CACHE_MS = 30 * 1000;
+const ROOT_CACHE_MAX = 64;
+const rootCache = new Map();
+let gitRunner = (dir, args) => execFileSync('git', ['-C', dir, ...args], {
+  encoding: 'utf8', timeout: GIT_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+});
+let rootClock = () => Date.now();
+
+/** 测试注入点：fake git 回包 + 假时钟；reset 会清空工作树→主仓缓存。 */
+function setProjectTargetDeps(deps) {
+  if (!deps) {
+    gitRunner = (dir, args) => execFileSync('git', ['-C', dir, ...args], {
+      encoding: 'utf8', timeout: GIT_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    rootClock = () => Date.now();
+    rootCache.clear();
+    return;
+  }
+  if (typeof deps.git === 'function') gitRunner = deps.git;
+  if (typeof deps.now === 'function') rootClock = deps.now;
+  if (deps.reset) rootCache.clear();
+}
+
+function clearProjectTargetCache() { rootCache.clear(); }
+
+function rootCacheRead(key, now) {
+  const hit = rootCache.get(key);
+  if (!hit) return null;
+  if (now - hit.at >= ROOT_CACHE_MS) { rootCache.delete(key); return null; }
+  return hit;
+}
+
+function rootCacheWrite(key, value, now) {
+  rootCache.delete(key);
+  rootCache.set(key, { at: now, value });
+  while (rootCache.size > ROOT_CACHE_MAX) rootCache.delete(rootCache.keys().next().value);
+}
+
+// 只跑 git 两条命令：--git-common-dir 覆盖 worktree（返回主仓的 .git），
+// --show-toplevel 覆盖普通子目录（返回所在仓的根）。拿不到就返回空，不猜目录结构。
+function gitMainRoot(dir) {
+  let common = '';
+  try { common = String(gitRunner(dir, ['rev-parse', '--git-common-dir']) || '').trim(); } catch (_) { common = ''; }
+  if (common) {
+    const abs = path.isAbsolute(common) ? common : path.resolve(dir, common);
+    const mainRoot = path.basename(abs).toLowerCase() === '.git' ? path.dirname(abs) : abs;
+    if (hasTeam(mainRoot)) return path.resolve(mainRoot);
+  }
+  let top = '';
+  try { top = String(gitRunner(dir, ['rev-parse', '--show-toplevel']) || '').trim(); } catch (_) { top = ''; }
+  if (top && hasTeam(top)) return path.resolve(top);
+  return '';
+}
+
+// 目录本身有 .team 就用它；否则沿 git 回到主仓根再查一次。
+// 结果缓存 30 秒：值守条 20 秒轮询、候选最多十几个，不能每次都 spawn git。
+function teamRoot(dir) {
+  const raw = typeof dir === 'string' ? dir.trim() : '';
+  if (!raw) return '';
+  if (hasTeam(raw)) return raw;
+  const key = path.resolve(raw);
+  const now = rootClock();
+  const hit = rootCacheRead(key, now);
+  if (hit) return hit.value;
+  const root = gitMainRoot(raw);
+  rootCacheWrite(key, root, now);
+  return root;
+}
+
 function isFresh(c, now, maxAgeMs) {
   const at = Number(c && c.at);
   // 允许 5 分钟的时钟偏差；未来太远的时间视为脏数据，不参与排序。
@@ -22,22 +96,49 @@ function isFresh(c, now, maxAgeMs) {
 }
 
 // candidates: [{ kind, project, at, title, hasTeam? }]
-// 返回 { project, skipped, fresh, stale }：
-// - project：最新的、目录里真有 .team 的候选；没有就是 null（调用方保留上次有效目录）
-// - skipped：最新但缺 .team 的候选（用来提示「当前工具工作区不是 PM 项目」）
+// 返回 { project, skipped, skippedAll, fresh, stale }：
+// - project：最新的、真能落到 PM 项目根的候选；工作树会先回溯主仓，没有就是 null（调用方保留上次有效目录）
+// - candidate：候选原始目录。工作树回溯成功时 project 是主仓根、candidate 仍是工作树，便于日志说明。
+// - skipped：最新但找不到 .team 的候选（用来提示「当前工具工作区不是 PM 项目」）
+// - skippedAll：所有新鲜但找不到 .team 的候选，日志里能写清哪个工具、哪个目录被跳过
 // - stale：过期但最新的候选（用来提示「该工具工作区很久没有新输入」）
 function resolveProject(candidates, { now = Date.now(), maxAgeMs = MAX_AGE_MS, teamCheck = hasTeam } = {}) {
   const list = (candidates || [])
     .filter((c) => c && typeof c.project === 'string' && c.project.trim())
-    .map((c) => ({
-      ...c,
-      at: Number(c.at) || 0,
-      hasTeam: typeof c.hasTeam === 'boolean' ? c.hasTeam : !!teamCheck(c.project),
-    }))
+    .map((c) => {
+      const candidate = c.project.trim();
+      // hasTeam 是候选自带的旧结论（可能只查了工作树本身）；这里再走一次 teamRoot 才能回溯主仓。
+      const root = teamCheck(candidate) ? candidate : teamRoot(candidate);
+      return {
+        ...c,
+        candidate,
+        project: root || candidate,
+        at: Number(c.at) || 0,
+        hasTeam: !!root,
+      };
+    })
     .sort((a, b) => b.at - a.at);
   const fresh = list.filter((c) => isFresh(c, now, maxAgeMs));
   const usable = fresh.filter((c) => c.hasTeam);
-  return { project: usable[0] || null, skipped: usable.length ? null : fresh[0] || null, fresh, stale: list[0] || null };
+  const skippedAll = usable.length ? [] : fresh.filter((c) => !c.hasTeam);
+  return {
+    project: usable[0] || null,
+    skipped: usable.length ? null : fresh[0] || null,
+    skippedAll,
+    fresh,
+    stale: list[0] || null,
+  };
+}
+
+// 值守条兜底：找不到当前项目时，沿用最近一次成功识别且仍在 24 小时内的项目根。
+// 只接受还能解析到 .team 的目录：项目被删或 .team 被移走后，兜底立即失效。
+function fallbackProject(record, { now = Date.now(), maxAgeMs = MAX_AGE_MS, teamCheck = hasTeam } = {}) {
+  if (!record || typeof record !== 'object') return null;
+  const candidate = typeof record.root === 'string' ? record.root.trim() : '';
+  const at = Number(record.at) || 0;
+  if (!candidate || !at || now - at > maxAgeMs || at > now + 5 * 60e3) return null;
+  const root = teamCheck(candidate) ? candidate : teamRoot(candidate);
+  return root ? { root, at, candidate } : null;
 }
 
 // ---------- ZCode 当前工作区（setting.json） ----------
@@ -102,4 +203,9 @@ function activeWorkspace(file, {
   return value;
 }
 
-module.exports = { MAX_AGE_MS, ACTIVE_WORKSPACE_CACHE_MS, hasTeam, resolveProject, activeWorkspaceFile, activeWorkspaceFromSetting, activeWorkspace };
+module.exports = {
+  MAX_AGE_MS, ACTIVE_WORKSPACE_CACHE_MS, ROOT_CACHE_MS,
+  hasTeam, teamRoot, gitMainRoot, resolveProject, fallbackProject,
+  setProjectTargetDeps, clearProjectTargetCache,
+  activeWorkspaceFile, activeWorkspaceFromSetting, activeWorkspace,
+};

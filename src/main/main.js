@@ -1639,19 +1639,61 @@ function resetCharRailOverlay() {
   clearPetYieldFallback();
 }
 
-// 和快捷面板同一套「当前项目」判定：没有 .team 项目就整条隐藏。
+// 和快捷面板同一套「当前项目」判定；没有可用项目时用最近一次成功根兜底。
 // T-060：缓存从 180 秒缩到 20 秒；悬停展开时 force 重算，切项目后不必等旧缓存过期。
+// T-148：找不到项目不再直接隐藏：24h 内成功识别过的项目根兜底；真没有时日志写清哪个工具/候选被跳过。
 const CHARRAIL_PROJECT_TTL = 20000;
+function charRailProjectMissReason(info) {
+  const label = (hit) => {
+    const who = (hit && (hit.source || hit.kind)) || '未知工具';
+    const where = hit && (hit.candidate || hit.project) ? ` ${hit.candidate || hit.project}` : '';
+    return who + where;
+  };
+  const tried = (info && Array.isArray(info.tried) ? info.tried : []).join('/') || '无';
+  if (info && info.reason === 'no-team') {
+    const list = (Array.isArray(info.skippedAll) && info.skippedAll.length ? info.skippedAll : [info.skipped]).filter(Boolean).map(label);
+    return `没有找到带 .team 的项目（no-team：跳过 ${list.join('、') || '无候选'}；尝试来源 ${tried}）`;
+  }
+  if (info && info.reason === 'stale') {
+    return `没有找到带 .team 的项目（stale：最近输入已超 24h，${label(info.stale)}；尝试来源 ${tried}）`;
+  }
+  return `没有找到带 .team 的项目（${(info && info.reason) || 'none'}；尝试来源 ${tried}）`;
+}
 function charRailProject(force = false) {
   if (!canUsePm()) return '';
   const now = Date.now();
   if (!force && charRailRoot && now - charRailRootAt < CHARRAIL_PROJECT_TTL) return charRailRoot;
   charRailRootAt = now;
-  let root = '';
+  let root = '', current = null;
   try {
-    const current = currentProjectWorkspace();
+    current = currentProjectWorkspace();
     root = current && typeof current.project === 'string' ? current.project : '';
-  } catch { root = ''; }
+  } catch { root = ''; current = null; }
+  let detail = '';
+  if (!root) {
+    detail = charRailProjectMissReason(current);
+    // 兜底：最近一次成功识别且 24h 内的项目根还能用就继续显示，不整条消失。
+    let fallback = null;
+    try {
+      const record = typeof state !== 'undefined' && state.data ? state.data.projectFallback : null;
+      if (record && typeof projectTarget !== 'undefined' && projectTarget.fallbackProject) fallback = projectTarget.fallbackProject(record, { now });
+    } catch (_) { fallback = null; }
+    if (fallback) {
+      log('charrail project fallback:', fallback.root, '原因：' + detail);
+      root = fallback.root;
+      detail = '';
+    }
+  } else if (typeof state !== 'undefined' && state.data) {
+    // 记下最近一次真实识别到的项目根，供以后 24h 内兜底；同项目 5 分钟内不重复写盘。
+    try {
+      const record = state.data.projectFallback;
+      if (!record || record.root !== root || now - (Number(record.at) || 0) > 5 * 60000) {
+        state.data.projectFallback = { root, at: now };
+        state.saveSoon();
+      }
+    } catch (_) { /* 状态写不进去不影响本次识别 */ }
+  }
+  charRailProject.detail = detail;
   if (root !== charRailRoot) log('project ->', root || '(none)');
   charRailRoot = root;
   return charRailRoot;
@@ -1942,7 +1984,7 @@ async function refreshCharRail(options = {}) {
   if (!options.force && charRailModeValue() !== 'always' && !charRailSummoned
     && charRailLastOkAt && Date.now() - charRailLastOkAt < 90000) return;
   const root = charRailProject();
-  if (!root) { hideCharRail('没有找到带 .team 的项目'); return; }
+  if (!root) { hideCharRail(charRailProject.detail || '没有找到带 .team 的项目'); return; }
   if (charRailPrevRoot && charRailPrevRoot !== root) clearCharRailPreview();
   if (!options.force && charRailModel) {
     const generated = Date.parse(charRailModel.generatedAt || '');
@@ -2551,7 +2593,7 @@ async function workspaceForSource(source, session) {
 }
 // 项目进度跟随「最近真实用户输入」：前台工具窗口仍是强信号，但它的会话必须有近期输入才可采用；
 // 同时开着的其它工具也参与比较，闲置数天的旧会话（如 11-20 的 Codex）不能把面板钉在旧项目上。
-const PROJECT_SOURCE_KINDS = new Set(['claude', 'codex', 'zcode', 'cursor', 'workbuddy']);
+const PROJECT_SOURCE_KINDS = new Set(['claude', 'codex', 'zcode', 'cursor', 'workbuddy', 'qoder', 'minimax']);
 // 锁定的项目根必须是绝对路径且是真的 PM 项目（目录里有 .team）；其它一律判无效。
 function validProjectRoot(root) {
   if (typeof root !== 'string') return '';
@@ -2617,7 +2659,9 @@ function activeZcodeWorkspace(now = Date.now()) {
   } catch (_) { return null; }
   if (!info || !info.project) return null;
   try { if (!fs.statSync(info.project).isDirectory()) return null; } catch (_) { return null; }
-  return { ...info, hasTeam: projectTarget.hasTeam(info.project) };
+  // 当前工作区就是 <repo>.wt/<worker> 这类工作树时，项目根要回到主仓（.team 在主仓里）。
+  const root = projectTarget.teamRoot(info.project);
+  return { ...info, project: root || info.project, candidate: info.project, hasTeam: !!root };
 }
 function currentProjectWorkspace() {
   const now = Date.now();
@@ -2637,8 +2681,9 @@ function currentProjectWorkspace() {
     // 当前工作区不是 PM 项目：给出 skipped 让面板保留上次目录并提示，不拿另一个项目的最近输入顶上来。
     return {
       project: '', reason: 'no-team',
-      skipped: { project: active.project, source: 'ZCode 当前工作区', tabIndex: active.tabIndex },
-      locked: false, lockRoot: '',
+      skipped: { project: active.candidate || active.project, source: 'ZCode 当前工作区', tabIndex: active.tabIndex },
+      skippedAll: [{ project: active.candidate || active.project, source: 'ZCode 当前工作区', tabIndex: active.tabIndex }],
+      tried: ['zcode'], locked: false, lockRoot: '',
     };
   }
   const candidates = [];
@@ -2659,10 +2704,12 @@ function currentProjectWorkspace() {
     } catch (_) { /* 读不到 transcript 就沿用窗口候选 */ }
   }
   const result = projectTarget.resolveProject(candidates, { now });
-  if (result.project) return { project: result.project.project, source: result.project.kind, title: result.project.title, at: result.project.at, locked: false, lockRoot: '' };
-  if (result.skipped) return { project: '', reason: 'no-team', skipped: { project: result.skipped.project, source: result.skipped.kind, title: result.skipped.title }, locked: false, lockRoot: '' };
-  if (result.stale) return { project: '', reason: 'stale', stale: { project: result.stale.project, source: result.stale.kind, at: result.stale.at }, locked: false, lockRoot: '' };
-  return { project: '', reason: 'none', locked: false, lockRoot: '' };
+  const tried = [...kinds];
+  if (result.project) return { project: result.project.project, source: result.project.kind, title: result.project.title, at: result.project.at, candidate: result.project.candidate, locked: false, lockRoot: '' };
+  const skippedAll = (result.skippedAll || []).map((hit) => ({ project: hit.project, source: hit.kind, title: hit.title, candidate: hit.candidate }));
+  if (result.skipped) return { project: '', reason: 'no-team', skipped: { project: result.skipped.project, source: result.skipped.kind, title: result.skipped.title, candidate: result.skipped.candidate }, skippedAll, tried, locked: false, lockRoot: '' };
+  if (result.stale) return { project: '', reason: 'stale', stale: { project: result.stale.project, source: result.stale.kind, at: result.stale.at, candidate: result.stale.candidate }, tried, locked: false, lockRoot: '' };
+  return { project: '', reason: 'none', tried, locked: false, lockRoot: '' };
 }
 let transferDialog = null;
 const TRANSFER_MAX_H = 440;
