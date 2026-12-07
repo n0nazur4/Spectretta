@@ -10,7 +10,7 @@
     for(const k of STATUS_KINDS)el.classList.toggle('status-'+k,k===kind);
   }
   // 「更多方式」只在换了视图时收起：同视图内的动作（例如在来源页再点一次「更换」）保持展开态
-  const act=action=>{const before=flow.view;flow=window.TransferFlow.change(flow,action);setStatus('');summaryArmed=false;if(flow.view!==before)$('#more').open=false;if(action.type==='session'){workspaceInfo=null;probing=false;probeSequence++;}render();if(action.type==='session')locateWorkspace();if(action.type==='sessions'||action.type==='sources')reload();};
+  const act=action=>{const before=flow.view;flow=window.TransferFlow.change(flow,action);setStatus('');summaryArmed=false;if(flow.view!==before)$('#more').open=false;if(action.type==='session'){workspaceInfo=null;probing=false;probeSequence++;}render();if(action.type==='session')locateWorkspace();if(action.type==='sessions'||action.type==='sources'||action.type==='pick')reload();};
   // 列表只在「数据集合本身」变化时重建（首次渲染、条目增删）；搜索过滤只切 hidden。
   // 按钮节点身份不变 ⇒ hover 不闪断、键盘焦点不丢、滚动位置不跳、已选条目仍在。
   const targetList={sig:null,rows:[],empty:null},sessionList={sig:null,rows:[],empty:null},sourceList={sig:null,rows:[],empty:null};
@@ -51,6 +51,9 @@
     $('#source-project').textContent=session?.project||data.sourceLabel||'请先使用来源工具，再打开转接窗口';
     $('.source').title=[session?.name||data.autoName||'',session?.project||data.sourceLabel||''].filter(Boolean).join('\n');
     $('#change-source').disabled=!data.readable;
+    // 首页来源区给一条直达会话列表的路：「更换」只到来源工具页，再点一次才能挑会话，入口太绕
+    $('#pick-session').hidden=flow.view!=='targets';
+    $('#pick-session').disabled=!data.readable;
     const project=workspaceInfo?.project||'';
     $('#workspace').textContent='工作区：'+(project?project.replace(/[\\/]+$/,'').split(/[\\/]/).pop():probing?'自动定位中…':'由接手 AI 自动定位');
     $('#workspace').title=project||'无需手动选目录；接手 AI 会先从来源记录定位项目，再开始工作';
@@ -98,7 +101,7 @@
   // 决定菜单高度的全部输入：视图、可见行数、各段文案长度与折叠态、窗口高度。
   // 这组值没变 ⇒ 高度不会变 ⇒ 不排 rAF、不读布局（scrollHeight/clientHeight 会强制同步布局）。
   const SIZE_TEXT=['#intro','#source-name','#source-project','#workspace','#status','#summary-reason','#start-file','#start-summary-label','#start-summary-hint'];
-  const SIZE_FLAGS=['#intro','#back','#targets','#sessions','#modes','#model-row','#start-file'];
+  const SIZE_FLAGS=['#intro','#back','#targets','#sessions','#modes','#model-row','#start-file','#pick-session'];
   function currentSizeKey(){
     let key=flow.view+'|'+(targetList.shown??-1)+'|'+(sessionList.shown??-1)+'|'+$('#more').open+'|'+innerHeight;
     for(const sel of SIZE_TEXT)key+='|'+$(sel).textContent.length;
@@ -178,6 +181,7 @@
   $('#target-list').addEventListener('click',e=>{const b=e.target.closest('[data-target]');if(b){act({type:'target',target:Number(b.dataset.target)});$('#start-direct').focus();}});
   $('#session-list').addEventListener('click',e=>{const b=e.target.closest('[data-session]');if(b)act({type:'session',session:data.sessions.find(s=>s.file===b.dataset.session)});});
   $('#change-source').addEventListener('click',()=>act({type:'sources'}));
+  $('#pick-session').addEventListener('click',()=>act({type:'pick'}));
   $('#source-list').addEventListener('click',e=>{const b=e.target.closest('[data-source]');if(b)switchSource(b.dataset.source);});
   $('#auto-source').addEventListener('click',()=>act({type:'session',session:null}));
   $('#back').addEventListener('click',()=>act({type:'back'}));
