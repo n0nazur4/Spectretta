@@ -3434,7 +3434,7 @@ test('replacing a quota account under the same ID discards old balances and refr
       return Promise.resolve({ ok: true, balance: 1, currency: 'USD' });
     } },
     ipcMain: { handle: (_channel, callback) => { applyConfig = callback; } },
-    updateProviderTombstones() {},
+    applyProviderEnabled() {},
     news: { feedsFor: () => [] }, pushData() {}, clearTimeout() {}, log() {},
     updateComponentServices() {}, updateTrayMenu() {}, pruneDisabledNotifications() {},
   });
@@ -7777,12 +7777,14 @@ test('T-103 两处补种用 USERPROFILE，没有时才回落', () => {
     const provider = (name) => ({
       detectFromZcode: ({ home }) => { calls[name].push(home); return null; },
       seedProvider: () => false,
+      setOffIds: () => {},
     });
     const ctx = vm.createContext({
       process: { env },
       path,
       app: { getPath: (name) => { if (name !== 'home') throw new Error('意外的 app.getPath: ' + name); return fallback; } },
       config: { data: { providers: [] }, save: () => {} },
+      providersOff: () => [],
       require: (id) => (id === './providers/moonshot' ? provider('moonshot') : id === './providers/minimax' ? provider('minimax') : require(id)),
     });
     vm.runInContext(helper + '\n' + seeds, ctx);
@@ -9765,6 +9767,8 @@ function t188Sandbox(opts) {
     readRoutes: opts.readRoutes || (() => ({})),
     refreshAll: () => { opts.refreshCalls = (opts.refreshCalls || 0) + 1; },
     failRetryTimer: null,
+    // 可控时钟：测闸门缓存 TTL 用。
+    ...(opts.clock ? { Date: class extends Date { static now() { return opts.clock.now; } } } : {}),
   });
   vm.runInContext(T188_BLOCK, ctx);
   return { ctx, configData, saved, pushed, state, home };
@@ -9904,56 +9908,33 @@ test('T-188 试探成功不触发整轮刷新', async () => {
   assert.equal(box.ctx.failRetryTimer, null, '试探不动失败重试计时器');
 });
 
-test('T-188 墓碑：显式停用入墓碑、重新启用出墓碑，渲染端整份回写不覆盖', async () => {
-  const handlers = {};
-  const configData = {
+test('T-190 墓碑：整份回写不入墓碑也不关源，显式切换才入/出墓碑', async () => {
+  const box = t190HandlerSandbox({
     providers: [
       { id: 'a', type: 'newapi', name: 'A', enabled: true },
       { id: 'b', type: 'newapi', name: 'B', enabled: true },
     ],
-    providersOff: [], activity: { windowMin: 15 }, components: {}, features: { handoff: false },
-    refresh: {}, notify: {}, appearance: {}, quips: {},
-  };
-  const ctx = vm.createContext({
-    ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
-    config: { data: configData, save: () => true },
-    deepMerge: require('../src/main/config').deepMerge,
-    enabledProviders: () => (configData.providers || []).filter((p) => p.enabled),
-    components: { componentSettings: () => ({ handoff: false }) },
-    projectStatus: { setCliPath: () => {} },
-    resetChangedQuotaSources: () => {},
-    setAppearance: () => {},
-    scheduleRefresh: () => {},
-    updateComponentServices: () => {},
-    updateTrayMenu: () => {},
-    launcher: { discover: () => {} },
-    agents: () => [],
-    syncQuotaRoutes: () => false,
-    pruneDisabledNotifications: () => {},
-    refreshAll: () => {},
-    refreshing: false,
-    pushData: () => {},
-    dataDirArg: null,
+    providersOff: [],
   });
-  vm.runInContext(T188_BLOCK, ctx);
-  vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('config:set'"), t188Source.indexOf("ipcMain.handle('provider:test'")), ctx);
-  const set = handlers['config:set'];
-  const current = () => vm.runInContext('config.data', ctx);
-  await set(null, { providers: [
-    { id: 'a', type: 'newapi', name: 'A', enabled: false },
-    { id: 'b', type: 'newapi', name: 'B', enabled: true },
-  ] });
-  assert.deepEqual(Array.from(current().providersOff), ['a'], 'true→false 入墓碑');
-  await set(null, {
+  const set = box.handlers['config:set'];
+  const current = () => vm.runInContext('config.data', box.ctx);
+  // 整份回写把 a 从 true 改成 false：不是用户的显式动作 → 不入墓碑，也不把它关掉。
+  await set({ sender: box.win.webContents }, {
     providers: [
-      { id: 'a', type: 'newapi', name: 'A', enabled: true },
+      { id: 'a', type: 'newapi', name: 'A', enabled: false },
       { id: 'b', type: 'newapi', name: 'B', enabled: true },
     ],
-    providersOff: ['b', 'zzz'],
   });
-  assert.deepEqual(Array.from(current().providersOff), [], 'false→true 出墓碑，渲染端整份回写不覆盖主进程墓碑');
-  await set(null, { providers: [{ id: 'a', type: 'newapi', name: 'A', enabled: false }] });
-  assert.deepEqual(Array.from(current().providersOff), ['a'], '再次停用重新入墓碑');
+  assert.deepEqual(Array.from(current().providersOff), [], '整份回写不入墓碑');
+  assert.equal(current().providers.find((p) => p.id === 'a').enabled, true, '整份回写不能把主进程已启用的源关掉');
+  // 显式停用：入墓碑。
+  await box.handlers['providers:toggle']({ sender: box.win.webContents }, { id: 'a', enabled: false });
+  assert.deepEqual(Array.from(current().providersOff), ['a'], '显式停用入墓碑');
+  assert.equal(current().providers.find((p) => p.id === 'a').enabled, false, '显式停用当场关掉');
+  // 显式重新勾选：出墓碑。
+  await box.handlers['providers:toggle']({ sender: box.win.webContents }, { id: 'a', enabled: true });
+  assert.deepEqual(Array.from(current().providersOff), [], '显式重新勾选出墓碑');
+  assert.equal(current().providers.find((p) => p.id === 'a').enabled, true, '显式重新勾选当场启用');
 });
 
 test('T-188 显式导入的源从墓碑里移除', async () => {
@@ -9995,7 +9976,7 @@ test('T-188 恢复自动：墓碑移除并通知设置页', async () => {
   });
   vm.runInContext(T188_BLOCK, ctx);
   vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('providers:auto-restore'"), t188Source.indexOf("ipcMain.handle('importers:scan'")), ctx);
-  await handlers['providers:auto-restore'](null, 'x');
+  await handlers['providers:auto-restore']({ sender: ctx.settingsWin.webContents }, 'x');
   assert.deepEqual(Array.from(configData.providersOff), ['y'], '恢复自动把源从墓碑里去掉');
   assert.equal(pushed.length, 1, '恢复自动推一次数据');
   assert.deepEqual(sent, ['config:changed'], '恢复自动通知设置页重读配置');
@@ -10045,4 +10026,252 @@ test('T-188 抽出 readRoutes 后 detectQuotaRoutes 的结构与顺序不变', (
 
 test('T-188 活动检测触发自动启用', () => {
   assert.match(t188Source, /autoEnableSources\(a\)\.catch\(\(e\) => log\('auto-enable error', e\.message\)\)/, '活动检测里调用自动启用');
+});
+
+// ---------- T-190：墓碑只由显式动作产生 + 补种尊重墓碑 + sender 校验 + 闸门 TTL ----------
+const t190Handlers = t188Source.slice(t188Source.indexOf("ipcMain.handle('config:set'"), t188Source.indexOf("ipcMain.handle('importers:scan'"));
+const t190SeedBlock = t188Source.slice(t188Source.indexOf('// Kimi API（Moonshot 开放平台）'), t188Source.indexOf('// colors: [描边/主色'));
+
+// 主进程处理器沙箱：config:set / providers:toggle / providers:auto-restore。
+function t190HandlerSandbox(opts = {}) {
+  const handlers = {};
+  const pushed = [];
+  const sent = [];
+  const win = { isDestroyed: () => false, webContents: { send: (ch) => sent.push(ch) } };
+  const configData = {
+    providers: (opts.providers || []).map((p) => ({ ...p })),
+    providersOff: (opts.providersOff || []).slice(),
+    activity: { windowMin: 15 },
+    components: {}, features: { handoff: false },
+    refresh: {}, notify: {}, appearance: {}, quips: {},
+  };
+  const ctx = vm.createContext({
+    ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    config: { data: configData, save: () => true },
+    deepMerge: require('../src/main/config').deepMerge,
+    enabledProviders: () => (configData.providers || []).filter((p) => p.enabled),
+    components: { componentSettings: () => ({ handoff: false }) },
+    projectStatus: { setCliPath: () => {} },
+    resetChangedQuotaSources: () => {},
+    setAppearance: () => {},
+    scheduleRefresh: () => {},
+    updateComponentServices: () => {},
+    updateTrayMenu: () => {},
+    launcher: { discover: () => {} },
+    agents: () => [],
+    syncQuotaRoutes: () => false,
+    pruneDisabledNotifications: () => {},
+    refreshAll: () => {},
+    refreshing: false,
+    pushData: () => pushed.push(true),
+    dataDirArg: null,
+    providers: { fetchSnapshot: async () => ({ ok: true }) },
+    settingsWin: win,
+    state: { data: { snapshots: {} }, saveSoon() {} },
+    fs: require('node:fs'), path: require('node:path'), os: { homedir: () => opts.home || 'C:/tmp' },
+    process: { env: { USERPROFILE: opts.home || 'C:/tmp' } },
+    require: (id) => require(id),
+    providerTool: t188QuotaRoute.providerTool,
+    urlFor: t188QuotaRoute.urlFor,
+    NATIVE_TYPES: t188QuotaRoute.NATIVE_TYPES,
+    RELAY_TYPES: t188QuotaRoute.RELAY_TYPES,
+    readRoutes: () => ({}),
+    failRetryTimer: null,
+    log: () => {},
+  });
+  vm.runInContext(T188_BLOCK, ctx);
+  vm.runInContext(t190Handlers, ctx);
+  return { ctx, handlers, configData, pushed, sent, win };
+}
+
+// 设置页沙箱：只跑「显式切换启用开关」这一段（渲染端 input 监听）。
+function t190RendererSandbox(opts) {
+  const src = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8');
+  const handlers = {};
+  const elements = {};
+  const calls = [];
+  const ctx = vm.createContext({
+    $: (sel) => {
+      if (!elements[sel]) elements[sel] = { addEventListener: (ev, fn) => { handlers[sel + ':' + ev] = fn; }, innerHTML: '', before() {} };
+      return elements[sel];
+    },
+    cfg: opts.cfg, baseline: opts.baseline,
+    clone: (v) => JSON.parse(JSON.stringify(v)),
+    renderProviders: () => { opts.renders = (opts.renders || 0) + 1; },
+    setSaveState: (state, text) => { opts.saveState = { state, text }; },
+    markDirty: () => { opts.dirty = (opts.dirty || 0) + 1; },
+    window: { pet: { invoke: async (name, payload) => { calls.push({ name, payload }); return opts.invoke ? opts.invoke(name, payload) : null; } } },
+  });
+  vm.runInContext(src.slice(src.indexOf('async function toggleProviderEnabled'), src.indexOf("  $('#providers').addEventListener('click'")), ctx);
+  return { handlers, calls, cfg: opts.cfg, baseline: opts.baseline, opts };
+}
+
+// 渲染端真实的 configDiff：设置页点「保存」时算出的补丁。
+function t190Diff(before, after) {
+  const src = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8');
+  const ctx = vm.createContext({ before, after });
+  vm.runInContext(src.slice(src.indexOf('function configDiff'), src.indexOf('// ---------- 保存模型')), ctx);
+  return vm.runInContext('configDiff(before, after)', ctx);
+}
+
+test('T-190 设置页：显式翻转启用开关走 providers:toggle（墓碑由主进程当场写）', async () => {
+  const cfg = { providers: [{ id: 'a', type: 'newapi', name: 'A', enabled: true }], providersOff: [] };
+  const baseline = JSON.parse(JSON.stringify(cfg));
+  const box = t190RendererSandbox({
+    cfg, baseline,
+    invoke: async (name, payload) => ({ providers: cfg.providers, providersOff: payload.enabled ? [] : ['a'] }),
+  });
+  const input = box.handlers['#providers:input'];
+  assert.ok(input, '设置页有 providers 的 input 监听');
+  await input({ target: { closest: () => ({ dataset: { i: '0' } }), dataset: { f: 'enabled' }, checked: false } });
+  assert.equal(box.calls.length, 1, '翻转启用开关只发一次 IPC');
+  assert.equal(box.calls[0].name, 'providers:toggle', '启用开关走显式 IPC，不靠整份回写猜意图');
+  assert.equal(box.calls[0].payload.id, 'a', 'IPC 带源 id');
+  assert.equal(box.calls[0].payload.enabled, false, 'IPC 带目标状态');
+  assert.equal(cfg.providers[0].enabled, false, '渲染端同步成停用');
+  assert.deepEqual(cfg.providersOff, ['a'], '渲染端同步主进程给的墓碑');
+  assert.equal(box.opts.dirty || 0, 0, '显式切换当场生效，不进「未保存」脏态');
+});
+
+test('T-190 核心回归：设置页有未保存改动 + 主进程自动启用成功 + 用户随后保存 → 源保持启用、不入墓碑', async () => {
+  // 主进程：y 刚被自动启用（停用 → 启用），墓碑为空。
+  const box = t190HandlerSandbox({
+    providers: [
+      { id: 'x', type: 'newapi', name: 'X', enabled: true, apiKey: 'old' },
+      { id: 'y', type: 'newapi', name: 'Y', enabled: true },
+    ],
+    providersOff: [],
+  });
+  // 设置页：还拿着自动启用之前的快照（y 仍是停用），并且有别的未保存改动（改了 x 的 Key）。
+  const baseline = {
+    providers: [
+      { id: 'x', type: 'newapi', name: 'X', enabled: true, apiKey: 'old' },
+      { id: 'y', type: 'newapi', name: 'Y', enabled: false },
+    ],
+    notify: { toast: false },
+  };
+  const stale = JSON.parse(JSON.stringify(baseline));
+  stale.providers[0].apiKey = 'edited';
+  const patch = t190Diff(baseline, stale);
+  assert.ok(patch.providers, '脏设置页保存时整份回写 providers');
+  assert.equal(patch.providers[1].enabled, false, '回写里带着自动启用前的旧状态');
+  await box.handlers['config:set']({ sender: box.win.webContents }, patch);
+  const after = vm.runInContext('config.data', box.ctx);
+  assert.equal(after.providers.find((p) => p.id === 'y').enabled, true, '自动启用成功的源不被脏设置页整份回写关掉');
+  assert.deepEqual(Array.from(after.providersOff), [], '整份回写不入墓碑');
+  assert.equal(after.providers.find((p) => p.id === 'x').apiKey, 'edited', '用户真正的改动照旧写盘');
+});
+
+test('T-190 渲染端整份回写：不产生墓碑，也不覆盖主进程墓碑', async () => {
+  const box = t190HandlerSandbox({
+    providers: [
+      { id: 'a', type: 'newapi', name: 'A', enabled: true },
+      { id: 'b', type: 'newapi', name: 'B', enabled: false },
+    ],
+    providersOff: ['b'],
+  });
+  await box.handlers['config:set']({ sender: box.win.webContents }, {
+    providers: [
+      { id: 'a', type: 'newapi', name: 'A', enabled: true },
+      { id: 'b', type: 'newapi', name: 'B', enabled: false },
+    ],
+    providersOff: ['a', 'zzz'],
+  });
+  const after = vm.runInContext('config.data', box.ctx);
+  assert.deepEqual(Array.from(after.providersOff), ['b'], '渲染端整份回写不产生也不覆盖主进程墓碑');
+  assert.equal(after.providers.find((p) => p.id === 'a').enabled, true, '未改动的源保持原状');
+});
+
+test('T-190 补种尊重墓碑：墓碑里的 moonshot / minimax 配上 Key 也不启用', () => {
+  const moon = require('../src/main/providers/moonshot');
+  const mini = require('../src/main/providers/minimax');
+  const off = new Set(['kimi-api']);
+  const p1 = [{ id: 'kimi-api', type: 'moonshot', name: 'Kimi API', enabled: false, apiKey: '' }];
+  assert.equal(moon.seedProvider(p1, { baseUrl: 'https://api.moonshot.cn', apiKey: 'sk-x' }, off), true, '缺 Key 的条目补了 Key');
+  assert.equal(p1[0].apiKey, 'sk-x', '补 Key 照常');
+  assert.equal(p1[0].enabled, false, '墓碑里的 moonshot 源不启用');
+  const p2 = [{ id: 'kimi-api', type: 'moonshot', name: 'Kimi API', enabled: false, apiKey: '' }];
+  moon.seedProvider(p2, { baseUrl: 'https://api.moonshot.cn', apiKey: 'sk-x' }, []);
+  assert.equal(p2[0].enabled, true, '不在墓碑里的 moonshot 源照旧启用');
+
+  const m1 = [{ id: 'minimax-plan', type: 'minimax', name: 'MiniMax M Plan', enabled: false, apiKey: '', auth: 'plan' }];
+  assert.equal(mini.seedProvider(m1, [{ auth: 'plan', baseUrl: 'https://www.minimax.cn', apiKey: 'mm-x' }], new Set(['minimax-plan'])), true, '缺 Key 的条目补了 Key');
+  assert.equal(m1[0].apiKey, 'mm-x', '补 Key 照常');
+  assert.equal(m1[0].enabled, false, '墓碑里的 minimax 源不启用');
+  const m2 = [{ id: 'minimax-plan', type: 'minimax', name: 'MiniMax M Plan', enabled: false, apiKey: '', auth: 'plan' }];
+  mini.seedProvider(m2, [{ auth: 'plan', baseUrl: 'https://www.minimax.cn', apiKey: 'mm-x' }], []);
+  assert.equal(m2[0].enabled, true, '不在墓碑里的 minimax 源照旧启用');
+});
+
+test('T-190 启动补种：主进程把墓碑传给补种函数，墓碑里的源补种后仍不启用', () => {
+  const moon = require('../src/main/providers/moonshot');
+  const mini = require('../src/main/providers/minimax');
+  const configData = {
+    providers: [
+      { id: 'kimi-api', type: 'moonshot', name: 'Kimi API', enabled: false, apiKey: '' },
+      { id: 'minimax-plan', type: 'minimax', name: 'MiniMax M Plan', enabled: false, apiKey: '', auth: 'plan' },
+    ],
+    providersOff: ['kimi-api', 'minimax-plan'],
+  };
+  let saved = 0;
+  const ctx = vm.createContext({
+    config: { data: configData, save: () => { saved += 1; return true; } },
+    homeDir: () => 'C:/tmp',
+    providersOff: () => configData.providersOff,
+    require: (id) => {
+      if (id === './providers/moonshot') return { ...moon, detectFromZcode: () => ({ baseUrl: 'https://api.moonshot.cn', apiKey: 'sk-x' }) };
+      if (id === './providers/minimax') return { ...mini, detectFromZcode: () => [{ auth: 'plan', baseUrl: 'https://www.minimax.cn', apiKey: 'mm-x' }] };
+      return require(id);
+    },
+  });
+  try {
+    vm.runInContext(t190SeedBlock, ctx);
+    assert.equal(configData.providers[0].apiKey, 'sk-x', '补种补上了 Key');
+    assert.equal(configData.providers[0].enabled, false, '墓碑里的 moonshot 源补种后仍不启用');
+    assert.equal(configData.providers[1].apiKey, 'mm-x', '补种补上了 Key');
+    assert.equal(configData.providers[1].enabled, false, '墓碑里的 minimax 源补种后仍不启用');
+    assert.equal(saved, 2, '补种有改动才写盘');
+  } finally {
+    // 补种函数带的是模块级默认墓碑：用完清掉，别影响别的用例。
+    moon.setOffIds([]);
+    mini.setOffIds([]);
+  }
+});
+
+test('T-190 providers:auto-restore 与 providers:toggle 只认设置窗口', async () => {
+  const box = t190HandlerSandbox({
+    providers: [{ id: 'a', type: 'newapi', name: 'A', enabled: false }],
+    providersOff: ['a'],
+  });
+  const grab = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+  const e1 = await grab(() => box.handlers['providers:auto-restore']({ sender: 'other-window' }, 'a'));
+  assert.ok(e1 && /仅设置窗口/.test(String(e1.message)), '非设置窗口不能恢复自动');
+  const e2 = await grab(() => box.handlers['providers:toggle']({ sender: 'other-window' }, { id: 'a', enabled: true }));
+  assert.ok(e2 && /仅设置窗口/.test(String(e2.message)), '非设置窗口不能切换启用');
+  assert.deepEqual(Array.from(box.configData.providersOff), ['a'], '被拒的调用不改墓碑');
+});
+
+test('T-190 cc-switch 闸门缓存：TTL 内不重复开库，过期后重新查询', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const home = t188Home('aipet-t190-ttl-');
+  fs.mkdirSync(path.join(home, '.cc-switch'), { recursive: true });
+  const file = path.join(home, '.cc-switch', 'cc-switch.db');
+  const db = new DatabaseSync(file);
+  db.exec('create table providers (id text, app_type text, name text, is_current integer)');
+  db.prepare('insert into providers values (?,?,?,?)').run('cc-1', 'claude', '当前中转', 1);
+  db.close();
+  const clock = { now: 1000000 };
+  const box = t188Sandbox({ home, providers: [], clock });
+  const rows1 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
+  assert.equal(rows1.length, 1, '首次查询拿到当前生效的中转站');
+  // TTL 内：库变了也不重新查。
+  const db2 = new DatabaseSync(file);
+  db2.prepare('update providers set is_current = 0 where id = ?').run('cc-1');
+  db2.close();
+  const rows2 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
+  assert.equal(rows2.length, 1, 'TTL 内沿用缓存，不重复开库');
+  // TTL 过后：重新查库。
+  clock.now += 61000;
+  const rows3 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
+  assert.equal(rows3.length, 0, 'TTL 过后重新查询，能看到用户切走的中转站');
 });

@@ -183,6 +183,7 @@ try {
 try {
   const ps = config.data.providers || [];
   const moonshot = require('./providers/moonshot');
+  moonshot.setOffIds(providersOff()); // 墓碑里的源只补 Key，不启用
   const detected = moonshot.detectFromZcode({ home: homeDir() });
   if (moonshot.seedProvider(ps, detected)) config.save();
 } catch (_) { /* 配置/用户目录还没成形就不迁移 */ }
@@ -191,6 +192,7 @@ try {
 try {
   const ps = config.data.providers || [];
   const minimax = require('./providers/minimax');
+  minimax.setOffIds(providersOff()); // 墓碑里的源只补 Key，不启用
   const detected = minimax.detectFromZcode({ home: homeDir() });
   if (minimax.seedProvider(ps, detected)) config.save();
 } catch (_) { /* 配置/用户目录还没成形就不迁移 */ }
@@ -1309,25 +1311,27 @@ const autoEnableTried = new Set();
 // cc-switch 的应用类型 → 本机工具键（只认当前生效的中转站）。
 const CC_SWITCH_TOOL = { claude: 'claude', codex: 'codex', gemini: 'gemini' };
 let ccSwitchRows = null;
+let ccSwitchRowsAt = 0;
+// 闸门缓存 TTL：运行期间用户把 cc-switch 切到另一个中转站，最多一分钟内感知到。
+const CC_SWITCH_TTL_MS = 60000;
 
 // 用户显式停用的源（墓碑）：只认主进程这一份。
 function providersOff() {
   return Array.isArray(config.data.providersOff) ? config.data.providersOff : [];
 }
 
-// 用户显式停用记进墓碑，重新启用出墓碑；渲染端整份回写不覆盖主进程这一份。
-function updateProviderTombstones(beforeEnabled) {
+// enabled 的写入口只有「设置页显式切换」。设置页整份回写时：
+// 停用一律忽略（用户没碰过的源不能被静默关掉），启用只对不在墓碑里的源生效。
+function applyProviderEnabled(beforeEnabled) {
   const off = new Set(providersOff());
-  const ids = new Set();
   for (const p of config.data.providers || []) {
     if (!p || !p.id) continue;
-    ids.add(p.id);
     const was = beforeEnabled.get(p.id);
-    if (was === undefined) continue;
-    if (was && !p.enabled) off.add(p.id);
-    else if (!was && p.enabled) off.delete(p.id);
+    if (was === undefined) continue; // 新加的源：听渲染端的
+    if (was) { p.enabled = true; continue; } // 主进程已启用：整份回写不能把它关掉
+    if (p.enabled && !off.has(p.id)) continue; // 停用→启用：不在墓碑里才生效
+    p.enabled = false; // 墓碑里的源不因整份回写复活
   }
-  config.data.providersOff = [...off].filter((id) => ids.has(id));
 }
 
 // 主机名：端口/路径不算（同一站点不同路径仍按同一站点比）。
@@ -1355,7 +1359,8 @@ function nativeToolOf(p) {
 
 // cc-switch 当前生效的条目（只读；不碰 settings_config 里的明文密钥）。
 function ccSwitchCurrentRows() {
-  if (ccSwitchRows) return ccSwitchRows;
+  const now = Date.now();
+  if (ccSwitchRows && now - ccSwitchRowsAt < CC_SWITCH_TTL_MS) return ccSwitchRows;
   const rows = [];
   try {
     const { DatabaseSync } = require('node:sqlite');
@@ -1366,6 +1371,7 @@ function ccSwitchCurrentRows() {
     } finally { db.close(); }
   } catch (_) { /* 没有 cc-switch 或读不了：没有闸门，中转站一律不自动启用 */ }
   ccSwitchRows = rows;
+  ccSwitchRowsAt = now;
   return rows;
 }
 
@@ -4384,13 +4390,13 @@ ipcMain.on('pet:recover', () => {
 ipcMain.handle('config:get', () => config.data);
 ipcMain.handle('config:set', (e, next) => {
   const previousProviders = next.providers ? enabledProviders() : null;
-  // 墓碑差分要全量 enabled 快照（含停用的源）。
+  // enabled 的基准快照（含停用的源）：整份回写不得把主进程已启用的源关掉。
   const beforeEnabled = new Map((config.data.providers || []).map((p) => [p.id, !!p.enabled]));
   const appearance = next.appearance;
   const rest = { ...next }; delete rest.appearance;
   delete rest.providersOff; // 墓碑只认主进程这一份，渲染端整份回写不覆盖
   config.data = deepMerge(config.data, rest);
-  updateProviderTombstones(beforeEnabled);
+  applyProviderEnabled(beforeEnabled);
   if (next.features && typeof next.features.handoff === 'boolean' && !next.components) {
     config.data.components.handoff = next.features.handoff;
   }
@@ -4421,9 +4427,29 @@ ipcMain.handle('config:set', (e, next) => {
 ipcMain.handle('provider:test', async (e, p) => providers.fetchSnapshot(p, { wantModels: false }));
 // 「恢复自动」：把源从墓碑里去掉，之后它就能被自动启用重新捡起来。
 ipcMain.handle('providers:auto-restore', (e, id) => {
+  if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可恢复自动');
   const key = typeof id === 'string' ? id : '';
   if (!key) throw new Error('缺少额度源 id');
   config.data.providersOff = providersOff().filter((x) => x !== key);
+  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  pushData();
+  if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
+  return config.data;
+});
+// 启用开关 = 用户的显式动作：当场入/出墓碑。墓碑只由这一步产生，
+// 设置页整份回写不产生墓碑（否则用户没碰过的源会被悄悄关掉并永久墓碑化）。
+ipcMain.handle('providers:toggle', (e, payload) => {
+  if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可切换额度源');
+  const id = payload && typeof payload.id === 'string' ? payload.id : '';
+  const enabled = !!(payload && payload.enabled);
+  if (!id) throw new Error('缺少额度源 id');
+  const p = (config.data.providers || []).find((x) => x && x.id === id);
+  if (!p) throw new Error('找不到这个额度源');
+  p.enabled = enabled;
+  const off = new Set(providersOff());
+  if (enabled) off.delete(id); else off.add(id);
+  const ids = new Set((config.data.providers || []).map((x) => x && x.id).filter(Boolean));
+  config.data.providersOff = [...off].filter((x) => ids.has(x));
   if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');

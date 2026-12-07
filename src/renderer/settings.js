@@ -460,11 +460,33 @@
       else out.removeAttribute('title');
     });
   }
-  $('#providers').addEventListener('input', (e) => {
+  // 启用开关是用户的显式动作：主进程当场入/出墓碑（墓碑只由这一步产生）。
+  // 不再靠整份回写猜意图——设置页拿着旧快照整份回写时，会把用户没碰过的源悄悄关掉。
+  async function toggleProviderEnabled(p, want) {
+    const id = p && p.id;
+    if (!id) return;
+    try {
+      const saved = await window.pet.invoke('providers:toggle', { id, enabled: !!want });
+      if (saved) {
+        cfg.providersOff = saved.providersOff || [];
+        if (baseline) baseline.providersOff = clone(cfg.providersOff);
+      }
+      p.enabled = !!want;
+      if (baseline && Array.isArray(baseline.providers)) {
+        const bi = baseline.providers.findIndex((x) => x && x.id === id);
+        if (bi >= 0) baseline.providers[bi].enabled = p.enabled;
+      }
+      renderProviders();
+    } catch (err) {
+      setSaveState('error', '切换失败：' + ((err && err.message) || err));
+      renderProviders();
+    }
+  }
+  $('#providers').addEventListener('input', async (e) => {
     const card = e.target.closest('.prov'); if (!card) return;
     const p = cfg.providers[+card.dataset.i]; const f = e.target.dataset.f; if (!f) return;
+    if (f === 'enabled') { await toggleProviderEnabled(p, e.target.checked); return; }
     p[f] = e.target.type === 'checkbox' ? e.target.checked : (e.target.type === 'number' ? Number(e.target.value) : e.target.value);
-    if (f === 'enabled') card.classList.toggle('off', !p.enabled);
     markDirty();
   });
   $('#providers').addEventListener('click', async (e) => {
