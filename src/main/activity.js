@@ -58,6 +58,27 @@ function minimaxActivity(dbPath) {
   finally { try { db.close(); } catch (_) { /* */ } }
 }
 
+// Antigravity：~/.gemini/antigravity/conversation_summaries.db 的 last_user_input_time 是真人输入时间（UTC 文本）。
+// 0001-01-01 是「还没输入过」的哨兵行，要滤掉，否则 Date.parse 会给出 2001 年的假时间。
+// 读库失败/无行/解析失败/未来时间一律返回 0，不影响其它工具。
+function antigravityActivity(dbPath) {
+  if (!dbPath) return 0;
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch (_) { return 0; }
+  try {
+    const m = db.prepare("select max(last_user_input_time) t from conversation_summaries where last_user_input_time not like '0001%'").get();
+    const raw = m && m.t ? String(m.t) : '';
+    if (!raw) return 0;
+    const at = Date.parse(raw);
+    if (!at || at > Date.now()) return 0;
+    return at;
+  } catch (_) { return 0; }
+  finally { try { db.close(); } catch (_) { /* */ } }
+}
+
 // Qoder：~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl，Claude Code 同构。
 // Qoder 会把工具结果也写成 type:'user'（带 toolUseResult / content[].type='tool_result'），
 // 那不是人打的字；activity 只认真正的用户消息（文本），assistant 与文件 mtime 同样不算。
@@ -193,6 +214,9 @@ function detect(cfg, providers, agents = []) {
   const minimaxDb = (agents.find((a) => a && a.id === 'minimax-code' && a.sessionDb) || {}).sessionDb
     || (require('./config').AGENT_PRESETS.find((a) => a.id === 'minimax-code') || {}).sessionDb;
   if (minimaxDb) { const t = minimaxActivity(minimaxDb); if (t) det['minimax-code'] = Math.max(det['minimax-code'] || 0, t); }
+  // Antigravity：预置没有 dir，会话在 sqlite；只认用户已加进工具列表的 agent（它的 sessionDb 来自预置）。
+  const antigravityDb = (agents.find((a) => a && a.id === 'antigravity' && a.sessionDb) || {}).sessionDb;
+  if (antigravityDb) { const t = antigravityActivity(antigravityDb); if (t) det['antigravity'] = Math.max(det['antigravity'] || 0, t); }
   // Qoder：预置的 dir 是 projects 根，下面还有一层「项目目录」；测试可用 agent.dir 覆盖。
   const qoderDir = (agents.find((a) => a && a.id === 'qoder' && a.dir) || {}).dir
     || (require('./config').AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir;
@@ -317,4 +341,4 @@ function selectCharacter({ appearance, foreground = {}, recent = {}, activity = 
   if (activity.active) { const character = charOf(activity.active); if (character) return { character, why: `最近活跃 ${activity.active}` }; }
   return { character: appearance.favorite || 'deepseek', why: '空闲，回落角色' };
 }
-module.exports = { detect, detectClaudeDirs, wslDistros, qoderActivity, characterForTitle, characterForWindow, routeForWindow, codexRoute, claudeRoute, selectCharacter, isBrowserWindow, browserPageTitle, webCharacter, WINDOW_RULES };
+module.exports = { detect, detectClaudeDirs, wslDistros, qoderActivity, antigravityActivity, characterForTitle, characterForWindow, routeForWindow, codexRoute, claudeRoute, selectCharacter, isBrowserWindow, browserPageTitle, webCharacter, WINDOW_RULES };

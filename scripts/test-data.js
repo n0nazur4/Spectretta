@@ -10275,3 +10275,61 @@ test('T-190 cc-switch 闸门缓存：TTL 内不重复开库，过期后重新查
   const rows3 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
   assert.equal(rows3.length, 0, 'TTL 过后重新查询，能看到用户切走的中转站');
 });
+
+// —— Antigravity 接入（T-192）：只做工具接入，活动信号来自 sqlite ——
+// ~/.gemini/antigravity/conversation_summaries.db 的 last_user_input_time 是真人输入时间（UTC 文本）。
+
+const antigravityConvDb = (dir, name, rows) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dbPath = path.join(dir, name);
+  const db = new DatabaseSync(dbPath);
+  db.exec('create table conversation_summaries (id integer primary key, last_user_input_time text)');
+  rows.forEach((v, i) => db.prepare('insert into conversation_summaries (id, last_user_input_time) values (?, ?)').run(i + 1, v));
+  db.close();
+  return dbPath;
+};
+const utcText = (ms) => new Date(ms).toISOString().replace('T', ' ').replace('Z', '+00:00');
+
+test('Antigravity activity takes the newest real user input and skips the 0001 sentinel', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-antigravity-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-antigravity-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const at = Date.now() - 5000;
+  const dbPath = antigravityConvDb(dir, 'conv.db', ['0001-01-01 00:00:00+00:00', utcText(at - 60000), utcText(at)]);
+  assert.equal(activity.antigravityActivity(dbPath), at);
+});
+
+test('Antigravity activity stays 0 for sentinel-only, missing, unparsable and future input', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-antigravity-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-antigravity-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  // 整表都是「还没输入过」的哨兵
+  const onlySentinel = antigravityConvDb(dir, 'sentinel.db', ['0001-01-01 00:00:00+00:00']);
+  assert.equal(activity.antigravityActivity(onlySentinel), 0);
+  // 库不存在
+  assert.equal(activity.antigravityActivity(path.join(dir, 'nope.db')), 0);
+  // 时间戳解析不了
+  const bad = antigravityConvDb(dir, 'bad.db', ['not-a-time']);
+  assert.equal(activity.antigravityActivity(bad), 0);
+  // 时间在未来
+  const future = antigravityConvDb(dir, 'future.db', [utcText(Date.now() + 3600 * 1000)]);
+  assert.equal(activity.antigravityActivity(future), 0);
+});
+
+test('Antigravity reaches detect only through the sessionDb of an added agent', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-antigravity-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-antigravity-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const at = Date.now() - 5000;
+  const dbPath = antigravityConvDb(dir, 'conv.db', [utcText(at)]);
+  const qoder = isolatedQoder(path.join(dir, 'qoder-projects'));
+  const r = activity.detect({}, [], [{ id: 'antigravity', sessionDb: dbPath }, qoder]);
+  assert.equal(r.details['antigravity'], at);
+  const missing = activity.detect({}, [], [{ id: 'antigravity', sessionDb: path.join(dir, 'nope.db') }, qoder]);
+  assert.equal('antigravity' in missing.details, false);
+});
+
+test('Antigravity preset is a sessionDb tool without a session directory', () => {
+  const preset = require('../src/main/config').AGENT_PRESETS.find((a) => a.id === 'antigravity');
+  assert.ok(preset, 'AGENT_PRESETS 应包含 antigravity');
+  assert.ok(preset.sessionDb && preset.sessionDb.includes('conversation_summaries.db'), '活动来源是 conversation_summaries.db');
+  assert.equal(preset.dir, undefined, 'Antigravity 不填 dir');
+  assert.equal(preset.process, 'Antigravity.exe');
+});

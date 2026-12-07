@@ -20,6 +20,9 @@ const AGENT_PRESETS = [
   // MiniMax Code 只有精确进程名可认（exe 名含空格，别写成通配）。会话在 sqlite，不填 dir/modelFile（不走目录扫描）。
   // sessionDb 是只读活动/会话来源：~/.minimax/v2/sqlite/runtime-state.sqlite（WAL 模式）。
   { id: 'minimax-code', name: 'MiniMax Code', process: 'MiniMax Code.exe', look: 'minimax', sessionDb: path.join(WIN_HOME, '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite'), url: 'https://www.minimax.io' },
+  // Antigravity：会话在 ~/.gemini/antigravity 的 sqlite（不填 dir：目录里后台 agent 常驻写，mtime 噪声大）。
+  // sessionDb 是只读活动来源：conversation_summaries.last_user_input_time = 最近一次真人输入时间。
+  { id: 'antigravity', name: 'Antigravity', process: 'Antigravity.exe', look: 'gemini', sessionDb: path.join(WIN_HOME, '.gemini', 'antigravity', 'conversation_summaries.db'), url: 'https://antigravity.google' },
   { id: 'yuanbao', name: '元宝', process: 'yuanbao.exe', title: '^腾讯元宝', look: 'deepseek', url: 'https://yuanbao.tencent.com' },
 ];
 
