@@ -47,7 +47,7 @@
       ? `额度快照截至 ${clock}，${name} 下次取数后自动更新`
       : `${name} 额度是最近一次快照，下次取数后自动更新`;
   }
-  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote };
+  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote, snapshotClock };
   if (typeof module === 'object' && module.exports) module.exports = usage;
   else root.PetUsage = usage;
 })(typeof globalThis === 'object' ? globalThis : this);

@@ -176,7 +176,16 @@
   // characterData 观察会把每一帧都变成一次 fitBubble → fitCopy（最多 14 轮强制同步布局）。
   // 滚动期间直接跳过；开始前已由文本变更排过一次，结束后由 resume() 补一次。
   let rolling = false;
+  // T-158：pet.js 的滚动靠 setTimeout → rAF 收尾；窗口被隐藏/遮挡时 rAF 不触发，resume 永远等不到，
+  // rolling 会永久短路重排（ResizeObserver / MutationObserver / data 推送全部失效）。
+  // 挂起期间每次有人要重排都把兜底往后推 2000ms（> 250ms 延迟 + 700ms 滚动）：
+  // 正常滚动每帧都在续期不会抢跑；rAF 死掉后最后一次请求 2 秒到点强制恢复一次。
+  let rollGuard = 0;
   function scheduleFit() {
+    if (rolling) {
+      clearTimeout(rollGuard);
+      rollGuard = setTimeout(() => window.PetBubbleFit.resume(), 2000);
+    }
     if (frame || rolling) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
@@ -187,6 +196,8 @@
   window.PetBubbleFit = {
     suspend() { rolling = true; },
     resume() {
+      clearTimeout(rollGuard);
+      rollGuard = 0;
       if (!rolling) return;
       rolling = false;
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
