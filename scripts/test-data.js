@@ -725,6 +725,23 @@ test('new built-in providers reach old configs once; deleted defaults never resu
   assert.deepEqual(reloaded.providers.map((p) => p.id), ['cursor'], '用户删除过的内置服务商不再复活');
 });
 
+test('old config no longer gets an enabled qoder source by default', (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-default-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-default-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'config.json');
+  // 老配置里没有 qoder 条目：补默认项时不再默认启用
+  fs.writeFileSync(file, JSON.stringify({ providers: [{ id: 'deepseek', type: 'deepseek', enabled: false }] }));
+  const data = new JsonStore(file, defaultConfig).load();
+  const qoder = data.providers.find((p) => p.id === 'qoder');
+  assert.ok(qoder, 'qoder 条目仍在');
+  assert.equal(qoder.enabled, false, 'qoder 额度源默认停用');
+
+  // 用户自己开过的照旧保留（不做自动启用，也不自动关停用户的选择）
+  fs.writeFileSync(file, JSON.stringify({ providers: [{ id: 'qoder', type: 'qoder', enabled: true }] }));
+  const kept = new JsonStore(file, defaultConfig).load();
+  assert.equal(kept.providers.find((p) => p.id === 'qoder').enabled, true, '用户显式启用的 qoder 源不受默认改动影响');
+});
 test('failed quip roles retry after backoff; successful roles wait their normal interval', () => {
   const now = 2000000000000, state = { updatedAt: now - 60000, characterAt: { codex: now - 60000 }, failed: ['claude'], retryAfter: now + 60000 };
   assert.deepEqual(dueCharacters({ intervalHours: 24 }, state, ['codex', 'claude'], now), []);
@@ -2428,7 +2445,9 @@ test('character submenu follows tool availability: absent characters vanish, aut
   const saves = [], pushes = [], picks = [];
   const mk = (character) => vm.createContext({
     ...capabilityStubs(true),
-    config: { data: { appearance: { character, scale: 1, sound: 'off', peakMode: 'default', bubbleOn: true, quipsOn: true, alwaysOnTop: true, snapScreen: true, snapWindows: false }, autostart: false }, saveSoon: () => saves.push(character) },
+    // 角色清单现在按「预设 + 配置条目」双信号判定（见 availableCharacters），这两个是它要的输入。
+    AGENT_PRESETS: [],
+    config: { data: { appearance: { character, scale: 1, sound: 'off', peakMode: 'default', bubbleOn: true, quipsOn: true, alwaysOnTop: true, snapScreen: true, snapWindows: false }, agents: [], autostart: false }, saveSoon: () => saves.push(character) },
     state: { data: { notifications: [] } },
     allCharacters: () => [],
     setAppearance: (patch) => picks.push(patch.character),
@@ -2490,6 +2509,42 @@ test('character submenu follows tool availability: absent characters vanish, aut
   assert.deepEqual(saves, ['kimi'], '存在选中不触发保存');
   vm.runInContext('buildMenuTemplate().find(m => m.id === "appearance").submenu.find(m => m.id === "character").submenu.find(m => m.label === "Grok 娘 · xAI").click()', ctx2);
   assert.deepEqual(picks, ['grok'], '存在角色点击行为在册');
+});
+
+test('portrait-only character with a preset hides when its tool entry is deleted; pure portraits stay', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const slice = source.slice(source.indexOf('function availableCharacters('), source.indexOf('function menuCharacters('));
+  const mk = ({ agents, presets, spec, dirExists }) => vm.createContext({
+    config: { data: { agents } },
+    AGENT_PRESETS: presets,
+    CHARACTERS: [
+      { id: 'qoder', name: 'Qoder 娘 · Qoder', portraitOnly: true },
+      { id: 'mimo', name: 'MiMo 娘', portraitOnly: true },
+      { id: 'grok', name: 'Grok 娘 · xAI' },
+    ],
+    launcher: { resolve: (id) => ({ id }), menuAvailable: () => true, agentSpec: () => spec },
+    launchCfg: () => ({}),
+    agents: () => [],
+    portraitOnly: (id) => id === 'qoder' || id === 'mimo',
+    fs: { existsSync: () => dirExists },
+  });
+  const run = (ctx) => Array.from(vm.runInContext('availableCharacters()', ctx)).map((c) => c.id);
+  const preset = { id: 'qoder', name: 'Qoder', dir: 'C:\\qoder-projects' };
+
+  // 用户删了这个工具条目 → 有预设也不占菜单（本机 ~/.qoder-cn/projects 恒存在，不能用目录判断「已删除」）
+  const deleted = mk({ agents: [], presets: [preset], spec: { kind: 'app' }, dirExists: true });
+  vm.runInContext(slice, deleted);
+  assert.deepEqual(run(deleted), ['mimo', 'grok'], '有预设但配置里没有条目 → 隐藏；纯立绘与普通角色照旧');
+
+  // 条目在 + 本机装了 → 照旧可选
+  const installed = mk({ agents: [{ id: 'qoder' }], presets: [preset], spec: { kind: 'app' }, dirExists: true });
+  vm.runInContext(slice, installed);
+  assert.deepEqual(run(installed), ['qoder', 'mimo', 'grok'], '条目在且本机装了 → 角色可选');
+
+  // 条目在但本机没装 → 不占菜单（与首启播种同口径）
+  const notInstalled = mk({ agents: [{ id: 'qoder' }], presets: [preset], spec: { kind: 'url' }, dirExists: false });
+  vm.runInContext(slice, notInstalled);
+  assert.deepEqual(run(notInstalled), ['mimo', 'grok'], '条目在但本机没装 → 不占菜单');
 });
 
 test('kimi quota source reseeding follows tool availability: deleted source stays deleted, present tool seeds, explicit entries untouched', () => {
@@ -3600,8 +3655,11 @@ test('pushData carries the tray-caliber character list and falls back before res
     whyCharacter: () => '',
     activeProviderIds: () => [], focusedQuotaRoute: () => null,
     providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
   });
-  vm.runInContext(source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('function toolBoundProviderAlive('), source.indexOf('\n}', source.indexOf('function toolBoundProviderAlive(')) + 2)
+    + source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace(')), ctx);
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(order, ['menuCharacters', 'resolveCharacter'], '先做同口径回退再解析当前角色，托盘/面板/实际角色一致');
   const payload = sent.find(([w, ch]) => w === 'pet' && ch === 'data')[2];
@@ -3643,6 +3701,100 @@ test('pushData carries the tray-caliber character list and falls back before res
   assert.equal(sent.at(-1)[2].currentModelLabel, 'ZCode · MiniMax M2', '前台无标签时回退最近输入');
 });
 
+test('quota rows drop providers whose tool was deleted (quotaProviderIds) while config.providers keeps the entry', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const helperStart = source.indexOf('function toolBoundProviderAlive(');
+  const helperEnd = source.indexOf('\n}', helperStart) + 2;
+  const helper = source.slice(helperStart, helperEnd);
+  const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
+  const sent = [];
+  const cfg = { data: { refresh: {}, agents: [], providers: [{ id: 'qoder', type: 'qoder', enabled: true }] } };
+  const ctx = vm.createContext({
+    menuCharacters: () => [],
+    resolveCharacter: () => 'grok',
+    currentCharacter: null, currentLaunchTarget: null,
+    launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
+    updateTrayMenu: () => {},
+    state: { data: { snapshots: {}, ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [] } },
+    publicConfig: () => cfg.data,
+    config: cfg,
+    enabledProviders: () => [{ id: 'qoder', type: 'qoder', enabled: true }],
+    usageRate: { rates: () => ({}) },
+    codexWorking: false,
+    lastActivity: null,
+    ...capabilityStubs(true),
+    allCharacters: () => [{ id: 'grok', name: 'Grok 娘 · xAI' }],
+    characterImages: () => ({}),
+    sendPet: (ch, p) => sent.push(p),
+    sendSettings: () => {},
+    sendPanel: () => {},
+    winsnap: { available: () => false },
+    refreshing: false,
+    launcher: { resolve: () => ({ label: 'Codex' }) },
+    launchCfg: () => ({}),
+    whyCharacter: () => '',
+    activeProviderIds: () => [], focusedQuotaRoute: () => null,
+    providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
+  });
+  vm.runInContext(helper + '\n' + push, ctx);
+  vm.runInContext('pushData()', ctx);
+  const payload = sent.at(-1);
+  assert.deepEqual(payload.quotaProviderIds, [], '工具被删掉的额度源不占额度行');
+  assert.deepEqual(payload.config.providers.map((p) => p.id), ['qoder'], 'config.providers 保留原条目，设置页仍可管理');
+
+  // 工具条目还在 → 额度源照旧占行
+  ctx.config.data.agents = [{ id: 'qoder' }];
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['qoder'], '工具条目还在时额度源照旧渲染');
+});
+
+test('API-key sources without a local tool are never filtered out of quotaProviderIds', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const helperStart = source.indexOf('function toolBoundProviderAlive(');
+  const helperEnd = source.indexOf('\n}', helperStart) + 2;
+  const helper = source.slice(helperStart, helperEnd);
+  const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
+  const sent = [];
+  const cfg = { data: { refresh: {}, agents: [] } };
+  const ctx = vm.createContext({
+    menuCharacters: () => [],
+    resolveCharacter: () => 'grok',
+    currentCharacter: null, currentLaunchTarget: null,
+    launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
+    updateTrayMenu: () => {},
+    state: { data: { snapshots: {}, ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [] } },
+    publicConfig: () => cfg.data,
+    config: cfg,
+    enabledProviders: () => [
+      { id: 'deepseek', type: 'deepseek', enabled: true },
+      { id: 'kimi-api', type: 'moonshot', enabled: true },
+      { id: 'custom', type: 'newapi', enabled: true },
+    ],
+    usageRate: { rates: () => ({}) },
+    codexWorking: false,
+    lastActivity: null,
+    ...capabilityStubs(true),
+    allCharacters: () => [{ id: 'grok', name: 'Grok 娘 · xAI' }],
+    characterImages: () => ({}),
+    sendPet: (ch, p) => sent.push(p),
+    sendSettings: () => {},
+    sendPanel: () => {},
+    winsnap: { available: () => false },
+    refreshing: false,
+    launcher: { resolve: () => ({ label: 'Codex' }) },
+    launchCfg: () => ({}),
+    whyCharacter: () => '',
+    activeProviderIds: () => [], focusedQuotaRoute: () => null,
+    providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
+  });
+  vm.runInContext(helper + '\n' + push, ctx);
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['deepseek', 'kimi-api', 'custom'], '纯 API/Key 源没有本机工具，永不隐藏');
+});
 test('panel character dropdown shares the tray caliber: absent characters vanish, auto stays, hidden selection falls back', () => {
   const nodes = new Map();
   function element() {
@@ -7757,6 +7909,85 @@ test('T-109 老配置补新预设：无会话目录但本机找得到 exe 的预
 
 
 
+test('deleted agent preset does not resurrect on restart (agentsSeen tombstone); existing presets and model-field merge unaffected', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('if (config.data.agents) {');
+  const end = source.indexOf('config.data.agents = AGENT_PRESETS.filter(', start);
+  assert.ok(start >= 0 && end > start, '老配置补预设段存在');
+  const slice = source.slice(start, end);
+
+  const presets = () => ([
+    { id: 'minimax-code', name: 'MiniMax Code', process: 'MiniMax Code.exe', url: 'https://www.minimax.io' },
+    { id: 'pi', name: 'Pi', process: 'pi.exe', dir: path.join(os.tmpdir(), 't157-missing-pi'), modelFile: 'C:/pi/settings.json', url: 'https://pi.dev' },
+  ]);
+  const run = (agents, agentsSeen, specs, { dirExists = false } = {}) => {
+    const saves = [], trays = [], pushes = [];
+    const config = { data: { agents, agentsSeen }, save: () => saves.push(1) };
+    const ctx = vm.createContext({
+      config,
+      AGENT_PRESETS: presets(),
+      launcher: { agentSpec: (p) => specs[p.id] || null },
+      fs: { existsSync: () => dirExists },
+      updateTrayMenu: () => trays.push(1),
+      pushData: () => pushes.push(1),
+    });
+    vm.runInContext('function mergePresets() {\n' + slice + '\n}\nmergePresets();', ctx);
+    return { config, saves, trays, pushes };
+  };
+
+  // 删掉的预置不复活：agentsSeen 有墓碑 → 不补回
+  const deleted = run([], ['minimax-code', 'pi'], { 'minimax-code': { kind: 'app' } });
+  assert.deepEqual(t101Plain(deleted.config.data.agents).map((a) => a.id), [], '删过的预置不再复活');
+  assert.equal(deleted.saves.length, 0, '没有变化不写盘');
+
+  // 没墓碑的照旧补（升级后首次启动：agentsSeen 为空 → 行为与今天一致）
+  const fresh = run([], [], { 'minimax-code': { kind: 'app' } });
+  assert.deepEqual(t101Plain(fresh.config.data.agents).map((a) => a.id), ['minimax-code'], '没墓碑的预置照旧补进来');
+  assert.equal(fresh.saves.length, 1, '有新增才写盘');
+
+  // 已合入过的预置记进 agentsSeen，下次删除才不再复活
+  assert.deepEqual(t101Plain(fresh.config.data.agentsSeen), ['minimax-code'], '只记真合入过 agents 的预置 id（pi 没装，不打墓碑）');
+  const again = run(fresh.config.data.agents, fresh.config.data.agentsSeen, { 'minimax-code': { kind: 'app' } });
+  assert.equal(again.saves.length, 0, '第二次启动不再改 agents');
+  assert.deepEqual(t101Plain(again.config.data.agentsSeen), ['minimax-code'], 'agentsSeen 不重复累积');
+
+  // 首启没装的预置不该打墓碑：之后才装上的能补进来（性质②）
+  const later = run([], ['minimax-code'], { 'minimax-code': { kind: 'app' } }, { dirExists: true });
+  assert.deepEqual(t101Plain(later.config.data.agents.map((a) => a.id)), ['pi'], '之后才装的预置能补进来');
+  assert.deepEqual(t101Plain(later.config.data.agentsSeen), ['minimax-code', 'pi'], 'agentsSeen 记下补进来的预置 id');
+
+  // 没装过的预置不打墓碑（性质①）：dir 型同理
+  const notInstalled = run([], ['pi'], {}, { dirExists: true });
+  assert.deepEqual(t101Plain(notInstalled.config.data.agents.map((a) => a.id)), [], '没装的预置不补进来');
+
+  // 已有条目 + 新增模型字段：照旧合并，不受墓碑影响
+  const merged = run([{ id: 'pi', name: 'Pi' }], ['minimax-code', 'pi'], { 'minimax-code': { kind: 'app' } }, { dirExists: true });
+  assert.equal(merged.config.data.agents.find((a) => a.id === 'pi').modelFile, 'C:/pi/settings.json', '已有条目补上模型字段');
+  assert.equal(merged.saves.length, 1, '模型字段变了要写盘');
+});
+
+test('first-run agents seeding records agentsSeen so later deletions stick', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('config.data.agents = AGENT_PRESETS.filter(');
+  const end = source.indexOf('  });', start);
+  assert.ok(start >= 0 && end > start, '首启播种段存在');
+  const slice = source.slice(start, end);
+
+  const saves = [];
+  const config = { data: {}, save: () => saves.push(1) };
+  const ctx = vm.createContext({
+    config,
+    AGENT_PRESETS: [{ id: 'cursor', name: 'Cursor' }, { id: 'pi', name: 'Pi' }],
+    launcher: { agentSpec: (p) => (p.id === 'cursor' ? { kind: 'app' } : { kind: 'url' }) },
+    fs: { existsSync: () => false },
+    updateTrayMenu: () => {},
+    pushData: () => {},
+  });
+  vm.runInContext(slice, ctx);
+  assert.deepEqual(t101Plain(config.data.agents).map((a) => a.id), ['cursor'], '首启只播种本机装了的预置');
+  assert.deepEqual(t101Plain(config.data.agentsSeen), ['cursor'], '首启只记真播种进去的预置 id');
+  assert.equal(saves.length, 1, '首启播种要写盘');
+});
 test('T-111 cliPath 优先级：配置路径 > TEAM_PM_CLI > APPDATA 默认，相对路径忽略', (t) => {
   const projectStatus = require('../src/main/project-status');
   const previousEnv = process.env.TEAM_PM_CLI;
@@ -8596,6 +8827,140 @@ test('T-145 Qoder 无日志/企业模式时 ok:false 且不抛错', async (t) =>
   assert.match(enterprise.error, /企业/);
 });
 
+test('qoder snapshot marks unconfigured when there is no local log evidence, so failedCount and retry timer do not fire', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-unconfigured-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-unconfigured-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const qoder = require('../src/main/providers/qoder');
+
+  // 没装 / 没打开过 Qoder：本地没有日志证据 → 未配置，不是查询失败
+  const emptyLogs = path.join(dir, 'empty-logs');
+  fs.mkdirSync(emptyLogs, { recursive: true });
+  const empty = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: emptyLogs });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.unconfigured, true, '没有本地日志证据时标未配置');
+
+  // 日志在但没有额度摘要：同样未配置
+  const noSummaryLogs = path.join(dir, 'no-summary-logs');
+  qoderRun(noSummaryLogs, 'run-1', ['[2026-12-07T00:00:00.000Z] [INFO] [main] [Misc] 无关日志']);
+  const noSummary = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: noSummaryLogs });
+  assert.equal(noSummary.ok, false);
+  assert.equal(noSummary.unconfigured, true, '日志里没有额度快照时标未配置');
+
+  // 有可用快照 → 正常，不标未配置
+  const okLogs = path.join(dir, 'ok-logs');
+  qoderRun(okLogs, 'run-1', [qoderLogLine(Date.now() - 60e3, { userQuota: { total: 1000, used: 100, remaining: 900, percentage: 0.1 } })]);
+  const ok = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: okLogs });
+  assert.equal(ok.ok, true, ok.error);
+  assert.notEqual(ok.unconfigured, true, '成功时不标未配置');
+
+  // 主进程只在 !unconfigured 时计 failedCount → 未配置不触发失败补试定时器
+  const mainSource = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  assert.match(mainSource, /if \(!s\.unconfigured\) \{\s*failedCount\+\+;/, 'failedCount 只统计真实失败，未配置不计入');
+});
+test('readQoder reads only file tails and reuses the stat cache (no full-file read for large sessions)', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-tail-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-tail-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const projects = path.join(dir, 'projects');
+  isolatedQoder(projects);
+  const sessionDir = path.join(projects, 'encoded-project');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const sessionFile = path.join(sessionDir, 'session.jsonl');
+
+  // 大文件：主体是早期历史，真人输入与 assistant 模型都在尾部。
+  const filler = Array.from({ length: 6000 }, (_, i) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 3600e3 + i).toISOString(),
+    message: { role: 'assistant', model: 'gfmodel', content: [{ type: 'text', text: 'x'.repeat(300) }] },
+  })).join('\n');
+  const tail = [
+    JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 60e3).toISOString(), message: { role: 'user', content: '真正的用户输入' } }),
+    JSON.stringify({ type: 'assistant', timestamp: new Date(Date.now() - 30e3).toISOString(), message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '好' }] } }),
+  ].join('\n');
+  fs.writeFileSync(sessionFile, filler + '\n' + tail + '\n');
+  const size = fs.statSync(sessionFile).size;
+  assert.ok(size > 2 * 1024 * 1024, '夹具是大文件（' + size + ' 字节）');
+
+  // 装一个计数版 fs：整读会被记下来。
+  const realFs = require('fs');
+  const reads = [];
+  const spyFs = {
+    ...realFs,
+    readFileSync: (...a) => { reads.push({ full: a[0] }); return realFs.readFileSync(...a); },
+    readSync: (...a) => { reads.push({ bytes: a[3] }); return realFs.readSync(...a); },
+  };
+  const agentModel = mockedModule('src/main/agent-model.js', { fs: spyFs });
+
+  const syncReads = () => reads.filter((r) => r.bytes).length;
+  const info = agentModel.readQoder(projects);
+  assert.equal(info.ok, true, info.error);
+  assert.equal(info.model, 'claude-sonnet-4-5', '取到尾部 assistant 的真实模型名');
+  assert.equal(info.character, 'claude', '模型映射到对应角色');
+  assert.ok(info.at > 0, '真人输入时间取到');
+  assert.equal(reads.filter((r) => r.full === sessionFile).length, 0, '大文件不整读');
+  const readBytes = reads.filter((r) => r.bytes).reduce((sum, r) => sum + r.bytes, 0);
+  assert.ok(readBytes < size, '读到的字节数小于整文件（' + readBytes + ' < ' + size + '）');
+  // 冷启动两次尾部读：真人输入扫描 + 模型尾部扫描（真人输入扫描被整个删掉时这条也会红）
+  const cold = syncReads();
+  assert.equal(cold, 2, '冷启动两次尾部读：真人输入扫描 + 模型尾部扫描');
+
+  // stat 缓存：文件没变时不再重复读盘。
+  reads.length = 0;
+  const again = agentModel.readQoder(projects);
+  assert.equal(again.model, info.model, '第二次读结果一致');
+  assert.equal(reads.filter((r) => r.full === sessionFile).length, 0, '第二次也不整读');
+  assert.ok(syncReads() < cold, '第二次读盘次数必须少于第一次（stat 缓存命中）');
+  assert.equal(syncReads(), 1, '第二次只剩模型尾部那一次读盘，真人输入不再读盘');
+
+  // 缓存按 size+mtime 失效：文件一变就重新读盘。
+  fs.appendFileSync(sessionFile, JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 10e3).toISOString(),
+    message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '再补一句' }] },
+  }) + '\n');
+  reads.length = 0;
+  const third = agentModel.readQoder(projects);
+  assert.equal(third.model, 'claude-sonnet-4-5', '追加后读到的模型不变');
+  assert.equal(syncReads(), 2, '文件变了缓存失效：真人输入扫描 + 模型扫描各读一次');
+});
+
+test('readQoder picks the session whose last human input is outside the 16MB tail window', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-big-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-big-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const projects = path.join(dir, 'projects');
+  fs.mkdirSync(projects, { recursive: true });
+
+  // A：真人输入在文件开头，后面全是 assistant 输出（≈18MB）→ 16MB 尾部窗口看不到真人输入。
+  const dirA = path.join(projects, 'project-a');
+  fs.mkdirSync(dirA, { recursive: true });
+  const fileA = path.join(dirA, 'session-a.jsonl');
+  const head = JSON.stringify({
+    type: 'user', timestamp: new Date(Date.now() - 60e3).toISOString(),
+    message: { role: 'user', content: '开头的真人输入' },
+  });
+  const filler = [];
+  for (let i = 0; i < 60000; i++) filler.push(JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 3600e3 + i).toISOString(),
+    message: { role: 'assistant', model: 'gfmodel', content: [{ type: 'text', text: 'x'.repeat(160) }] },
+  }));
+  filler.push(JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 30e3).toISOString(),
+    message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '好' }] },
+  }));
+  fs.writeFileSync(fileA, [head].concat(filler).join('\n') + '\n');
+  const sizeA = fs.statSync(fileA).size;
+  assert.ok(sizeA > 16 * 1024 * 1024, '夹具必须超过 16MB（' + sizeA + ' 字节），否则测不出「尾部窗口漏掉真人输入」');
+
+  // B：小会话，真人输入更早（now-2h）→ 只能靠 A 的真人输入时间取胜。
+  const dirB = path.join(projects, 'project-b');
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.writeFileSync(path.join(dirB, 'session-b.jsonl'), [
+    JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 2 * 3600e3).toISOString(), message: { role: 'user', content: '早先的真人输入' } }),
+    JSON.stringify({ type: 'assistant', timestamp: new Date(Date.now() - 2 * 3600e3 + 1000).toISOString(), message: { role: 'assistant', model: 'gpt-5-codex', content: [{ type: 'text', text: 'ok' }] } }),
+  ].join('\n') + '\n');
+
+  const agentModel = require('../src/main/agent-model');
+  const info = agentModel.readQoder(projects);
+  assert.equal(info.ok, true, info.error);
+  assert.equal(info.model, 'claude-sonnet-4-5', '选中真人输入落在文件开头的那个会话');
+});
 test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   const providers = require('../src/main/providers');
   assert.equal(providers.TYPE_META.qoder.label, 'Qoder（本地额度快照）');
@@ -8606,7 +8971,7 @@ test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   const def = require('../src/main/config').defaultConfig().providers.find((p) => p.id === 'qoder');
   assert.ok(def, '默认配置带 qoder 源');
   assert.equal(def.type, 'qoder');
-  assert.equal(def.enabled, true);
+  assert.equal(def.enabled, false, 'qoder 额度源默认停用（T-157）');
   assert.equal(def.character, 'qoder');
 
   const { detectQuotaRoutes, providerTool } = require('../src/main/quota-route');
@@ -8617,4 +8982,133 @@ test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   assert.deepEqual(route([{ id: 'qoder', type: 'qoder', enabled: false }]), { mode: 'unmatched' });
   assert.deepEqual(route([{ id: 'a', type: 'qoder', enabled: true }, { id: 'b', type: 'qoder', enabled: true }]), { mode: 'manual' });
   assert.equal(providerTool({ type: 'qoder' }), 'qoder');
+});
+
+/* ---------- T-164 Qoder 额度快照回退到更旧的 run ---------- */
+
+// Qoder 每次启动新建一个 run，没打开过额度面板的 run 里一条 [AccountUsage] 都没有。
+// 用 mtime 排出新旧顺序，模拟「最新 run 是空的、上一个 run 才开过面板」。
+const qoderRunAt = (root, name, lines, mtimeMs) => {
+  const file = qoderRun(root, name, lines);
+  fs.utimesSync(file, new Date(mtimeMs), new Date(mtimeMs));
+  return file;
+};
+const qoderNoUsageLine = '[2026-12-07T00:00:00.000Z] [INFO] [main] [Misc] 无关日志';
+
+test('T-164 最新 run 没有快照时回退到次新 run 的真实额度', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  const at = now - 2 * 3600e3;
+  qoderRunAt(logs, 'run-new', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(at, {
+    userQuota: { total: 2000, used: 1500, remaining: 500, percentage: 0.75 },
+  })], at);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.at, at, 'at 用回退到的快照行内时间戳');
+  assert.equal(s.stale, false, '2 小时前的快照不算陈旧');
+  assert.equal(s.windows.length, 1);
+  assert.equal(s.windows[0].usedPercent, 75);
+  assert.equal(s.error, null, '回退到真实快照不算错误');
+  assert.notEqual(s.unconfigured, true, '回退到快照不算未配置');
+  assert.ok(s.extra.logFile.endsWith(path.join('run-old', 'main.log')), 'logFile 指向回退到的 run');
+});
+
+test('T-164 所有 run 都没有快照时仍是未配置', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-none-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-none-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  qoderRunAt(logs, 'run-1', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-2', [qoderNoUsageLine], now - 60e3);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, false);
+  assert.equal(s.unconfigured, true, '所有 run 都没有快照 = 未配置');
+  assert.match(s.error, /还没有额度快照/);
+  assert.equal(s.windows.length, 0);
+});
+
+test('T-164 回退上限为 4 个 run', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-limit-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-limit-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const now = Date.now();
+  const qoder = require('../src/main/providers/qoder');
+  const usage = { userQuota: { total: 1000, used: 400, remaining: 600, percentage: 0.4 } };
+
+  // 上限内：第 4 新的 run 才有快照 → 能回退到。
+  const inLimit = path.join(dir, 'in-limit');
+  for (let i = 1; i <= 3; i++) qoderRunAt(inLimit, 'run-' + i, [qoderNoUsageLine], now - i * 60e3);
+  qoderRunAt(inLimit, 'run-4', [qoderLogLine(now - 4 * 60e3, usage)], now - 4 * 60e3);
+  const a = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: inLimit });
+  assert.equal(a.ok, true, a.error);
+  assert.equal(a.windows[0].usedPercent, 40);
+
+  // 超出上限：共 5 个 run，只有最旧的一个有快照 → 不再往回找，按未配置处理。
+  const overLimit = path.join(dir, 'over-limit');
+  for (let i = 1; i <= 4; i++) qoderRunAt(overLimit, 'run-' + i, [qoderNoUsageLine], now - i * 60e3);
+  qoderRunAt(overLimit, 'run-5', [qoderLogLine(now - 5 * 60e3, usage)], now - 5 * 60e3);
+  const b = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: overLimit });
+  assert.equal(b.ok, false);
+  assert.equal(b.unconfigured, true, '超出 4 个 run 的上限就不再往回找');
+});
+
+test('T-169 跨 run 累积 sawMarker：次新 run 有 marker 但快照无效时也报「没有可用的额度快照」', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-sawmarker-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-sawmarker-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  // 最新 run 完全没有 [AccountUsage]；次新 run 有 marker 但快照无效（status 500）。
+  qoderRunAt(logs, 'run-new', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(now - 60e3, undefined, { status: 500 })], now - 60e3);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, false);
+  assert.match(s.error, /没有可用的额度快照/, '次新 run 见过 marker 就不能回落成「还没有额度快照」');
+  assert.doesNotMatch(s.error, /还没有额度快照/);
+});
+
+test('T-164 更新的 run 是企业模式时不回退到更旧 run 的个人额度', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-ent-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-ent-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  qoderRunAt(logs, 'run-new', [qoderLogLine(now - 60e3, undefined, { displayMode: 'enterprise' })], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(now - 2 * 3600e3, {
+    userQuota: { total: 2000, used: 1, remaining: 1999, percentage: 0.01 },
+  })], now - 2 * 3600e3);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, false);
+  assert.match(s.error, /企业/, '更新的企业证据优先，不跨 run 回退个人额度');
+});
+
+test('T-164 回退到的旧快照超过 6 小时标 stale 且不写错误', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-stale-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-stale-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  const at = now - 7 * 3600e3;
+  qoderRunAt(logs, 'run-new', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(at, {
+    userQuota: { total: 2000, used: 500, remaining: 1500, percentage: 0.25 },
+  })], at);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.stale, true, '超过 6 小时标陈旧');
+  assert.equal(s.error, null, '陈旧但有真实快照不算失败');
+
+  const { staleNote } = require('../src/shared/usage');
+  const note = staleNote(s, { id: 'qoder', type: 'qoder', name: 'Qoder' });
+  assert.match(note, /额度快照截至/);
+  assert.doesNotMatch(note, /失败/);
 });

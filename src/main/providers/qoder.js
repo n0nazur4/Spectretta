@@ -39,21 +39,22 @@ function readTail(file, limit = TAIL_BYTES) {
   return text;
 }
 
-// 最新 run：main.log 的 mtime 最大；mtime 相同按 run 目录名（形如 20261207-040009...）兜底。
-function newestRun(root) {
-  let best = null;
+// 最近的若干个 run：按 main.log 的 mtime 倒序（相同按目录名），最新在前。
+// Qoder 每次启动新建一个 run；没打开过额度面板的 run 里一条 [AccountUsage] 都没有，
+// 只看最新 run 会把「上次开过面板的会话」当成不存在。
+// shortcut: 最多回看 4 个 run；连续 4 次启动都没开面板就按未配置处理
+const RUN_LOOKBACK = 4;
+function recentRuns(root, limit = RUN_LOOKBACK) {
+  const runs = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const file = path.join(root, entry.name, 'main.log');
     let stat;
     try { stat = fs.statSync(file); } catch (_) { continue; }
     if (!stat.isFile()) continue;
-    if (!best || stat.mtimeMs > best.mtimeMs
-      || (stat.mtimeMs === best.mtimeMs && entry.name > best.name)) {
-      best = { file, name: entry.name, mtimeMs: stat.mtimeMs };
-    }
+    runs.push({ file, name: entry.name, mtimeMs: stat.mtimeMs });
   }
-  return best;
+  return runs.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : -1)).slice(0, limit);
 }
 
 // 摘要里 cap/available/orgResourcePackage 可能是字符串哨兵 "missing"：按无值处理。
@@ -132,20 +133,29 @@ async function fetchSnapshot(p) {
   s.kind = 'window';
   const root = p.logDir || DEFAULT_LOG_ROOT;
   try {
-    const run = newestRun(root);
-    if (!run) { s.error = '没找到 Qoder 日志（未安装，或还没打开过 Qoder）'; return s; }
-    const scan = scanLog(run.file);
-    if (!scan.best) {
-      if (scan.enterprise) s.error = 'Qoder 企业额度需在企业后台查看';
-      else if (scan.sawMarker) s.error = 'Qoder 日志里没有可用的额度快照（status/displayMode 不符）';
+    const runs = recentRuns(root);
+    if (!runs.length) { s.error = '没找到 Qoder 日志（未安装，或还没打开过 Qoder）'; s.unconfigured = true; return s; }
+    // 最新 run 没有快照就往更旧的 run 找；更新的企业模式证据优先，不再往回找个人额度。
+    let run = null, scan = null, sawMarker = false, parseFailures = 0;
+    for (const candidate of runs) {
+      const c = scanLog(candidate.file);
+      if (c.best || c.enterprise) { run = candidate; scan = c; break; }
+      sawMarker = sawMarker || c.sawMarker;
+      parseFailures += c.parseFailures;
+    }
+    if (!scan || !scan.best) {
+      if (scan && scan.enterprise) s.error = 'Qoder 企业额度需在企业后台查看';
+      else if (sawMarker) s.error = 'Qoder 日志里没有可用的额度快照（status/displayMode 不符）';
       else s.error = 'Qoder 日志里还没有额度快照（打开一次 Qoder 额度面板后更新）';
-      if (scan.parseFailures) s.error += `；${scan.parseFailures} 行解析失败`;
+      if (parseFailures) s.error += `；${parseFailures} 行解析失败`;
+      // 本地日志没有可用证据 = 还没配置/没打开过，不是失败：不进失败重试，也不算「查询出错」。
+      s.unconfigured = true;
       return s;
     }
 
     const usage = scan.best.usage;
     const user = quotaPart(usage.userQuota);
-    if (!user) { s.error = 'Qoder 额度摘要缺少套餐积分字段'; return s; }
+    if (!user) { s.error = 'Qoder 额度摘要缺少套餐积分字段'; s.unconfigured = true; return s; }
     const addOn = quotaPart(usage.addOnQuota);
     const dedicated = (Array.isArray(usage.dedicatedResourcePackages) ? usage.dedicatedResourcePackages : [])
       .map(quotaPart).filter(Boolean);
@@ -204,8 +214,9 @@ async function fetchSnapshot(p) {
     s.error = e.code === 'ENOENT'
       ? '没找到 Qoder 日志（未安装，或还没打开过 Qoder）'
       : '读取 Qoder 日志失败：' + ((e && e.message) || e);
+    s.unconfigured = true;
     return s;
   }
 }
 
-module.exports = { fetchSnapshot, scanSummaries, scanLog, newestRun, quotaPart, DEFAULT_LOG_ROOT, STALE_MS, TAIL_BYTES };
+module.exports = { fetchSnapshot, scanSummaries, scanLog, recentRuns, quotaPart, DEFAULT_LOG_ROOT, STALE_MS, TAIL_BYTES };

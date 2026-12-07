@@ -64,8 +64,8 @@ function defaultConfig() {
       { id: 'claude-oauth', type: 'claude-oauth', name: 'Claude 订阅', enabled: false, credentialsPath: path.join(WIN_HOME, '.claude', '.credentials.json'), warnPercent: 90, character: 'claude' },
       { id: 'gemini', type: 'gemini', name: 'Gemini CLI', enabled: false, baseUrl: '', apiKey: '', accessToken: '', userId: '', credentialsPath: path.join(WIN_HOME, '.gemini', 'oauth_creds.json'), project: '', auth: 'auto', warnPercent: 90, character: 'gemini' },
       { id: 'kimi', type: 'kimi', name: 'Kimi', enabled: false, agentDir: '', warnPercent: 90, character: 'kimi' },
-      // Qoder 桌面版：只读本机日志里的额度快照（不读凭据、不联网），默认启用。
-      { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true, logDir: '', warnPercent: 90, character: 'qoder' },
+      // Qoder 桌面版：只读本机日志里的额度快照（不读凭据、不联网），默认停用（用户自己开）。
+      { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: false, logDir: '', warnPercent: 90, character: 'qoder' },
       // Kimi API（Moonshot 开放平台）：按量余额，和 Kimi 桌面版不是同一个额度源。
       // 默认停用；启动时若 ZCode 里配了 moonshot-kimi 的 Key，会补种 Key 并启用（见 main.js）。
       { id: 'kimi-api', type: 'moonshot', name: 'Kimi API', enabled: false, baseUrl: 'https://api.moonshot.cn', apiKey: '', lowBalance: 5, warnPercent: 90, character: 'kimi' },
@@ -99,6 +99,7 @@ function defaultConfig() {
     },
     quips: { enabled: false, reuseQuotaKey: false, apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', intervalHours: 24, perCharacter: 25, keep: 80 },   // 用户主动启用后，使用自己的 DeepSeek Key 生成台词
     agents: null,               // null = 首次启动时按本机已装的 AGENT_PRESETS 自动填
+    agentsSeen: [],             // 合入过配置的工具预置 id；用户删过的内置预置不会在这里复活
     launch: {},                 // characterId -> { kind: app|store|wsl-cli|cli|url, label, target, match, distro, command, cwd }
     layout: { x: null, y: null, snapped: null },
     autostart: false,
