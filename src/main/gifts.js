@@ -58,6 +58,9 @@ function scanStuckClaims(list, { snapshots, providers, now = Date.now() }) {
       // 同一周期又用完了（比如刚用掉一张重置卡又跑光了）：重新武装
       c.resolved = false; c.lastRemind = now; c.reminders = 0; c.advice = body;
       out.push({ claim: c, title: `🍗 ${p.name} ${w.label}又用完了`, body });
+    } else if (!c.advice && !c.claimed && !c.resolved) {
+      // 升级前落库的旧登记没有出路文案：补写一次（面板 tooltip 才有出路），不重复提醒。
+      c.advice = body; c.resetsAtLabel = w.resetsAtLabel || null;
     }
     if (Number.isFinite(w.usedPercent)) c.usedPercent = w.usedPercent;
   }

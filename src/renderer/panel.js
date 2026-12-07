@@ -15,7 +15,9 @@
     if (!p) return [];
     if (d.quotaProviderIds ? !d.quotaProviderIds.includes(p.id) : !p.enabled) return [];
     const s = d.snapshots && d.snapshots[providerId];
-    if (!s || (!s.ok && !s.stale)) return [];
+    if (!s) return [];
+    if (p.type === 'gemini' && s.source === 'api-key') return []; // 直连 API Key 没有窗口行
+    if (!s.ok && !s.stale) return [];
     const official = p.type === 'gemini' && !s.relay && s.windows?.length;
     if (!official && window.PetUsage.isRelay(p, s)) return [];
     if (s.balance !== null && s.balance !== undefined) return [];
@@ -1749,12 +1751,11 @@
     const stuckAdvice = new Map();
     for (const c of d.giftClaims || []) {
       const stuck = c.kind === 'stuck';
-      if (stuck) {
-        const row = quotaWindowRows(d, c.providerId).find((x) => (x.key || x.group || '') === (c.windowKey || ''));
-        if (row) { stuckAdvice.set(c.providerId + '|' + (row.key || row.group || ''), c.advice); continue; }
-      }
+      const win = stuck ? quotaWindowRows(d, c.providerId).find((x) => (x.key || x.group || '') === (c.windowKey || '')) : null;
+      // 出路文案在才合并进常规额度行；升级前的旧登记没有文案，提示行留着，别把出路吞掉。
+      if (win && c.advice) { stuckAdvice.set(c.providerId + '|' + (win.key || win.group || ''), c.advice); continue; }
       const val = stuck
-        ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || '重置') : '点击知道了')
+        ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || (win && win.resetsAtLabel) || '重置') : '点击知道了')
         : (Number.isFinite(c.remaining) ? '剩 ' + c.remaining.toLocaleString() + ' · ' : '') + (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后过期' : '点击领取');
       rows.push(infoRow('claim:' + c.key, 'row claim ' + (stuck ? 'claim-stuck' : 'claim-gift'),
         (stuck ? '💡' : '🎁') + ' ' + esc(c.providerName) + ' ' + (stuck ? esc(c.label) + '用完了' : '待领取'),
