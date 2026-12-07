@@ -3,9 +3,13 @@
 // 纯 node：不启动 Electron、不读真实仓库，全部用注入的 exec spy 与假路径。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const status = require('../src/main/project-status');
+const projectTarget = require('../src/main/project-target');
+const handoffApi = require('../src/main/handoff-api');
 const {
   describeWorktrees, wantedWorktreeKeys, wantedKey, clearProjectStatusCache, setProjectStatusDeps,
   TREE_FACT_TTL_MS, TREE_FACT_MAX, TREE_GIT_CONCURRENCY, samePath,
@@ -367,4 +371,156 @@ test('T-117 同一路径大小写不同视为同项目（Windows 路径口径）
     now: RADAR_NOW,
   });
   assert.deepEqual(externalIds(radar), ['upper']);
+});
+
+/* ---------- T-148：工作树回溯主仓 + Qoder / MiniMax Code 项目来源 ---------- */
+
+function useProjectTargetDeps(t, deps) {
+  projectTarget.setProjectTargetDeps({ reset: true, ...deps });
+  t.after(() => projectTarget.setProjectTargetDeps());
+}
+
+function tempProject(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-team-root-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const main = path.join(root, 'ai-pet');
+  fs.mkdirSync(path.join(main, '.team'), { recursive: true });
+  return { root, main };
+}
+
+test('T-148 工作树没有 .team 时按 git --git-common-dir 回到主仓根', (t) => {
+  const { root, main } = tempProject(t);
+  const worktree = path.join(root, 'ai-pet.wt', 'w-148');
+  const codexWorktree = path.join(root, '.codex', 'worktrees', 'abc123');
+  fs.mkdirSync(worktree, { recursive: true });
+  fs.mkdirSync(codexWorktree, { recursive: true });
+  const calls = [];
+  useProjectTargetDeps(t, {
+    git: (dir, args) => {
+      calls.push({ dir, args });
+      if (args.includes('--git-common-dir')) return path.join(main, '.git') + '\n';
+      throw new Error('不应该跑第二条 git');
+    },
+  });
+
+  assert.equal(projectTarget.teamRoot(worktree), main, '工作树要解析到主仓根');
+  assert.equal(projectTarget.teamRoot(codexWorktree), main, '~/.codex/worktrees/* 同一条路径也要回溯');
+  assert.deepEqual(calls, [
+    { dir: worktree, args: ['rev-parse', '--git-common-dir'] },
+    { dir: codexWorktree, args: ['rev-parse', '--git-common-dir'] },
+  ]);
+
+  const now = Date.now();
+  const picked = projectTarget.resolveProject([{ kind: 'qoder', project: worktree, at: now - 60e3 }], { now });
+  assert.equal(picked.project.project, main, '候选项目根是主仓，不是工作树');
+  assert.equal(picked.project.candidate, worktree, '保留工作树原路径，日志能说清来源');
+  assert.equal(picked.project.kind, 'qoder');
+  assert.equal(picked.project.hasTeam, true);
+});
+
+test('T-148 --git-common-dir 拿不到时用 --show-toplevel 兜底', (t) => {
+  const { root, main } = tempProject(t);
+  const sub = path.join(main, 'src');
+  fs.mkdirSync(sub, { recursive: true });
+  useProjectTargetDeps(t, {
+    git: (dir, args) => {
+      if (args.includes('--git-common-dir')) throw new Error('不是 worktree');
+      if (args.includes('--show-toplevel')) return main + '\n';
+      throw new Error('未知 git 参数');
+    },
+  });
+  assert.equal(projectTarget.teamRoot(sub), main);
+  const now = Date.now();
+  const picked = projectTarget.resolveProject([{ kind: 'minimax', project: sub, at: now }], { now });
+  assert.equal(picked.project.project, main);
+  assert.equal(picked.project.kind, 'minimax');
+});
+
+test('T-148 git 也找不到主仓时保持 skipped，并在 skippedAll 里带出工具与候选', (t) => {
+  const { root } = tempProject(t);
+  const plain = path.join(root, 'ai-pet.wt', 'w-plain');
+  fs.mkdirSync(plain, { recursive: true });
+  useProjectTargetDeps(t, { git: () => { throw new Error('git 不可用'); } });
+  const now = Date.now();
+  assert.equal(projectTarget.teamRoot(plain), '');
+
+  const picked = projectTarget.resolveProject([
+    { kind: 'qoder', project: plain, at: now },
+    { kind: 'minimax', project: path.join(root, 'missing'), at: now - 60e3 },
+  ], { now });
+  assert.equal(picked.project, null);
+  assert.equal(picked.skipped.project, plain);
+  assert.deepEqual(picked.skippedAll.map((hit) => hit.kind), ['qoder', 'minimax']);
+});
+
+test('T-148 工作树→主仓结果按 TTL 缓存，不每个候选都 spawn git', (t) => {
+  const { root, main } = tempProject(t);
+  const worktree = path.join(root, 'ai-pet.wt', 'w-cache');
+  fs.mkdirSync(worktree, { recursive: true });
+  let now = 1000;
+  let runs = 0;
+  useProjectTargetDeps(t, {
+    now: () => now,
+    git: () => { runs++; return path.join(main, '.git'); },
+  });
+
+  assert.equal(projectTarget.teamRoot(worktree), main);
+  assert.equal(projectTarget.teamRoot(worktree), main);
+  assert.equal(runs, 1, 'TTL 内命中缓存');
+
+  now += projectTarget.ROOT_CACHE_MS;
+  assert.equal(projectTarget.teamRoot(worktree), main);
+  assert.equal(runs, 2, 'TTL 过期后重跑一次 git');
+
+  projectTarget.clearProjectTargetCache();
+  assert.equal(projectTarget.teamRoot(worktree), main);
+  assert.equal(runs, 3, '清缓存后强制重读');
+});
+
+test('T-148 Qoder 会话解析出工作区、真人输入时间与标题', (t) => {
+  const { root } = tempProject(t);
+  const workspace = path.join(root, 'ai-pet.wt', 'w-qoder');
+  fs.mkdirSync(workspace, { recursive: true });
+  const projects = path.join(root, 'qoder', 'projects');
+  const encoded = path.join(projects, 'encoded');
+  fs.mkdirSync(encoded, { recursive: true });
+  const at = Date.now() - 30 * 60e3;
+  const lines = [
+    { type: 'workspace-directories', directories: [workspace] },
+    { type: 'user', cwd: workspace, timestamp: new Date(at).toISOString(), message: { role: 'user', content: '继续做值守条' } },
+    // Qoder 把工具结果/后台 agent 也写成 type:'user'：不能算真人输入时间。
+    { type: 'user', cwd: workspace, timestamp: new Date(at + 5 * 60e3).toISOString(), isSidechain: true, message: { role: 'user', content: '后台代理' } },
+    { type: 'assistant', cwd: workspace, timestamp: new Date(at + 6 * 60e3).toISOString(), message: { role: 'assistant', content: '收到' } },
+  ];
+  fs.writeFileSync(path.join(encoded, 'qoder-session.jsonl'), lines.map((line) => JSON.stringify(line)).join('\n'));
+
+  const list = handoffApi.projectSessions('qoder', [projects], 3);
+  assert.equal(list[0].project, workspace);
+  assert.equal(list[0].kind, 'qoder');
+  assert.equal(list[0].at, at, '排序只认真人输入，不被后台 agent 消息刷新');
+  assert.equal(list[0].title, '继续做值守条');
+});
+
+test('T-148 MiniMax Code 会话从 sqlite 解析出工作区与最新消息时间', (t) => {
+  const { root } = tempProject(t);
+  const workspace = path.join(root, 'ai-pet');
+  const dbFile = path.join(root, 'minimax', 'runtime-state.sqlite');
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  const at = Date.now() - 10 * 60e3;
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(dbFile);
+  try {
+    db.exec('create table local_runtime_sessions (session_id text primary key, title text, workspace_dir text, project_workspace_dir text, archived integer, visibility text, updated_at_ms integer)');
+    db.exec('create table local_runtime_message_rows (id integer primary key autoincrement, session_id text, created_at_ms integer, role text, data_json text)');
+    db.prepare('insert into local_runtime_sessions values (?,?,?,?,?,?,?)')
+      .run('s-1', 'MiniMax 值守条', workspace, '', 0, 'visible', at - 60e3);
+    db.prepare('insert into local_runtime_message_rows (session_id, created_at_ms, role, data_json) values (?,?,?,?)')
+      .run('s-1', at, 'user', JSON.stringify({ role: 'user', msg_content: '把值守条认出来' }));
+  } finally { db.close(); }
+
+  const list = handoffApi.projectSessions('minimax', [dbFile], 3);
+  assert.equal(list[0].project, workspace);
+  assert.equal(list[0].kind, 'minimax');
+  assert.equal(list[0].at, at);
+  assert.equal(list[0].title, 'MiniMax 值守条');
 });

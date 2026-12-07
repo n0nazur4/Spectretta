@@ -13,6 +13,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 
@@ -891,4 +892,119 @@ test('T-090 零回退：无 infinite 动画 / 常驻定时器 / 裸色值，节�
   assert.match(html, /font-size: var\(--font-size-2xs\)/);
   assert.match(html, /\.quota \{ width: 56px; height: 4px;/);
   assert.doesNotMatch(html, /animation:[^;]*\.ring/);
+});
+
+/* ---------- F.9 T-148 值守条项目来源 ---------- */
+
+function projectParserBlock(source) {
+  const start = source.indexOf('const PROJECT_SOURCE_KINDS');
+  const end = source.indexOf('let transferDialog = null;');
+  assert.ok(start > 0 && end > start, '项目解析器应独立于交接来源');
+  return source.slice(start, end);
+}
+
+test('T-148 项目来源纳入 Qoder / MiniMax Code：前台是它们时能解析到项目', (t) => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-rail-source-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const qoderProject = path.join(root, 'qoder-project');
+  const minimaxProject = path.join(root, 'minimax-project');
+  fs.mkdirSync(path.join(qoderProject, '.team'), { recursive: true });
+  fs.mkdirSync(path.join(minimaxProject, '.team'), { recursive: true });
+  const now = Date.now();
+  const projectTarget = require('../src/main/project-target');
+  projectTarget.setProjectTargetDeps({ git: () => { throw new Error('测试里的项目都自带 .team'); } });
+  t.after(() => projectTarget.setProjectTargetDeps());
+  const scanned = [];
+  const ctx = vm.createContext({
+    fs, path,
+    config: { data: { projectLock: '', activity: {}, providers: [] }, save() {} },
+    lastAgentWin: { hwnd: 'qoder-window', title: 'Qoder', tool: 'qoder', character: 'qoder' },
+    winsnap: { titledWindows: () => [{ hwnd: 'minimax-window', title: 'MiniMax Code' }], findWindow: () => null },
+    activity: { routeForWindow: (w) => (w.title === 'MiniMax Code' ? 'minimax-code' : 'qoder') },
+    agents: () => [],
+    handoffApi: {
+      KINDS: { qoder: 'qoder', minimax: 'minimax', 'minimax-code': 'minimax' },
+      projectSessions: (kind) => {
+        scanned.push(kind);
+        if (kind === 'qoder') return [{ project: qoderProject, at: now - 60e3, title: 'qoder' }];
+        if (kind === 'minimax') return [{ project: minimaxProject, at: now - 120e3, title: 'minimax' }];
+        return [];
+      },
+    },
+    projectTarget,
+    transcriptDirs: (kind) => ['fixture-' + kind],
+    log: () => {},
+  });
+  vm.runInContext(projectParserBlock(source), ctx);
+
+  assert.deepEqual([...vm.runInContext('PROJECT_SOURCE_KINDS', ctx)].sort(),
+    ['claude', 'codex', 'cursor', 'minimax', 'qoder', 'workbuddy', 'zcode']);
+  const picked = vm.runInContext('currentProjectWorkspace()', ctx);
+  assert.equal(picked.project, qoderProject, 'Qoder 的最近输入要能当当前项目');
+  assert.equal(picked.source, 'qoder');
+  assert.ok(scanned.includes('qoder') && scanned.includes('minimax'), '两种来源都要参与候选');
+});
+
+test('T-148 没有项目时用 24h 内最近一次成功项目兜底，超期或失效则日志写清原因', (t) => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const start = source.indexOf('const CHARRAIL_PROJECT_TTL');
+  const end = source.indexOf('function createCharRailWindow');
+  assert.ok(start > 0 && end > start, 'charRailProject block missing');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-rail-fallback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const main = path.join(root, 'ai-pet');
+  fs.mkdirSync(path.join(main, '.team'), { recursive: true });
+  const worktree = path.join(root, 'ai-pet.wt', 'w-148');
+  const now = Date.now();
+  let workspace = {
+    project: '', reason: 'no-team',
+    skippedAll: [{ project: worktree, source: 'qoder' }], tried: ['qoder', 'minimax'],
+  };
+  const state = { data: { projectFallback: { root: main, at: now - 3600e3 } }, saves: 0, saveSoon() { this.saves++; } };
+  const logs = [];
+  const projectTarget = require('../src/main/project-target');
+  projectTarget.setProjectTargetDeps({ git: () => { throw new Error('测试里不跑真 git'); } });
+  t.after(() => projectTarget.setProjectTargetDeps());
+  const ctx = vm.createContext({
+    Date: { now: () => now },
+    canUsePm: () => true,
+    currentProjectWorkspace: () => workspace,
+    log: (...args) => logs.push(args),
+    state,
+    projectTarget,
+  });
+  vm.runInContext('let charRailRoot = "", charRailRootAt = 0;', ctx);
+  vm.runInContext(source.slice(start, end), ctx);
+  const project = () => vm.runInContext('charRailProject(true)', ctx);
+  const detail = () => vm.runInContext('charRailProject.detail', ctx);
+
+  // 24h 内：沿用上次成功的项目根，值守条不整条消失。
+  assert.equal(project(), main);
+  assert.ok(logs.some((entry) => String(entry[0]).includes('charrail project fallback')), '兜底要留下日志');
+  assert.equal(detail(), '');
+
+  // 超过 24h：不再兜底，原因里要写明工具和候选目录。
+  state.data.projectFallback = { root: main, at: now - 25 * 3600e3 };
+  assert.equal(project(), '');
+  assert.match(detail(), /no-team/);
+  assert.match(detail(), /qoder/);
+  assert.match(detail(), /w-148/);
+
+  // 重新识别成功：写回兜底记录，供下一次断档使用。
+  workspace = { project: main, source: 'minimax', at: now };
+  state.data.projectFallback = null;
+  assert.equal(project(), main);
+  assert.equal(state.data.projectFallback.root, main);
+  assert.equal(state.data.projectFallback.at, now);
+  assert.equal(state.saves, 1);
+
+  // 项目被删 / .team 被移走：旧兜底立即失效，不显示死目录。
+  fs.rmSync(path.join(main, '.team'), { recursive: true, force: true });
+  state.data.projectFallback = { root: main, at: now - 60e3 };
+  workspace = { project: '', reason: 'none', tried: ['qoder'] };
+  assert.equal(project(), '');
+  assert.match(detail(), /none/);
+  assert.match(detail(), /qoder/);
 });
