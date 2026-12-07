@@ -3143,6 +3143,7 @@ function transcriptDirs(kind) {
   if (kind === 'workbuddy') return [agents().find(a=>a.id==='workbuddy')?.sessionHome || process.env.WORKBUDDY_HOME || path.join(homeDir(), '.workbuddy')];
   if (kind === 'zcode') return [(config.data.activity || {}).zcodeDir || process.env.ZCODE_HOME || path.join(homeDir(), '.zcode')];
   if (kind === 'minimax') return [((AGENT_PRESETS.find((a) => a.id === 'minimax-code') || {}).sessionDb) || path.join(homeDir(), '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite')];
+  if (kind === 'qoder') return [(agents().find((a) => a.id === 'qoder' && a.dir) || AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir || path.join(homeDir(), '.qoder-cn', 'projects')];
   return activity.detectClaudeDirs(config.data.activity || {});
 }
 // 桌面目标没法知道用户何时发送：盯新 AI 的对话记录，接手指令出现了就说一声并收起；读不到记录的工具照旧定时收起

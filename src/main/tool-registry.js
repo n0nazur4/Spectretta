@@ -21,7 +21,7 @@ const TOOLS = [
   { id:'qwen',name:'千问',home:'.qwen',activityKey:'qwenDir' },
   { id:'kimi',name:'Kimi',activityKey:'kimiDir' },
   { id:'grok',name:'Grok Bot',data:()=>path.join(APPDATA,'Grok Bot') },
-  ...AGENT_PRESETS.map(a=>({id:a.id,name:a.name,preset:a,home:'.'+a.id,transcript:['cursor','workbuddy'].includes(a.id)?a.id:(a.id==='minimax-code'?'minimax':null),
+  ...AGENT_PRESETS.map(a=>({id:a.id,name:a.name,preset:a,home:'.'+a.id,transcript:['cursor','workbuddy','qoder'].includes(a.id)?a.id:(a.id==='minimax-code'?'minimax':null),
     data:a.id==='cursor'?()=>path.join(APPDATA,'Cursor','User','globalStorage','state.vscdb'):a.id==='workbuddy'?()=>path.join(HOME,'.workbuddy','workbuddy.db'):a.id==='minimax-code'?()=>a.sessionDb:null})),
 ];
 function exists(p) { try { return !!p && fs.existsSync(p); } catch (_) { return false; } }
@@ -46,7 +46,7 @@ function inspect(config, specs, { available = () => false, modelInfo = () => nul
       entry:spec?(spec.command||spec.target||''):'',launchKind:spec?.kind||'',launchLabel:spec?.label||'',
       launchAvailable:installed,webFallback:!!spec?.webFallback,activityKey:t.activityKey||'',
       model:model?{ok:model.ok,label:model.label||model.model||'',auto:!!model.auto,error:model.error||null}:null,
-      modelSupported:t.id==='cursor'||t.id==='workbuddy'||!!t.agent?.modelFile,
+      modelSupported:t.id==='cursor'||t.id==='workbuddy'||t.id==='qoder'||!!t.agent?.modelFile,
       modelNote:t.id==='yuanbao'||t.id==='trae'?'当前没有可靠的本地模型读取器，可配置模型状态文件':'',
       transcript:t.transcript||'',handoffReadable:!!t.transcript&&dataFound,skillInstalled:exists(skill),skillPath:skill,
       providers,preset:!t.agent&&t.preset?{...t.preset}:null,custom:!!t.agent&&!t.preset,

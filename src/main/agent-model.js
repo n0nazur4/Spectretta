@@ -9,6 +9,7 @@ const { characterForModel, prettyModel } = require('./cursor-model');
 
 const WORKBUDDY_DB = path.join(process.env.USERPROFILE || '', '.workbuddy', 'workbuddy.db');
 const MINIMAX_DB = path.join(process.env.USERPROFILE || '', '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite');
+const QODER_ROOT = path.join(process.env.USERPROFILE || '', '.qoder-cn', 'projects');
 const CACHE_MS = 4000;
 // WorkBuddy 自家档位名（算力档，不是厂商模型）：别拿去映射，原样显示
 const TIER_RE = /^(?:fast|smart|auto|default)[-_ ]?model$/i;
@@ -69,7 +70,76 @@ function readMinimax(dbPath = MINIMAX_DB) {
   } finally { if (q) { try { q.close(); } catch (_) { /* */ } } }
 }
 
-const READERS = { workbuddy: readWorkbuddy, 'minimax-code': readMinimax };
+// Qoder：~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl，Claude Code 同构。
+// 本机 message.model 常是 "gfmodel"/runtime-config 的 "auto"，都不是真实模型名：这些值返回
+// ok:false，让调用方回落 look（qwen），不要编造模型。只有能映射到角色的真实模型名才 ok:true。
+function qoderHumanUser(o) {
+  if (!o || o.type !== 'user' || o.isSidechain || Object.prototype.hasOwnProperty.call(o, 'toolUseResult')) return false;
+  const c = o.message && o.message.content;
+  if (c === undefined || c === null) return true;
+  if (typeof c === 'string') return !!c.trim();
+  if (!Array.isArray(c) || !c.length) return true;
+  return c.some((x) => x && /^(text|input_text)$/.test(String(x.type || '')) && String(x.text || '').trim());
+}
+function qoderFiles(root) {
+  const out = [];
+  try {
+    for (const p of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!p.isDirectory()) continue;
+      const dir = path.join(root, p.name);
+      let files = [];
+      try { files = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { continue; }
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+        const file = path.join(dir, f.name);
+        try { out.push({ file, at: fs.statSync(file).mtimeMs }); } catch (_) { /* 正在被删 */ }
+      }
+    }
+  } catch (_) { /* 目录缺失：上层按读不到处理 */ }
+  return out.sort((a, b) => b.at - a.at);
+}
+// 按「最近一次真人输入」挑会话；同一文件里 assistant/tool_result 再多也不能盖过人的时间。
+function qoderLastUser(file) {
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return 0; }
+  let best = 0;
+  for (const line of text.split(/\r?\n/)) {
+    let o; try { o = JSON.parse(line); } catch (_) { continue; }
+    if (!qoderHumanUser(o)) continue;
+    const t = Date.parse(o.timestamp || '');
+    if (t > best) best = t;
+  }
+  return best;
+}
+function readQoder(root = QODER_ROOT) {
+  const fail = (error) => ({ ok: false, model: '', label: '', character: null, auto: false, at: 0, error });
+  if (!root || !fs.existsSync(root)) return fail('没找到 Qoder 本地数据');
+  const files = qoderFiles(root);
+  if (!files.length) return fail('Qoder 还没有会话记录');
+  let file = files[0].file, at = 0;
+  // 文件 mtime 会被 assistant/工具输出刷新；只在最近几个候选里按真人输入时间挑。
+  for (const f of files.slice(0, 8)) {
+    const t = qoderLastUser(f.file);
+    if (t > at) { at = t; file = f.file; }
+  }
+  let model = '';
+  try {
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let o; try { o = JSON.parse(lines[i]); } catch (_) { continue; }
+      if (!o || o.type !== 'assistant') continue;
+      const m = String((o.message && o.message.model) || '').trim();
+      if (m) { model = m; if (!at) at = Date.parse(o.timestamp || '') || 0; break; }
+    }
+  } catch (e) { return fail(e.message); }
+  if (!model) return fail('Qoder 会话里没有模型字段');
+  if (/^(gfmodel|auto|default)$/i.test(model)) return fail(`Qoder 的模型字段是 ${model}，不是真实模型名`);
+  const character = characterForModel(model, '');
+  if (!character) return fail(`Qoder 的模型 ${model} 没有可映射的角色`);
+  return { ok: true, model, label: prettyModel(model), character, auto: false, at, error: null };
+}
+
+const READERS = { workbuddy: readWorkbuddy, 'minimax-code': readMinimax, qoder: readQoder };
 const cache = new Map();
 const lastGood = new Map();
 function readModelFile(file, field) {
@@ -82,10 +152,11 @@ function readModelFile(file, field) {
     return {ok:true,model,label:auto?model:prettyModel(model),character:auto?null:characterForModel(model,''),auto,at:fs.statSync(file).mtimeMs};
   } catch(e) { return {ok:false,model:'',label:'',character:null,auto:true,error:e.message}; }
 }
-function info(agentId, { dbPath, sessionDb, modelFile, modelPath } = {}) {
+function info(agentId, { dbPath, sessionDb, modelFile, modelPath, dir } = {}) {
   const reader = modelFile ? () => readModelFile(modelFile, modelPath) : READERS[agentId];
   if (!reader) return null;
-  const db = dbPath || sessionDb;
+  // Qoder 的会话根就是 agent.dir；其它工具仍按 dbPath/sessionDb 取。
+  const db = dbPath || sessionDb || (agentId === 'qoder' ? dir : '');
   const cacheKey = JSON.stringify([agentId, db || '', modelFile || '', modelPath || '']);
   const hit = cache.get(cacheKey);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.info;
@@ -98,4 +169,4 @@ function info(agentId, { dbPath, sessionDb, modelFile, modelPath } = {}) {
 }
 function resetCache() { cache.clear(); lastGood.clear(); }
 
-module.exports = { info, resetCache, readWorkbuddy, readMinimax, readModelFile, WORKBUDDY_DB, MINIMAX_DB };
+module.exports = { info, resetCache, readWorkbuddy, readMinimax, readQoder, readModelFile, WORKBUDDY_DB, MINIMAX_DB, QODER_ROOT };

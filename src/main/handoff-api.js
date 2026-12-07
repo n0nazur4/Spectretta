@@ -11,7 +11,7 @@ const cursorModel = require('./cursor-model');
 
 // 角色 → 记录格式；deepseek 角色也包括网页版，run 里再用窗口标题确认是 DSH
 // minimax-code 的工具 id 与角色 id（minimax）都归到 minimax 记录格式（sqlite）。
-const KINDS = { claude: 'claude', codex: 'codex', workbuddy: 'workbuddy', zcode: 'zcode', cursor: 'cursor', deepseek: 'dsh', minimax: 'minimax', 'minimax-code': 'minimax' };
+const KINDS = { claude: 'claude', codex: 'codex', workbuddy: 'workbuddy', zcode: 'zcode', cursor: 'cursor', deepseek: 'dsh', minimax: 'minimax', 'minimax-code': 'minimax', qoder: 'qoder' };
 const DIGEST_CHARS = 60000;
 
 function jsonlFiles(dir, depth, out = [], ext = '.jsonl') {
@@ -224,6 +224,8 @@ function newestTranscript(kind, dirs, winTitle = '') {
     .find((f) => { try { return readTranscript(f.p).includes('"role":"user"'); } catch (_) { return false; } }) || {}).p || null;
   // MiniMax Code：按最新消息时间取最近会话
   if (kind === 'minimax') return (minimaxSessions(dirs, 20)[0] || {}).p || null;
+  // Qoder：按真人用户消息时间取最近会话（工具结果也是 type:'user'，不能按文件 mtime）
+  if (kind === 'qoder') return (qoderSessions(dirs, 20)[0] || {}).p || null;
   const all = dirs.flatMap((d) => kind === 'codex' ? jsonlFiles(path.join(d, 'sessions'), 3) : jsonlFiles(path.join(d, 'projects'), 1)).sort((a, b) => b.m - a.m);
   const recent = all.slice(0, 5).filter((f) => f.m > Date.now() - 24 * 3600e3);
   const norm = (t) => String(t).replace(/\s+/g, '');
@@ -539,6 +541,86 @@ function minimaxText(file) {
   } finally { sqlite.close(); }
 }
 
+// Qoder 的会话是 ~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl，Claude Code 同构。
+// 直接引用绝对路径：qoder:<jsonl>（与 zcode/cursor 的 sqlite 引用同一前缀体系，但不需要 #id）。
+const QODER = 'qoder:';
+const qoderPath = (file) => { const s = String(file); return s.startsWith(QODER) ? s.slice(QODER.length) : s; };
+// Qoder 把工具结果也写成 type:'user'（toolUseResult / content[].type='tool_result'），不是人打的字。
+function qoderHumanUser(o) {
+  if (!o || o.type !== 'user' || o.isSidechain || Object.prototype.hasOwnProperty.call(o, 'toolUseResult')) return false;
+  const c = o.message && o.message.content;
+  if (c === undefined || c === null) return true;
+  if (typeof c === 'string') return !!c.trim();
+  if (!Array.isArray(c) || !c.length) return true;
+  return c.some((x) => x && /^(text|input_text)$/.test(String(x.type || '')) && String(x.text || '').trim());
+}
+function qoderMeta(file) {
+  const out = { name: '', dir: '', at: 0, size: 0 };
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return out; }
+  out.size = Buffer.byteLength(text);
+  for (const line of text.split(/\r?\n/)) {
+    let o; try { o = JSON.parse(line); } catch (_) { continue; }
+    if (!out.dir && o.type === 'workspace-directories' && Array.isArray(o.directories) && o.directories[0]) out.dir = String(o.directories[0]);
+    if (!out.dir && (o.type === 'user' || o.type === 'assistant') && typeof o.cwd === 'string' && o.cwd) out.dir = o.cwd;
+    if (!qoderHumanUser(o)) continue;
+    const t = Date.parse(o.timestamp || '');
+    if (t > out.at) out.at = t;
+    if (!out.name) {
+      const q = textOf(o.message && o.message.content).replace(/\s+/g, ' ').trim();
+      if (q) out.name = q.slice(0, 80);
+    }
+  }
+  return out;
+}
+// dirs 传 projects 根；每个项目目录下才是 *.jsonl。标题取首条真人用户消息，排序只用真人消息时间。
+// 把一条 Qoder 会话整理成手交接管用的消息行：只留 user/assistant 的 text 块，
+// thinking / tool_use / tool_result 全部丢掉（正文格式与 zcodeText 同构，供 parseTranscript 复用）。
+function qoderText(file) {
+  const fp = qoderPath(file);
+  let text = '';
+  try { text = fs.readFileSync(fp, 'utf8'); } catch (_) { return ''; }
+  const lines = []; let cwd = '', title = '';
+  for (const line of text.split(/\r?\n/)) {
+    let o; try { o = JSON.parse(line); } catch (_) { continue; }
+    if (!cwd && o.type === 'workspace-directories' && Array.isArray(o.directories) && o.directories[0]) cwd = String(o.directories[0]);
+    if (!cwd && (o.type === 'user' || o.type === 'assistant') && typeof o.cwd === 'string' && o.cwd) cwd = o.cwd;
+    if (o.type !== 'user' && o.type !== 'assistant') continue;
+    if (o.type === 'user' && !qoderHumanUser(o)) continue;
+    const c = o.message && o.message.content;
+    const content = [];
+    if (typeof c === 'string') { if (c.trim()) content.push({ type: o.type === 'user' ? 'input_text' : 'output_text', text: c }); }
+    else if (Array.isArray(c)) {
+      for (const x of c) if (x && x.type === 'text' && String(x.text || '').trim()) content.push({ type: o.type === 'user' ? 'input_text' : 'output_text', text: x.text });
+    }
+    if (!content.length) continue;
+    if (!title && o.type === 'user') title = content.map((x) => x.text).join(' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    lines.push({ type: 'message', role: o.type, content });
+  }
+  if (!lines.length) return '';
+  return [{ type: 'ai-title', aiTitle: title, cwd }, ...lines].map((l) => JSON.stringify(l)).join('\n');
+}
+
+function qoderSessions(dirs, n) {
+  const out = [];
+  for (const d of dirs || []) {
+    let projects = [];
+    try { projects = fs.readdirSync(d, { withFileTypes: true }); } catch (_) { continue; }
+    for (const p of projects) {
+      if (!p.isDirectory()) continue;
+      let files = [];
+      try { files = fs.readdirSync(path.join(d, p.name), { withFileTypes: true }); } catch (_) { continue; }
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+        const file = path.join(d, p.name, f.name);
+        const meta = qoderMeta(file);
+        out.push({ p: QODER + file, m: meta.at, size: meta.size, name: meta.name, dir: meta.dir });
+      }
+    }
+  }
+  return out.sort((a, b) => b.m - a.m).slice(0, n);
+}
+
 // Cursor 把会话写在本机 state.vscdb：composerData:<id> 是会话索引，bubbleId:<composerId>:<bubbleId>
 // 是单条消息。这里把一次 composer 合成 cursor:<db>#<id>，复用前面的解析/整理流程。
 // 聊天正文在部分旧会话里已经不在本地（只剩 textPreview），所以用户原话只认完整气泡，缺了就跳过。
@@ -761,9 +843,12 @@ function readTranscript(file, from = 0) {
   if (String(file).startsWith(CURSOR)) return cursorText(file);
   if (String(file).startsWith(ZCODE)) return zcodeText(file);
   if (String(file).startsWith(MINIMAX)) return minimaxText(file);
-  let b; const fd = fs.openSync(file, 'r');
+  // Qoder：去掉 thinking/tool 噪音后再给 parseTranscript，user 原话逐字保留。
+  if (String(file).startsWith(QODER)) return qoderText(file);
+  const pathRef = file;
+  let b; const fd = fs.openSync(pathRef, 'r');
   try { b = Buffer.alloc(Math.max(0, fs.fstatSync(fd).size - from)); fs.readSync(fd, b, 0, b.length, from); } finally { fs.closeSync(fd); }
-  if (!file.endsWith('.zstd')) return b.toString('utf8');
+  if (!pathRef.endsWith('.zstd')) return b.toString('utf8');
   const pos = []; for (let i = 0; i + 4 <= b.length; i++) if (b.readUInt32LE(i) === 0xFD2FB528) pos.push(i);
   pos.push(b.length);
   let out = '', start = 0;
@@ -776,6 +861,7 @@ function recentTranscripts(kind, dirs, n) {
   if (kind === 'cursor') return cursorSessions(cursorDb(dirs), n).map((s) => ({ p: s.ref, m: s.at, size: 0, name: s.name, dir: s.project, current: s.current }));
   if (kind === 'zcode') return zcodeSessions(dirs, n);
   if (kind === 'minimax') return minimaxSessions(dirs, n);
+  if (kind === 'qoder') return qoderSessions(dirs, n);
   const list = (d) => kind === 'codex' ? jsonlFiles(path.join(d, 'sessions'), 3) : kind === 'dsh' ? jsonlFiles(path.join(d, 'sessions'), 2, [], '.jsonl.zstd') : kind === 'workbuddy' ? jsonlFiles(path.join(d, 'projects'), 2) : jsonlFiles(path.join(d, 'projects'), 1);
   return dirs.flatMap(list).sort((a, b) => b.m - a.m).slice(0, n);
 }
@@ -803,7 +889,7 @@ function watchSent(kind, dirs, needle, { listMs = 8000 } = {}) {
       if (fresh.length) { files = fresh; for (const f of fresh) if (!seen.has(f.p)) seen.set(f.p, 0); }
     }
     return files.some((f) => {
-      let size; try { size = fs.statSync(f.p).size; } catch (_) { return false; }
+      let size; try { size = fs.statSync(qoderPath(f.p)).size; } catch (_) { return false; }
       const from = seen.get(f.p) || 0; if (size <= from) return false;
       seen.set(f.p, size);
       const buf = (tails.get(f.p) || '') + readTranscript(f.p, from);
@@ -865,6 +951,9 @@ function threadLabel(kind, file, dir, cwd) {
         updated = Number(d.lastUpdatedAt || d.createdAt || 0);
         born = Number(d.createdAt || 0);
       } finally { if (sqlite) { try { sqlite.close(); } catch (_) { /* */ } } }
+    } else if (kind === 'qoder') {
+      const meta = qoderMeta(qoderPath(file));
+      name = meta.name; updated = meta.at;
     } else if (kind === 'codex') {
       const home = dir || path.dirname(path.dirname(path.dirname(path.dirname(file))));
       const { DatabaseSync } = require('node:sqlite');
@@ -879,9 +968,10 @@ function threadLabel(kind, file, dir, cwd) {
     }
   } catch (_) { name = ''; }
   // 会话多久没动过：比「起始日期」更能当场暴露「取到的不是我正在用的那个」
-  try { if (!updated) updated = fs.statSync(file).mtimeMs; } catch (_) { /* 文件没了 */ }
+  const pathFile = qoderPath(file);
+  try { if (!updated) updated = fs.statSync(pathFile).mtimeMs; } catch (_) { /* 文件没了 */ }
   const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null;
-  const t = born || startedAt(file), d = t ? (Date.now() - t) / 86400e3 : 0;
+  const t = born || startedAt(pathFile), d = t ? (Date.now() - t) / 86400e3 : 0;
   const age = !t ? '' : d >= 1 ? `${new Date(t).getMonth() + 1}/${new Date(t).getDate()} 开始` : '今天开始';
   return { name: sessionName(name).slice(0, 40), age, updated, minutes: mins, fresh: freshText(mins) };
 }
@@ -979,6 +1069,10 @@ function recentSessions(kind, dirs, n = 5) {
       const minutes = f.m ? Math.max(0, Math.round((Date.now() - f.m) / 60000)) : null;
       return { file: f.p, name: (f.name || '（无标题）').slice(0, 40), project: f.dir ? path.basename(f.dir) : '', fresh: freshText(minutes), minutes };
     }
+    if (kind === 'qoder') {
+      const minutes = f.m ? Math.max(0, Math.round((Date.now() - f.m) / 60000)) : null;
+      return { file: f.p, name: (f.name || '（无标题）').slice(0, 40), project: f.dir ? path.basename(f.dir) : '', fresh: freshText(minutes), minutes };
+    }
     if (kind === 'dsh') {
       const meta = dshMeta(f.p), minutes = f.m ? Math.max(0, Math.round((Date.now() - f.m) / 60000)) : null;
       return { file: f.p, minutes, fresh: freshText(minutes), users: meta.users,
@@ -1019,9 +1113,9 @@ function parseTranscript(text, kind) {
         if (o.role === 'user') { if (!isNoise(t) && !CURSOR_NOISE.test(t.trim())) { user.push(t.trim()); items.push({ role: 'user', t }); } }
         else if (o.role === 'assistant' && t.trim()) items.push({ role: 'ai', t });
       }
-    } else if (kind === 'workbuddy' || kind === 'zcode' || kind === 'minimax') {
+    } else if (kind === 'workbuddy' || kind === 'zcode' || kind === 'minimax' || kind === 'qoder') {
       // CodeBuddy 系：{type:'message', role, content:[{type:'input_text'|'output_text'|'function_call'}]}
-      // MiniMax 用同一形状（minimaxText 合成），user 原话直接落在 input_text，没有 <user_query> 包裹。
+      // MiniMax / Qoder 用同一形状（qoderText/minimaxText 合成），user 原话直接落在 input_text。
       if (o.type === 'ai-title') { if (o.cwd) cwd = String(o.cwd).replace(/^\\\\\?\\/, ''); }
       else if (o.type === 'message') {
         // WorkBuddy 把「真正的提问」包在 <user_query> 里，前面是整段 <system-reminder> 脚手架
@@ -1289,7 +1383,7 @@ function pruneOldHandoffs(dir, keep = 10) {
 function prepareSource({ kind, dirs, winTitle, session }) {
   if (kind === 'dsh' && !/DeepSeek Harness|DSH/i.test(winTitle || '')) throw new Error('来源不是 DSH 桌面版');
   // 菜单里选定了会话就用它，没选才按「最近更新的」猜
-  const pinned = session && (String(session).startsWith(ZCODE) || String(session).startsWith(CURSOR) || fs.existsSync(session)) ? session : null;
+  const pinned = session && (String(session).startsWith(ZCODE) || String(session).startsWith(CURSOR) || String(session).startsWith(QODER) || fs.existsSync(session)) ? session : null;
   if (kind === 'codex' && session && !pinned) { const e = new Error('所选 Codex 会话记录已不存在，请重新选择来源会话'); e.code = 'SOURCE_SELECTION_REQUIRED'; throw e; }
   const transcript = pinned || newestTranscript(kind, dirs, winTitle);
   if (!transcript) throw new Error('没找到对话记录');

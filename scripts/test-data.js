@@ -8238,3 +8238,100 @@ test('MiniMax handoff lists visible sessions only and parses minimax refs', (t) 
   assert.equal(rs.messages[0].role, 'user');
   assert.equal(rs.messages[0].text, '你好');
 });
+
+// —— Qoder 接入（T-138）：认作当前工具并读出会话 ——
+// 会话在 ~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl，Claude Code 同构，只读访问。
+const qoderFile = (projects, proj, name, lines) => {
+  const dir = path.join(projects, proj);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+  return file;
+};
+const qoderUser = (at, text) => ({ type: 'user', uuid: 'u' + at, timestamp: new Date(at).toISOString(), message: { role: 'user', content: [{ type: 'text', text }] } });
+const qoderAssistant = (at, model, text = 'ok') => ({ type: 'assistant', uuid: 'a' + at, timestamp: new Date(at).toISOString(), message: { role: 'assistant', model, content: [{ type: 'text', text }] } });
+
+test('Qoder activity counts human user messages only and stays silent without the projects dir', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const projects = path.join(dir, 'projects');
+  const at = Date.now() - 5000;
+  qoderFile(projects, 'D--Projects-Alpha', 'a.jsonl', [
+    { type: 'workspace-directories', sessionId: 's1', directories: ['D:\\Projects\\Alpha'] },
+    qoderUser(at, '帮我看下这个 bug'),
+    // 工具结果也是 type:'user'，但不是人打的字：时间更新也不能算活动
+    { type: 'user', uuid: 'tool', timestamp: new Date(at + 1000).toISOString(), toolUseResult: { ok: true }, message: { role: 'user', content: [{ type: 'tool_result', content: 'x' }] } },
+    qoderAssistant(at + 2000, 'gfmodel'),
+  ]);
+  // 只有 assistant 的会话不产生活动
+  qoderFile(projects, 'D--Projects-Beta', 'b.jsonl', [qoderAssistant(Date.now(), 'gfmodel')]);
+  const r = activity.detect({}, [], [{ id: 'qoder', dir: projects }]);
+  assert.equal(r.details.qoder, at);
+  // 目录缺失：不出现在 det 且不抛错
+  const r2 = activity.detect({}, [], [{ id: 'qoder', dir: path.join(dir, 'nope') }]);
+  assert.equal('qoder' in r2.details, false);
+});
+
+test('Qoder model reader maps a real assistant model and rejects gfmodel / unknown roots', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-am-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-am-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const am = require('../src/main/agent-model');
+  const at = Date.now() - 5000;
+  const goodRoot = path.join(dir, 'good');
+  qoderFile(goodRoot, 'D--Projects-Alpha', 'a.jsonl', [qoderUser(at, 'hi'), qoderAssistant(at + 1000, 'claude-sonnet-4')]);
+  const good = am.readQoder(goodRoot);
+  assert.equal(good.ok, true);
+  assert.equal(good.model, 'claude-sonnet-4');
+  assert.equal(good.character, 'claude');
+  const gfRoot = path.join(dir, 'gf');
+  qoderFile(gfRoot, 'D--Projects-Alpha', 'a.jsonl', [qoderUser(at, 'hi'), qoderAssistant(at + 1000, 'gfmodel')]);
+  assert.equal(am.readQoder(gfRoot).ok, false, 'gfmodel 不是真实模型名，必须 ok:false');
+  assert.equal(am.readQoder(path.join(dir, 'nope')).ok, false);
+});
+
+test('Qoder is a qoder transcript in tool-registry and handoffReadable follows its dir', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-tr-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-tr-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const tr = require('../src/main/tool-registry');
+  assert.equal(tr.definitions({}).find((x) => x.id === 'qoder').transcript, 'qoder');
+  const projects = path.join(dir, 'projects');
+  fs.mkdirSync(projects, { recursive: true });
+  const inspect = (agents) => tr.inspect({ agents, activity: {}, providers: [] }, {}, { modelInfo: () => null });
+  assert.equal(inspect([{ id: 'qoder', dir: projects }]).tools.find((x) => x.id === 'qoder').handoffReadable, true);
+  assert.equal(inspect([{ id: 'qoder', dir: path.join(dir, 'nope') }]).tools.find((x) => x.id === 'qoder').handoffReadable, false);
+});
+
+test('Qoder handoff lists sessions by human message time and reads qoder refs', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-ho-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-ho-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const projects = path.join(dir, 'projects');
+  const now = Date.now();
+  const oldFile = qoderFile(projects, 'D--Projects-Alpha', 'old.jsonl', [
+    { type: 'workspace-directories', sessionId: 's-old', directories: ['D:\\Projects\\Alpha'] },
+    qoderUser(now - 60 * 60e3, '旧会话的问题'),
+    qoderAssistant(now - 60 * 60e3 + 1000, 'claude-sonnet-4'),
+  ]);
+  const newFile = qoderFile(projects, 'D--Projects-Beta', 'new.jsonl', [
+    { type: 'workspace-directories', sessionId: 's-new', directories: ['D:\\Projects\\Beta'] },
+    qoderUser(now - 60e3, '新会话的问题'),
+    qoderAssistant(now - 59e3, 'claude-sonnet-4'),
+  ]);
+  const h = require('../src/main/handoff-api');
+  assert.equal(h.KINDS.qoder, 'qoder');
+  const list = h.recentSessions('qoder', [projects], 10);
+  assert.deepEqual(list.map((s) => s.file), [`qoder:${newFile}`, `qoder:${oldFile}`]);
+  assert.equal(list[0].name, '新会话的问题');
+  assert.equal(list[0].project, 'Beta');
+  assert.equal(list[1].name, '旧会话的问题');
+  assert.equal(list[1].project, 'Alpha');
+
+  const sr = require('../src/main/session-reader');
+  const p = sr.parseRef(`qoder:${oldFile}`);
+  assert.equal(p.kind, 'qoder');
+  assert.equal(p.id, '');
+  assert.equal(p.file, oldFile);
+  const rs = sr.readSession(`qoder:${oldFile}`);
+  assert.equal(rs.kind, 'qoder');
+  assert.equal(rs.project, 'D:\\Projects\\Alpha');
+  assert.deepEqual(rs.messages.map((m) => [m.role, m.text]), [['user', '旧会话的问题'], ['assistant', 'ok']]);
+});

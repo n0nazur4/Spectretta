@@ -58,6 +58,61 @@ function minimaxActivity(dbPath) {
   finally { try { db.close(); } catch (_) { /* */ } }
 }
 
+// Qoder：~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl，Claude Code 同构。
+// Qoder 会把工具结果也写成 type:'user'（带 toolUseResult / content[].type='tool_result'），
+// 那不是人打的字；activity 只认真正的用户消息（文本），assistant 与文件 mtime 同样不算。
+// 大文件只读尾部（最近的用户消息必然在写入端）；mtime 早于判定窗口的文件直接跳过。
+const QODER_TAIL = 512 * 1024;
+const QODER_FULL_MAX = 2 * 1024 * 1024;
+function qoderHumanUser(o) {
+  if (!o || o.type !== 'user' || o.isSidechain || Object.prototype.hasOwnProperty.call(o, 'toolUseResult')) return false;
+  const c = o.message && o.message.content;
+  if (c === undefined || c === null) return true;
+  if (typeof c === 'string') return !!c.trim();
+  if (!Array.isArray(c) || !c.length) return true;
+  return c.some((x) => x && /^(text|input_text)$/.test(String(x.type || '')) && String(x.text || '').trim());
+}
+function qoderNewestUser(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const bytes = size <= QODER_FULL_MAX ? size : QODER_TAIL;
+    const start = Math.max(0, size - bytes);
+    const b = Buffer.alloc(size - start);
+    if (b.length) fs.readSync(fd, b, 0, b.length, start);
+    const lines = b.toString('utf8').split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let o; try { o = JSON.parse(lines[i]); } catch (_) { continue; }
+      if (!qoderHumanUser(o)) continue;
+      const t = Date.parse(o.timestamp || '');
+      if (t) return t;
+    }
+  } catch (_) { /* 正在写的半截行/读不到就跳过 */ }
+  finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) { /* */ } } }
+  return 0;
+}
+function qoderActivity(dir, { since = 0 } = {}) {
+  let best = 0;
+  if (!dir) return 0;
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory()) continue;
+      const proj = path.join(dir, e.name);
+      let files = [];
+      try { files = fs.readdirSync(proj, { withFileTypes: true }); } catch (_) { continue; }
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+        const file = path.join(proj, f.name);
+        // 用户时间不可能晚于文件 mtime：早于窗口的文件不必读
+        if (since && statMtime(file) < since) continue;
+        best = Math.max(best, qoderNewestUser(file));
+      }
+    }
+  } catch (_) { /* 目录缺失/不可读：静默跳过 */ }
+  return best;
+}
+
 function claudeActivity(claudeDir) {
   if (!claudeDir) return 0;
   return newestInDir(path.join(claudeDir, 'projects'), { depth: 1, filter: (n) => n.endsWith('.jsonl'), limitDirs: 5 });
@@ -132,11 +187,16 @@ function detect(cfg, providers, agents = []) {
   if (cfg.qwenDir) { const t = newestInDir(path.join(cfg.qwenDir, 'projects'), { depth: 1, limitDirs: 4 }); if (t) det.qwen = Math.max(det.qwen || 0, t); }
   // Kimi 桌面版：kimi-agent 目录下的状态文件（会话用量/模型/改动日志）随 Kimi Work 干活更新
   if (cfg.kimiDir) { const t = newestInDir(cfg.kimiDir, { depth: 0, filter: (n) => n.endsWith('.json') }); if (t) det.kimi = Math.max(det.kimi || 0, t); }
-  for (const a of agents) { const t = a.dir ? newestInDir(a.dir, { depth: 1, limitDirs: 4 }) : 0; if (t) det[a.id] = Math.max(det[a.id] || 0, t); }
+  // Qoder 的目录是两层且必须按真人消息判活跃：不能走这层 mtime 扫描（见下面的 qoderActivity）。
+  for (const a of agents) { if (a.id === 'qoder') continue; const t = a.dir ? newestInDir(a.dir, { depth: 1, limitDirs: 4 }) : 0; if (t) det[a.id] = Math.max(det[a.id] || 0, t); }
   // MiniMax Code：预置没有 dir，会话在 sqlite；用 agent 的 sessionDb（测试可覆盖）否则用预置默认路径。
   const minimaxDb = (agents.find((a) => a && a.id === 'minimax-code' && a.sessionDb) || {}).sessionDb
     || (require('./config').AGENT_PRESETS.find((a) => a.id === 'minimax-code') || {}).sessionDb;
   if (minimaxDb) { const t = minimaxActivity(minimaxDb); if (t) det['minimax-code'] = Math.max(det['minimax-code'] || 0, t); }
+  // Qoder：预置的 dir 是 projects 根，下面还有一层「项目目录」；测试可用 agent.dir 覆盖。
+  const qoderDir = (agents.find((a) => a && a.id === 'qoder' && a.dir) || {}).dir
+    || (require('./config').AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir;
+  if (qoderDir) { const t = qoderActivity(qoderDir, { since: now - windowMs }); if (t) det.qoder = Math.max(det.qoder || 0, t); }
   let active = null, at = 0;
   for (const [k, t] of Object.entries(det)) { if (t > at) { at = t; active = k; } }
   if (!active || now - at > windowMs) return { active: null, at, details: det };
@@ -257,4 +317,4 @@ function selectCharacter({ appearance, foreground = {}, recent = {}, activity = 
   if (activity.active) { const character = charOf(activity.active); if (character) return { character, why: `最近活跃 ${activity.active}` }; }
   return { character: appearance.favorite || 'deepseek', why: '空闲，回落角色' };
 }
-module.exports = { detect, detectClaudeDirs, wslDistros, characterForTitle, characterForWindow, routeForWindow, codexRoute, claudeRoute, selectCharacter, isBrowserWindow, browserPageTitle, webCharacter, WINDOW_RULES };
+module.exports = { detect, detectClaudeDirs, wslDistros, qoderActivity, characterForTitle, characterForWindow, routeForWindow, codexRoute, claudeRoute, selectCharacter, isBrowserWindow, browserPageTitle, webCharacter, WINDOW_RULES };

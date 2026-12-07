@@ -10,10 +10,10 @@ function normalizeWorkspace(value) {
   return /^(?:[a-z]:[\\/]|\\\\)/i.test(s)?path.win32.normalize(s):s;
 }
 function referenceKey(ref) {
-  const m=/^(zcode|cursor|minimax):(.+)#([^#]+)$/.exec(String(ref));
+  const m=/^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(String(ref));
   let file=normalizeWorkspace(m?m[2]:ref).replace(/\\/g,'/');
   if(process.platform==='win32')file=file.toLowerCase();
-  return (m?m[1]+':':'')+file+(m?'#'+m[3]:'');
+  return (m?m[1]+':':'')+file+(m&&m[3]?'#'+m[3]:'');
 }
 function codexMetadata(file) {
   const {DatabaseSync}=require('node:sqlite');
@@ -35,10 +35,12 @@ function codexMetadata(file) {
 }
 function parseRef(value) {
   const raw = String(value || '').trim().replace(/^"(.*)"$/, '$1');
-  const m = /^(zcode|cursor|minimax):(.+)#([^#]+)$/.exec(raw);
+  // qoder 引用直接指向 jsonl 文件，不需要 #id；zcode/cursor/minimax 是 sqlite 会话，必须带 #id。
+  const m = /^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(raw);
+  if (m && m[1] !== 'qoder' && !m[3]) throw new Error(`${m[1]}: 会话引用必须带 #会话 id`);
   const kind = m ? m[1] : /\.jsonl\.zstd$/i.test(raw) ? 'dsh' : 'jsonl';
   let file = m ? m[2] : raw;
-  if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax: 会话引用');
+  if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax:/qoder: 会话引用');
   let repaired = false;
   if (!fs.existsSync(file)) {
     // 某些输入框吞掉 Users/<name> 与隐藏目录间的分隔符；只在唯一候选存在时修复。
@@ -47,7 +49,8 @@ function parseRef(value) {
     else throw new Error('找不到来源文件：' + file);
   }
   if (!fs.statSync(file).isFile()) throw new Error('来源不是文件');
-  return { kind, file, id: m ? m[3] : '', ref: m ? `${kind}:${file}#${m[3]}` : file, repaired };
+  const id = m ? (m[3] || '') : '';
+  return { kind, file, id, ref: m ? `${kind}:${file}${id ? '#' + id : ''}` : file, repaired };
 }
 function textOf(c) { return typeof c === 'string' ? c : Array.isArray(c) ? c.filter(x => x && /^(text|input_text|output_text)$/.test(x.type)).map(x => x.text || '').join('\n') : ''; }
 // 只保留工具输入里的路径证据，不把命令、凭据或大段参数放进接手元数据。
@@ -216,6 +219,11 @@ function readSession(value, { limit = 18, maxBytes = MAX_BYTES } = {}) {
     for (const line of tail.split(/\r?\n/)) {
       try {
         const d = JSON.parse(line), p = d.payload || d.message || d;
+        // Qoder 首行的 workspace-directories 才是它打开的项目；行内 cwd 只是运行目录。
+        if (ref.kind === 'qoder' && d.type === 'workspace-directories' && Array.isArray(d.directories) && d.directories[0]) {
+          result.project = String(d.directories[0]);
+          continue;
+        }
         if (!result.project) result.project = p.cwd || d.cwd || '';
         if (p.type === 'function_call'||p.type==='custom_tool_call') {
           const input=p.arguments||p.input||'';
