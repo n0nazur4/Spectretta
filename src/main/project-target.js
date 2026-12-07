@@ -16,6 +16,57 @@ function hasTeam(dir) {
   try { return fs.statSync(path.join(String(dir || ''), '.team')).isDirectory(); } catch (_) { return false; }
 }
 
+// ---------- ZCode 空工作区 ----------
+// ZCode 会把自身数据目录（默认 ~/.zcode/workspace/<id>）写进 lastActiveWorkspace；
+// 它打开过、但没打开任何用户项目时，这个路径也不能代表「当前项目」。
+// 目录里没有 .team、也没有任何常见项目文件时，同样按空工作区处理。
+
+/** child 是否等于 parent 或位于 parent 之内（按路径段判断，避免 .zcode 误中 .zcode2）。 */
+function isInsideDir(child, parent) {
+  if (typeof child !== 'string' || typeof parent !== 'string') return false;
+  const c = child.trim(), p = parent.trim();
+  if (!c || !p) return false;
+  const caseFold = process.platform === 'win32' ? (value) => value.toLowerCase() : (value) => value;
+  const absChild = caseFold(path.resolve(c));
+  const absParent = caseFold(path.resolve(p));
+  return absChild === absParent || absChild.startsWith(absParent.endsWith(path.sep) ? absParent : absParent + path.sep);
+}
+
+// 常见项目文件：有任意一个就认为这是用户目录，不是 ZCode 的空白草稿区。
+// 只列清单/工程文件，不把 out/ 之类运行产物当项目。
+const PROJECT_MARKER_FILES = new Set([
+  '.git', '.hg', '.svn',
+  'package.json', 'pnpm-workspace.yaml', 'yarn.lock', 'package-lock.json', 'bun.lockb', 'deno.json',
+  'tsconfig.json', 'jsconfig.json', 'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt', 'pipfile',
+  'cargo.toml', 'go.mod', 'composer.json', 'gemfile', 'pom.xml',
+  'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
+  'cmakelists.txt', 'makefile', 'dockerfile', 'docker-compose.yml', 'docker-compose.yaml',
+]);
+const PROJECT_MARKER_EXTS = new Set(['.sln', '.csproj', '.vcxproj', '.xcodeproj', '.pbxproj']);
+
+function projectMarker(entry) {
+  const name = String((entry && entry.name) || '').toLowerCase();
+  if (PROJECT_MARKER_FILES.has(name)) return true;
+  return PROJECT_MARKER_EXTS.has(path.extname(name));
+}
+
+// 空工作区：目录存在、有内容，但没有 .team、也没有常见项目文件。
+// 完全空的目录不算：没有 ZCode 草稿痕迹（.v2c / .video_agent / out 等）时无法确认
+// 它是 ZCode 的空工作区还是用户刚建的项目目录，保留旧的 skipped 短路更安全。
+// 读不到目录内容时同样返回 false（宁可保留旧的 skipped，也不拿别的项目顶替）。
+function looksLikeEmptyWorkspace(dir, { teamCheck = hasTeam } = {}) {
+  const raw = typeof dir === 'string' ? dir.trim() : '';
+  if (!raw) return false;
+  let entries = null;
+  try {
+    if (!fs.statSync(raw).isDirectory()) return false;
+    entries = fs.readdirSync(raw, { withFileTypes: true });
+  } catch (_) { return false; }
+  if (!entries.length) return false;
+  if (teamCheck(raw)) return false;
+  return !entries.some(projectMarker);
+}
+
 // ---------- 工作树 → 主仓根 ----------
 // Qoder / MiniMax Code / Codex 的当前目录经常是 <repo>.wt/<worker> 或 ~/.codex/worktrees/*，
 // 这类工作树自己没有 .team。git 的 --git-common-dir 指回主仓的 .git，主仓根才是 PM 项目根。
@@ -206,6 +257,7 @@ function activeWorkspace(file, {
 module.exports = {
   MAX_AGE_MS, ACTIVE_WORKSPACE_CACHE_MS, ROOT_CACHE_MS,
   hasTeam, teamRoot, gitMainRoot, resolveProject, fallbackProject,
+  isInsideDir, looksLikeEmptyWorkspace,
   setProjectTargetDeps, clearProjectTargetCache,
   activeWorkspaceFile, activeWorkspaceFromSetting, activeWorkspace,
 };

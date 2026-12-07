@@ -524,3 +524,46 @@ test('T-148 MiniMax Code 会话从 sqlite 解析出工作区与最新消息时�
   assert.equal(list[0].at, at);
   assert.equal(list[0].title, 'MiniMax 值守条');
 });
+
+/* ---------- T-150：ZCode 空工作区不应挡住项目发现 ---------- */
+
+test('T-150 zcodeDir 包含判定按路径段，不误中前缀相同的兄弟目录', () => {
+  const zcodeDir = path.resolve('fixture-zcode', '.zcode');
+  const workspace = path.join(zcodeDir, 'workspace', '1796273556037-593b958c');
+  assert.equal(projectTarget.isInsideDir(workspace, zcodeDir), true, '默认 workspace/<id> 在 zcodeDir 内');
+  assert.equal(projectTarget.isInsideDir(zcodeDir, zcodeDir), true, '目录本身也算在内');
+  assert.equal(projectTarget.isInsideDir(path.resolve('fixture-zcode', '.zcode2', 'workspace', 'x'), zcodeDir), false, '.zcode2 不是 .zcode');
+  assert.equal(projectTarget.isInsideDir(path.resolve('fixture-zcode', 'other'), zcodeDir), false, '兄弟目录不在内');
+  assert.equal(projectTarget.isInsideDir('', zcodeDir), false);
+  assert.equal(projectTarget.isInsideDir(workspace, ''), false);
+});
+
+test('T-150 空工作区判定：没有 .team 且没有常见项目文件才算空', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-zcode-empty-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // ZCode 自己的草稿区：只有 .v2c / .video_agent / out，没有任何项目清单。
+  const scratch = path.join(root, '.zcode', 'workspace', '1796273556037');
+  for (const dir of ['.v2c', '.video_agent', 'out']) fs.mkdirSync(path.join(scratch, dir), { recursive: true });
+  assert.equal(projectTarget.looksLikeEmptyWorkspace(scratch), true, '草稿区按空工作区处理');
+
+  // 真实项目文件（哪怕不是 PM 项目）不能判空。
+  const real = path.join(root, 'real-project');
+  fs.mkdirSync(real, { recursive: true });
+  fs.writeFileSync(path.join(real, 'package.json'), '{}');
+  assert.equal(projectTarget.looksLikeEmptyWorkspace(real), false, '有 package.json 就不是空工作区');
+
+  // 已有 .team 的 PM 项目更不能判空。
+  const project = path.join(root, 'pm-project');
+  fs.mkdirSync(path.join(project, '.team'), { recursive: true });
+  assert.equal(projectTarget.looksLikeEmptyWorkspace(project), false, '有 .team 就不是空工作区');
+
+  // 完全空目录没有 ZCode 草稿痕迹，保留旧的 skipped 语义（不拿别的项目顶替）。
+  const blank = path.join(root, 'blank');
+  fs.mkdirSync(blank, { recursive: true });
+  assert.equal(projectTarget.looksLikeEmptyWorkspace(blank), false, '完全空目录无法确认是 ZCode 草稿区');
+
+  // 目录不存在/不是目录：无法证明是空工作区，保留旧语义。
+  assert.equal(projectTarget.looksLikeEmptyWorkspace(path.join(root, 'missing')), false);
+  assert.equal(projectTarget.looksLikeEmptyWorkspace(''), false);
+});
