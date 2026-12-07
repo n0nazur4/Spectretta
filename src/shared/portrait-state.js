@@ -36,7 +36,7 @@
 
   const variants = {
     'deepseek-classic': ['rest'], zcode: ['rest', 'retry'],
-    mimo: ['rest'], hy: ['rest'], qwen: ['rest'], kimi: ['rest'], grok: ['rest'],
+    mimo: ['rest'], hy: ['rest'], qwen: ['rest'], kimi: ['rest'], grok: ['rest'], qoder: ['rest'],
     codex: ['complete'], claude: ['signin'], gemini: ['working'],
   };
   function defaultSkin(character) { return character === 'deepseek' ? 'deepseek-classic' : character; }
