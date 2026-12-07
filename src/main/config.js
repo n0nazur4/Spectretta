@@ -74,6 +74,7 @@ function defaultConfig() {
       { id: 'minimax-plan', type: 'minimax', name: 'MiniMax M Plan', enabled: false, auth: 'plan', baseUrl: 'https://www.minimax.cn', character: 'minimax', warnPercent: 90 },
     ],
     providersSeen: [],         // 合入过配置的内置服务商 id；新版本新增项据此补进老配置，删除过的不会复活
+    providersOff: [],           // 用户显式停用的源 id 墓碑（主进程独占）：自动启用不碰它
     features: { handoff: false }, // 兼容旧版配置的交接偏好
     components: { modelApi: false, handoff: false, pm: false },
     notify: {
@@ -165,6 +166,8 @@ class JsonStore {
       for (const d of defs) if (!seen.includes(d.id) && !this.data.providers.some((p) => p.id === d.id)) this.data.providers.push({ ...d });
       this.data.providersSeen = [...new Set([...seen, ...defs.map((x) => x.id)])].filter((id) => id !== 'relay');
     }
+    // providersOff 墓碑：只认非空字符串 id 并去重（渲染端整份回写不覆盖主进程这一份）。
+    this.data.providersOff = [...new Set((Array.isArray(this.data.providersOff) ? this.data.providersOff : []).filter((id) => typeof id === 'string' && id.trim()))];
     return this.data;
   }
   save() {

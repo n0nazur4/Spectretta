@@ -3434,6 +3434,7 @@ test('replacing a quota account under the same ID discards old balances and refr
       return Promise.resolve({ ok: true, balance: 1, currency: 'USD' });
     } },
     ipcMain: { handle: (_channel, callback) => { applyConfig = callback; } },
+    updateProviderTombstones() {},
     news: { feedsFor: () => [] }, pushData() {}, clearTimeout() {}, log() {},
     updateComponentServices() {}, updateTrayMenu() {}, pruneDisabledNotifications() {},
   });
@@ -7637,6 +7638,7 @@ test('T-101 import:summary / import:run 只接受设置窗口的 sender', async 
     launcher: { discover: async () => [] },
     AGENT_PRESETS: [],
     config: { data: { providers: [], autoImport: { at: 1, added: [], updated: [] } }, save: () => saves.push(1) },
+    providersOff: () => [],
     pushData: () => pushes.push(1),
     importers: {
       summary: (data) => { summaryCalls.push(1); return { at: 7, autoImport: data.autoImport, accounts: [], tools: [] }; },
@@ -7682,6 +7684,7 @@ test('T-101 import:run 写盘后触发一次强制额度刷新，且不等待刷
     launcher: { discover: async () => [] },
     AGENT_PRESETS: [],
     config: { data: { providers: [], autoImport: null }, save: () => {} },
+    providersOff: () => [],
     pushData: () => {},
     // 永不 resolve 的刷新：handler 若 await 它，这条用例会超时。
     refreshAll: (opts) => { refreshes.push(opts); return new Promise(() => {}); },
@@ -9722,4 +9725,324 @@ test('T-185 快照里的 windows 不是数组也不崩', () => {
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(sent.at(-1).quotaProviderIds, ['relay-x'], 'windows 不是数组时按没有窗口处理');
   assert.equal(vm.runInContext("quotaSignature({ balance: 5, usedTotal: 0, windows: 'oops' })", ctx), '5|0|', 'quotaSignature 对非数组 windows 按空数组算');
+});
+
+// ---------- T-188：自动启用额度源 + 显式停用墓碑 ----------
+const t188Source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+const t188QuotaRoute = require('../src/main/quota-route');
+const T188_BLOCK = t188Source.slice(t188Source.indexOf('// T-188：自动启用额度源'), t188Source.indexOf('function checkActivity('));
+
+function t188Home(prefix) { return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); }
+
+// 自动启用的沙箱：只给 T-188 那段代码需要的依赖。
+function t188Sandbox(opts) {
+  const home = opts.home;
+  const configData = {
+    providers: opts.providers,
+    providersOff: opts.providersOff || [],
+    activity: { windowMin: opts.windowMin || 15 },
+    refresh: {}, notify: {}, appearance: {},
+  };
+  const saved = [];
+  const pushed = [];
+  const state = { data: { snapshots: {} }, saveSoon() {} };
+  const ctx = vm.createContext({
+    config: { data: configData, save() { saved.push(true); return true; } },
+    state,
+    providers: { fetchSnapshot: opts.fetch },
+    pushData: () => pushed.push(true),
+    log: () => {},
+    fs: require('node:fs'),
+    path: require('node:path'),
+    os: { homedir: () => home },
+    process: { env: { USERPROFILE: home } },
+    require: (id) => require(id),
+    settingsWin: opts.settingsWin || null,
+    providerTool: t188QuotaRoute.providerTool,
+    urlFor: t188QuotaRoute.urlFor,
+    NATIVE_TYPES: t188QuotaRoute.NATIVE_TYPES,
+    RELAY_TYPES: t188QuotaRoute.RELAY_TYPES,
+    readRoutes: opts.readRoutes || (() => ({})),
+    refreshAll: () => { opts.refreshCalls = (opts.refreshCalls || 0) + 1; },
+    failRetryTimer: null,
+  });
+  vm.runInContext(T188_BLOCK, ctx);
+  return { ctx, configData, saved, pushed, state, home };
+}
+
+test('T-188 工具型源：工具活跃才自动启用，试探失败不启用也不写墓碑', async () => {
+  const home = t188Home('aipet-t188-tool-');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{}');
+  const codexHome = path.join(home, '.codex');
+  const provider = { id: 'cx', type: 'codex', name: 'Codex', enabled: false, codexHome };
+  let calls = 0;
+  const box = t188Sandbox({
+    home, providers: [provider],
+    fetch: async () => { calls++; return { providerId: 'cx', type: 'codex', name: 'Codex', ok: true, at: Date.now(), windows: [], lines: ['ok'], balance: 3 }; },
+  });
+  box.ctx.a = { details: { codex: Date.now() } };
+  await vm.runInContext('autoEnableSources(a)', box.ctx);
+  assert.equal(provider.enabled, true, '工具在活跃窗口内的原生源自动启用');
+  assert.deepEqual(box.configData.providersOff, [], '自动启用不写墓碑');
+  assert.ok(box.state.data.snapshots['cx'], '试探成功后写快照');
+  assert.equal(box.state.data.snapshots['cx'].models, undefined, '快照不带模型列表');
+  assert.equal(box.saved.length, 1, '启用后写盘一次');
+  assert.equal(box.pushed.length, 1, '启用后推一次数据');
+
+  // 工具没在活跃窗口内：不启用，也不试探。
+  const idle = { id: 'ci', type: 'codex', name: 'Codex 2', enabled: false, codexHome };
+  let idleCalls = 0;
+  const idleBox = t188Sandbox({ home, providers: [idle], fetch: async () => { idleCalls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  idleBox.ctx.a = { details: { codex: Date.now() - 60 * 60000 } };
+  await vm.runInContext('autoEnableSources(a)', idleBox.ctx);
+  assert.equal(idle.enabled, false, '窗口外的工具活动不启用');
+  assert.equal(idleCalls, 0, '窗口外的工具活动不试探');
+
+  // 试探失败：不启用、不写墓碑，且同一进程里不再试第二次。
+  const failing = { id: 'cy', type: 'codex', name: 'Codex 3', enabled: false, codexHome };
+  let failCalls = 0;
+  const failBox = t188Sandbox({ home, providers: [failing], fetch: async () => { failCalls++; return { ok: false, error: '登录失效', at: Date.now(), windows: [], lines: [] }; } });
+  failBox.ctx.a = { details: { codex: Date.now() } };
+  await vm.runInContext('autoEnableSources(a)', failBox.ctx);
+  await vm.runInContext('autoEnableSources(a)', failBox.ctx);
+  assert.equal(failing.enabled, false, '试探失败不启用');
+  assert.deepEqual(failBox.configData.providersOff, [], '试探失败不写墓碑');
+  assert.equal(failCalls, 1, '同一进程里每个源只试一次');
+});
+
+test('T-188 墓碑里的源与没凭据的源都不自动启用', async () => {
+  const home = t188Home('aipet-t188-off-');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{}');
+  const codexHome = path.join(home, '.codex');
+  const tomb = { id: 'cz', type: 'codex', name: 'Codex', enabled: false, codexHome };
+  let calls = 0;
+  const box = t188Sandbox({ home, providers: [tomb], providersOff: ['cz'], fetch: async () => { calls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  box.ctx.a = { details: { codex: Date.now() } };
+  await vm.runInContext('autoEnableSources(a)', box.ctx);
+  assert.equal(tomb.enabled, false, '墓碑里的源不自动启用');
+  assert.equal(calls, 0, '墓碑里的源不试探');
+
+  const bare = { id: 'cw', type: 'codex', name: '没登录', enabled: false, codexHome: path.join(home, 'no-such-dir') };
+  let bareCalls = 0;
+  const bareBox = t188Sandbox({ home, providers: [bare], fetch: async () => { bareCalls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  bareBox.ctx.a = { details: { codex: Date.now() } };
+  await vm.runInContext('autoEnableSources(a)', bareBox.ctx);
+  assert.equal(bare.enabled, false, '没凭据的源不自动启用');
+  assert.equal(bareCalls, 0, '没凭据的源不试探');
+});
+
+test('T-188 中转站：cc-switch 当前生效 + 主机名唯一命中才自动启用', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const makeDb = (home, rows) => {
+    fs.mkdirSync(path.join(home, '.cc-switch'), { recursive: true });
+    const file = path.join(home, '.cc-switch', 'cc-switch.db');
+    const db = new DatabaseSync(file);
+    db.exec('create table providers (id text, app_type text, name text, is_current integer)');
+    for (const row of rows) db.prepare('insert into providers (id, app_type, name, is_current) values (?,?,?,?)').run(row[0], row[1], row[2], row[3]);
+    db.close();
+    return file;
+  };
+  const routes = { claude: { baseUrl: 'https://relay.example' } };
+
+  const home = t188Home('aipet-t188-relay-');
+  const dbFile = makeDb(home, [['cc-1', 'claude', '当前中转', 1]]);
+  const before = fs.readFileSync(dbFile);
+  const provider = { id: 'relay1', type: 'newapi', name: '中转站', enabled: false, baseUrl: 'https://relay.example', apiKey: 'k' };
+  let calls = 0;
+  const box = t188Sandbox({ home, providers: [provider], readRoutes: () => routes, fetch: async () => { calls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  box.ctx.a = { details: {} };
+  await vm.runInContext('autoEnableSources(a)', box.ctx);
+  assert.equal(provider.enabled, true, 'cc-switch 当前生效的中转站自动启用');
+  assert.equal(calls, 1, '中转站只试探一次');
+  assert.deepEqual(fs.readFileSync(dbFile), before, '闸门查询只读，不改 cc-switch 库');
+  const rows1 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
+  fs.rmSync(dbFile);
+  const rows2 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
+  assert.equal(rows2, rows1, '闸门结果被缓存，不重复开库');
+  assert.equal(rows2.length, 1);
+  assert.equal(box.saved.length, 1, '启用后写盘一次');
+  assert.equal(box.pushed.length, 1, '启用后推一次数据');
+
+  // 同名主机 ≠ 同一账户：命中多个源时一律不猜。
+  const dupHome = t188Home('aipet-t188-dup-');
+  makeDb(dupHome, [['cc-1', 'claude', '当前中转', 1]]);
+  const dup1 = { id: 'r1', type: 'newapi', name: '中转 1', enabled: false, baseUrl: 'https://relay.example', apiKey: 'k1' };
+  const dup2 = { id: 'r2', type: 'newapi', name: '中转 2', enabled: false, baseUrl: 'https://relay.example', apiKey: 'k2' };
+  let dupCalls = 0;
+  const dupBox = t188Sandbox({ home: dupHome, providers: [dup1, dup2], readRoutes: () => routes, fetch: async () => { dupCalls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  dupBox.ctx.a = { details: {} };
+  await vm.runInContext('autoEnableSources(a)', dupBox.ctx);
+  assert.equal(dup1.enabled, false, '同名主机命中多个源时不启用');
+  assert.equal(dup2.enabled, false, '同名主机命中多个源时不启用');
+  assert.equal(dupCalls, 0, '同名主机命中多个源时不试探');
+
+  // cc-switch 没有当前生效的条目：闸门不通过。
+  const offHome = t188Home('aipet-t188-nocurrent-');
+  makeDb(offHome, [['cc-0', 'claude', '旧中转', 0]]);
+  const offProvider = { id: 'r3', type: 'newapi', name: '中转 3', enabled: false, baseUrl: 'https://relay.example', apiKey: 'k3' };
+  let offCalls = 0;
+  const offBox = t188Sandbox({ home: offHome, providers: [offProvider], readRoutes: () => routes, fetch: async () => { offCalls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  offBox.ctx.a = { details: {} };
+  await vm.runInContext('autoEnableSources(a)', offBox.ctx);
+  assert.equal(offProvider.enabled, false, 'cc-switch 没有当前生效条目时不启用');
+  assert.equal(offCalls, 0, 'cc-switch 没有当前生效条目时不试探');
+});
+
+test('T-188 试探成功不触发整轮刷新', async () => {
+  const home = t188Home('aipet-t188-refresh-');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'auth.json'), '{}');
+  const provider = { id: 'cx', type: 'codex', name: 'Codex', enabled: false, codexHome: path.join(home, '.codex') };
+  const opts = { home, providers: [provider], fetch: async () => ({ ok: true, at: Date.now(), windows: [], lines: [] }) };
+  const box = t188Sandbox(opts);
+  box.ctx.a = { details: { codex: Date.now() } };
+  await vm.runInContext('autoEnableSources(a)', box.ctx);
+  assert.equal(provider.enabled, true);
+  assert.equal(opts.refreshCalls || 0, 0, '试探不触发整轮刷新');
+  assert.equal(box.ctx.failRetryTimer, null, '试探不动失败重试计时器');
+});
+
+test('T-188 墓碑：显式停用入墓碑、重新启用出墓碑，渲染端整份回写不覆盖', async () => {
+  const handlers = {};
+  const configData = {
+    providers: [
+      { id: 'a', type: 'newapi', name: 'A', enabled: true },
+      { id: 'b', type: 'newapi', name: 'B', enabled: true },
+    ],
+    providersOff: [], activity: { windowMin: 15 }, components: {}, features: { handoff: false },
+    refresh: {}, notify: {}, appearance: {}, quips: {},
+  };
+  const ctx = vm.createContext({
+    ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    config: { data: configData, save: () => true },
+    deepMerge: require('../src/main/config').deepMerge,
+    enabledProviders: () => (configData.providers || []).filter((p) => p.enabled),
+    components: { componentSettings: () => ({ handoff: false }) },
+    projectStatus: { setCliPath: () => {} },
+    resetChangedQuotaSources: () => {},
+    setAppearance: () => {},
+    scheduleRefresh: () => {},
+    updateComponentServices: () => {},
+    updateTrayMenu: () => {},
+    launcher: { discover: () => {} },
+    agents: () => [],
+    syncQuotaRoutes: () => false,
+    pruneDisabledNotifications: () => {},
+    refreshAll: () => {},
+    refreshing: false,
+    pushData: () => {},
+    dataDirArg: null,
+  });
+  vm.runInContext(T188_BLOCK, ctx);
+  vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('config:set'"), t188Source.indexOf("ipcMain.handle('provider:test'")), ctx);
+  const set = handlers['config:set'];
+  const current = () => vm.runInContext('config.data', ctx);
+  await set(null, { providers: [
+    { id: 'a', type: 'newapi', name: 'A', enabled: false },
+    { id: 'b', type: 'newapi', name: 'B', enabled: true },
+  ] });
+  assert.deepEqual(Array.from(current().providersOff), ['a'], 'true→false 入墓碑');
+  await set(null, {
+    providers: [
+      { id: 'a', type: 'newapi', name: 'A', enabled: true },
+      { id: 'b', type: 'newapi', name: 'B', enabled: true },
+    ],
+    providersOff: ['b', 'zzz'],
+  });
+  assert.deepEqual(Array.from(current().providersOff), [], 'false→true 出墓碑，渲染端整份回写不覆盖主进程墓碑');
+  await set(null, { providers: [{ id: 'a', type: 'newapi', name: 'A', enabled: false }] });
+  assert.deepEqual(Array.from(current().providersOff), ['a'], '再次停用重新入墓碑');
+});
+
+test('T-188 显式导入的源从墓碑里移除', async () => {
+  const handlers = {};
+  const pushed = [];
+  const configData = {
+    providers: [{ id: 'x', type: 'newapi', name: 'X', enabled: false }, { id: 'y', type: 'newapi', name: 'Y', enabled: false }, { id: 'z', type: 'newapi', name: 'Z', enabled: false }],
+    providersOff: ['x', 'y', 'z'], activity: { windowMin: 15 },
+  };
+  const win = { isDestroyed: () => false, webContents: { send: () => {} } };
+  const ctx = vm.createContext({
+    ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    config: { data: configData, save: () => true },
+    settingsWin: win,
+    importers: { applyPlan: () => ({ added: ['x'], updated: ['y'], skipped: [] }) },
+    importPlanOptions: () => ({}),
+    pushData: () => pushed.push(true),
+    refreshAll: () => Promise.resolve(),
+    readImportSummary: async () => ({ items: [] }),
+    importSummaryCache: null,
+  });
+  vm.runInContext(T188_BLOCK, ctx);
+  vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('import:run'"), t188Source.indexOf("ipcMain.handle('meta'")), ctx);
+  await handlers['import:run']({ sender: win.webContents }, { ids: ['plan-1'] });
+  assert.deepEqual(Array.from(configData.providersOff), ['z'], '导入的源从墓碑里移除');
+  assert.equal(pushed.length, 1, '导入后推一次数据');
+});
+
+test('T-188 恢复自动：墓碑移除并通知设置页', async () => {
+  const handlers = {};
+  const pushed = [];
+  const sent = [];
+  const configData = { providers: [], providersOff: ['x', 'y'], activity: { windowMin: 15 } };
+  const ctx = vm.createContext({
+    ipcMain: { handle: (name, fn) => { handlers[name] = fn; } },
+    config: { data: configData, save: () => true },
+    pushData: () => pushed.push(true),
+    settingsWin: { isDestroyed: () => false, webContents: { send: (ch) => sent.push(ch) } },
+  });
+  vm.runInContext(T188_BLOCK, ctx);
+  vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('providers:auto-restore'"), t188Source.indexOf("ipcMain.handle('importers:scan'")), ctx);
+  await handlers['providers:auto-restore'](null, 'x');
+  assert.deepEqual(Array.from(configData.providersOff), ['y'], '恢复自动把源从墓碑里去掉');
+  assert.equal(pushed.length, 1, '恢复自动推一次数据');
+  assert.deepEqual(sent, ['config:changed'], '恢复自动通知设置页重读配置');
+});
+
+test('T-188 恢复自动按钮只出现在墓碑里的源上', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8');
+  const ctx = vm.createContext({
+    meta: { types: { newapi: { label: '中转站', fields: [], family: 'relay' } }, characters: [] },
+    esc: (v) => String(v == null ? '' : v),
+    cfg: { providersOff: ['off-1'] },
+  });
+  vm.runInContext(src.slice(src.indexOf('const FAMILY_GROUPS ='), src.indexOf('function renderProviders(')), ctx);
+  const html = vm.runInContext('providerCard({ id: \'off-1\', type: \'newapi\', name: \'中转\', enabled: false }, 0)', ctx);
+  assert.match(html, /data-act="auto"/, '墓碑里的停用源有恢复自动按钮');
+  assert.match(html, /恢复自动/);
+  const html2 = vm.runInContext('providerCard({ id: \'other\', type: \'newapi\', name: \'中转2\', enabled: false }, 1)', ctx);
+  assert.doesNotMatch(html2, /data-act="auto"/, '不在墓碑里的停用源不给恢复自动按钮');
+});
+
+test('T-188 抽出 readRoutes 后 detectQuotaRoutes 的结构与顺序不变', () => {
+  const { detectQuotaRoutes, readRoutes } = require('../src/main/quota-route');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-t188-routes-'));
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://relay.example', ANTHROPIC_AUTH_TOKEN: 'k-relay' } }));
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model_provider = "relay"\n\n[model_providers.relay]\nbase_url = "https://codex-other.example/v1"\n');
+  fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gemini', '.env'), 'GOOGLE_GEMINI_BASE_URL=https://gemini-other.example\nGEMINI_API_KEY=kg\n');
+  fs.mkdirSync(path.join(home, '.pi', 'agent'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.pi', 'agent', 'settings.json'), JSON.stringify({ defaultProvider: 'p1' }));
+  fs.writeFileSync(path.join(home, '.pi', 'agent', 'models.json'), JSON.stringify({ providers: { p1: { baseUrl: 'https://pi-other.example', apiKey: 'kpi' } } }));
+  const agentFile = path.join(home, 'agent-route.json');
+  fs.writeFileSync(agentFile, JSON.stringify({ baseUrl: 'https://agent-other.example', apiKey: 'kagent' }));
+  const providers = [
+    { id: 'claude-oauth', type: 'claude-oauth', name: 'Claude', enabled: false },
+    { id: 'codex', type: 'codex', name: 'Codex', enabled: false, codexHome: path.join(home, '.codex') },
+    { id: 'relay1', type: 'newapi', name: '中转站', enabled: false, baseUrl: 'https://relay.example', apiKey: 'k-relay' },
+    { id: 'gem', type: 'gemini', name: 'Gemini', enabled: false },
+  ];
+  const config = { activity: {}, providers, agents: [{ id: 'custom-tool', quotaRoute: { file: agentFile, baseUrlPath: 'baseUrl', apiKeyPath: 'apiKey' } }] };
+  const env = {};
+  const expected = '{"claude":{"mode":"matched","id":"relay1"},"codex":{"mode":"unmatched"},"gemini":{"mode":"unmatched"},"zcode":{"mode":"manual"},"opencode":{"mode":"manual"},"pi":{"mode":"unmatched"},"qoder":{"mode":"unmatched"},"custom-tool":{"mode":"unmatched"}}';
+  assert.equal(JSON.stringify(detectQuotaRoutes(config, { home, env })), expected, 'detectQuotaRoutes 的结构与顺序不变');
+  assert.deepEqual(Object.keys(readRoutes(config, { home, env })), Object.keys(detectQuotaRoutes(config, { home, env })), 'readRoutes 与 detectQuotaRoutes 的工具键顺序一致');
+});
+
+test('T-188 活动检测触发自动启用', () => {
+  assert.match(t188Source, /autoEnableSources\(a\)\.catch\(\(e\) => log\('auto-enable error', e\.message\)\)/, '活动检测里调用自动启用');
 });

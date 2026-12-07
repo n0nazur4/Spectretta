@@ -339,14 +339,15 @@ function matchRoute(route, providers, home) {
   return route.native || relay;
 }
 
-function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null } = {}) {
+// 各工具的生效配置（还没做额度归类）：自动启用中转站时按这里的 base_url 主机名比对。
+function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null } = {}) {
   const activity = config.activity || {};
   const providers = config.providers || [];
   const adapters = Object.create(null);
   for (const agent of config.agents || []) {
     if (agent?.id && agent.quotaRoute) adapters[agent.id] = readConfiguredRoute(agent.quotaRoute);
   }
-  const routes = {
+  return {
     claude: readClaude(activity, home, env),
     codex: readCodex(activity, providers, home, env),
     gemini: readGemini(activity, providers, home, env),
@@ -356,6 +357,11 @@ function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zco
     qoder: readQoder(providers),
     ...adapters,
   };
+}
+
+function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null } = {}) {
+  const providers = config.providers || [];
+  const routes = readRoutes(config, { home, env, zcodeModel });
   return Object.fromEntries(Object.entries(routes).map(([tool, route]) => [tool, matchRoute(route, providers, home)]));
 }
 
@@ -399,4 +405,4 @@ function pruneDisabledState(state, activeIds) {
   return changed;
 }
 
-module.exports = { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, readQoder, zcodeVendor };
+module.exports = { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, readQoder, readRoutes, urlFor, zcodeVendor, NATIVE_TYPES, RELAY_TYPES };

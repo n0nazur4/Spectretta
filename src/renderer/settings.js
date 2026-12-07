@@ -392,7 +392,7 @@
     // 已停用的源只露名称 + 启用开关，不渲染旧快照/字段文案（Gemini 的旧中转站说明就藏在这里）。
     if (!p.enabled) {
       return `<div class="prov off prov-compact" data-i="${i}">
-      <div class="head"><input type="checkbox" data-f="enabled" title="启用"><input class="name" data-f="name" value="${esc(p.name)}"></div>
+      <div class="head"><input type="checkbox" data-f="enabled" title="启用"><input class="name" data-f="name" value="${esc(p.name)}">${(cfg.providersOff || []).includes(p.id) ? '<button data-act="auto">恢复自动</button>' : ''}</div>
     </div>`;
     }
     const fields = m.fields.map((f) => {
@@ -478,6 +478,12 @@
     }
     const act = e.target.dataset.act; if (!act) return;
     const card = e.target.closest('.prov'); const i = +card.dataset.i; const p = cfg.providers[i];
+    if (act === 'auto') {
+      // 恢复自动 = 把源从墓碑里去掉；之后自动启用可以重新捡起它。
+      const r = await window.pet.invoke('providers:auto-restore', p.id);
+      if (r) { cfg.providersOff = r.providersOff || []; if (baseline) baseline.providersOff = clone(cfg.providersOff); renderProviders(); }
+      return;
+    }
     if (act === 'del') { if (confirm(`删除账号「${p.name}」？它的余额记录、提醒设置和关联角色会一起删掉，此操作无法撤销。`)) { cfg.providers.splice(i, 1); renderProviders(); markDirty(); } return; }
     if (act === 'test') {
       const out = card.querySelector('.test-result'); out.textContent = '测试中…'; out.className = 'test-result';

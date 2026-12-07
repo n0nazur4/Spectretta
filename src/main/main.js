@@ -6,7 +6,7 @@ const os = require('os');
 const { randomUUID } = require('node:crypto');
 const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = require('./config');
 const providers = require('./providers');
-const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity } = require('./quota-route');
+const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, readRoutes, urlFor, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
 const { errorKind } = require('../shared/usage');
 const portraitState = require('../shared/portrait-state');
@@ -1301,6 +1301,131 @@ function scheduleRefresh() {
   refreshTimer = setInterval(() => refreshAll({ reason: 'timer' }), sec * 1000);
 }
 
+// T-188：自动启用额度源 + 显式停用墓碑。
+// 范围：工具型源（本机原生工具的账号）+ cc-switch 当前生效的中转站。
+// 护栏：只对单个源试探（fetchSnapshot），试探成功才启用；失败不启用，也不写墓碑。
+// 去抖：每个源每进程只试一次（试探会发网络请求），失败不重试。
+const autoEnableTried = new Set();
+// cc-switch 的应用类型 → 本机工具键（只认当前生效的中转站）。
+const CC_SWITCH_TOOL = { claude: 'claude', codex: 'codex', gemini: 'gemini' };
+let ccSwitchRows = null;
+
+// 用户显式停用的源（墓碑）：只认主进程这一份。
+function providersOff() {
+  return Array.isArray(config.data.providersOff) ? config.data.providersOff : [];
+}
+
+// 用户显式停用记进墓碑，重新启用出墓碑；渲染端整份回写不覆盖主进程这一份。
+function updateProviderTombstones(beforeEnabled) {
+  const off = new Set(providersOff());
+  const ids = new Set();
+  for (const p of config.data.providers || []) {
+    if (!p || !p.id) continue;
+    ids.add(p.id);
+    const was = beforeEnabled.get(p.id);
+    if (was === undefined) continue;
+    if (was && !p.enabled) off.add(p.id);
+    else if (!was && p.enabled) off.delete(p.id);
+  }
+  config.data.providersOff = [...off].filter((id) => ids.has(id));
+}
+
+// 主机名：端口/路径不算（同一站点不同路径仍按同一站点比）。
+function hostnameOf(value) {
+  return urlFor(value)?.hostname || null;
+}
+
+// 源有没有可用凭据/路径：什么都没有的源不试探。
+function hasCredential(p) {
+  if (p.type === 'qoder') return true; // Qoder 读本机日志，没有 Key
+  if (typeof p.apiKey === 'string' && p.apiKey.trim()) return true;
+  if (typeof p.accessToken === 'string' && p.accessToken.trim()) return true;
+  for (const file of [p.credentialsPath, p.authPath].filter(Boolean)) if (fs.existsSync(file)) return true;
+  if (p.codexHome && fs.existsSync(path.join(p.codexHome, 'auth.json'))) return true;
+  return false;
+}
+
+// 工具型源的工具键：只认原生那五个（claude/codex/gemini/zcode/qoder）。
+function nativeToolOf(p) {
+  const tool = providerTool(p);
+  if (!tool || NATIVE_TYPES[tool] !== p.type) return null;
+  if (p.type === 'gemini' && p.baseUrl) return null; // 填了地址就是中转/直连账户，不是本机 CLI
+  return tool;
+}
+
+// cc-switch 当前生效的条目（只读；不碰 settings_config 里的明文密钥）。
+function ccSwitchCurrentRows() {
+  if (ccSwitchRows) return ccSwitchRows;
+  const rows = [];
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const file = path.join(process.env.USERPROFILE || os.homedir(), '.cc-switch', 'cc-switch.db');
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      for (const row of db.prepare('select id, name, app_type, is_current from providers where is_current = 1').all()) rows.push(row);
+    } finally { db.close(); }
+  } catch (_) { /* 没有 cc-switch 或读不了：没有闸门，中转站一律不自动启用 */ }
+  ccSwitchRows = rows;
+  return rows;
+}
+
+// 工具生效配置里，cc-switch 当前切换到的中转站主机名。
+function currentRelayHosts(routes) {
+  const hosts = new Set();
+  for (const row of ccSwitchCurrentRows()) {
+    const tool = CC_SWITCH_TOOL[row.app_type];
+    if (!tool) continue;
+    const host = hostnameOf(routes[tool] && routes[tool].baseUrl);
+    if (host) hosts.add(host);
+  }
+  return hosts;
+}
+
+// 中转站候选：主机名要正好命中一个源（同名主机 ≠ 同一账户，命中多个一律不猜）。
+function relayMatched(p, pool, hosts) {
+  const host = hostnameOf(p.baseUrl);
+  if (!host || !hosts.has(host)) return false;
+  return pool.filter((q) => hostnameOf(q.baseUrl) === host).length === 1;
+}
+
+// 自动启用额度源：工具型源 + cc-switch 当前生效的中转站。
+async function autoEnableSources(a) {
+  const off = new Set(providersOff());
+  const all = (config.data.providers || []).filter(Boolean);
+  const candidates = all.filter((p) => !p.enabled && !off.has(p.id) && hasCredential(p));
+  if (!candidates.length) return;
+  const windowMs = (Number(config.data.activity && config.data.activity.windowMin) || 15) * 60000;
+  const now = Date.now();
+  const details = (a && a.details) || {};
+  const pool = all.filter((p) => RELAY_TYPES.includes(p.type) && hostnameOf(p.baseUrl));
+  let hosts = null;
+  for (const p of candidates) {
+    const tool = nativeToolOf(p);
+    let eligible = false;
+    if (tool) {
+      const t = details[tool];
+      eligible = !!t && now - t <= windowMs; // 工具在活跃窗口内用过
+    } else if (RELAY_TYPES.includes(p.type)) {
+      if (!hosts) hosts = currentRelayHosts(readRoutes(config.data));
+      eligible = relayMatched(p, pool, hosts);
+    }
+    if (!eligible || autoEnableTried.has(p.id)) continue;
+    autoEnableTried.add(p.id); // 每源每进程只试一次，失败不重试
+    let s = null;
+    try { s = await providers.fetchSnapshot(p, { wantModels: false }); }
+    catch (e) { log('auto-enable probe error', p.id, e.message); continue; }
+    if (!s || s.ok !== true) continue; // 试探失败：不启用、不写墓碑
+    p.enabled = true;
+    config.save();
+    state.data.snapshots[p.id] = { ...s, models: undefined, announcements: (s.announcements || []).slice(0, 5), stale: s.stale === true };
+    state.saveSoon();
+    pushData();
+    // 设置页开着时整份回写会盖掉刚启用的源：让它重读配置。
+    if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
+    log('auto enabled provider', p.id);
+  }
+}
+
 function checkActivity() {
   try {
     const routesChanged = syncQuotaRoutes();
@@ -1311,6 +1436,8 @@ function checkActivity() {
     const codexWorkingChanged = codexWorking !== nextCodexWorking;
     codexWorking = nextCodexWorking;
     lastActivity = a;
+    // T-188：工具用过、或 cc-switch 切到中转站时自动启用对应额度源（不阻塞活动检测）。
+    autoEnableSources(a).catch((e) => log('auto-enable error', e.message));
     if (a.active) { state.data.lastActive = a.active; state.data.lastActiveAt = a.at; }
     noteToolActivity(a.details);
     if (changed) log('activity ->', a.active);
@@ -4257,9 +4384,13 @@ ipcMain.on('pet:recover', () => {
 ipcMain.handle('config:get', () => config.data);
 ipcMain.handle('config:set', (e, next) => {
   const previousProviders = next.providers ? enabledProviders() : null;
+  // 墓碑差分要全量 enabled 快照（含停用的源）。
+  const beforeEnabled = new Map((config.data.providers || []).map((p) => [p.id, !!p.enabled]));
   const appearance = next.appearance;
   const rest = { ...next }; delete rest.appearance;
+  delete rest.providersOff; // 墓碑只认主进程这一份，渲染端整份回写不覆盖
   config.data = deepMerge(config.data, rest);
+  updateProviderTombstones(beforeEnabled);
   if (next.features && typeof next.features.handoff === 'boolean' && !next.components) {
     config.data.components.handoff = next.features.handoff;
   }
@@ -4288,6 +4419,16 @@ ipcMain.handle('config:set', (e, next) => {
   return config.data;
 });
 ipcMain.handle('provider:test', async (e, p) => providers.fetchSnapshot(p, { wantModels: false }));
+// 「恢复自动」：把源从墓碑里去掉，之后它就能被自动启用重新捡起来。
+ipcMain.handle('providers:auto-restore', (e, id) => {
+  const key = typeof id === 'string' ? id : '';
+  if (!key) throw new Error('缺少额度源 id');
+  config.data.providersOff = providersOff().filter((x) => x !== key);
+  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  pushData();
+  if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
+  return config.data;
+});
 ipcMain.handle('importers:scan', async () => importers.scan());
 // 导入计划与摘要：工具预设要拿 launcher 的本机探测结果（启动时已经 discover 过，这里不强制重扫）。
 function importPlanOptions() {
@@ -4317,6 +4458,9 @@ ipcMain.handle('import:run', async (e, payload) => {
   const ids = payload && Array.isArray(payload.ids) ? payload.ids.filter((id) => typeof id === 'string') : [];
   const replace = !!(payload && payload.replace === true);
   const result = importers.applyPlan(ids, { ...importPlanOptions(), overwrite: replace, config: config.data });
+  // 显式导入的源不再算「用户停用过」：从墓碑里去掉。
+  const imported = [...(result.added || []), ...(result.updated || [])];
+  if (imported.length) config.data.providersOff = providersOff().filter((id) => !imported.includes(id));
   config.save();
   importSummaryCache = null;
   pushData();
