@@ -459,6 +459,52 @@
       }
     }
   },
+  "qoder-rest.png": {
+    "srcBytes": 853148,
+    "tiers": {
+      "128": {
+        "bytes": 8392,
+        "file": "qoder-rest@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 20612,
+        "file": "qoder-rest@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 49678,
+        "file": "qoder-rest@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
+  "qoder.png": {
+    "srcBytes": 836690,
+    "tiers": {
+      "128": {
+        "bytes": 8638,
+        "file": "qoder@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 21108,
+        "file": "qoder@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 51510,
+        "file": "qoder@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
   "qwen-rest.png": {
     "srcBytes": 1618913,
     "tiers": {

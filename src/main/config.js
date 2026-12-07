@@ -13,7 +13,7 @@ const AGENT_PRESETS = [
   { id: 'windsurf', name: 'Windsurf', process: 'Windsurf.exe', look: 'gemini', url: 'https://windsurf.com' },
   { id: 'kiro', name: 'Kiro', process: 'Kiro.exe', look: 'grok', url: 'https://kiro.dev' },
   // Qoder 的会话是两层目录：~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl；活动扫描要单独下钻一层。
-  { id: 'qoder', name: 'Qoder', process: 'Qoder IDE.exe|Qoder.exe', look: 'qwen', dir: path.join(WIN_HOME, '.qoder-cn', 'projects'), url: 'https://qoder.com' },
+  { id: 'qoder', name: 'Qoder', process: 'Qoder IDE.exe|Qoder.exe', look: 'qoder', dir: path.join(WIN_HOME, '.qoder-cn', 'projects'), url: 'https://qoder.com' },
   { id: 'codebuddy', name: 'CodeBuddy', process: 'CodeBuddy.exe', look: 'kimi', url: 'https://www.codebuddy.ai' },
   { id: 'workbuddy', name: 'WorkBuddy', process: 'WorkBuddy.exe', look: 'qwen', dir: path.join(WIN_HOME, '.workbuddy', 'sessions'), url: 'https://www.workbuddy.cn' },
   { id: 'pi', name: 'Pi', look: 'claude', dir: path.join(WIN_HOME, '.pi', 'agent', 'sessions'), modelFile: path.join(WIN_HOME, '.pi', 'agent', 'settings.json'), modelPath: 'defaultModel', modelCatalog: [path.join(WIN_HOME, '.pi', 'agent', 'models.json'), path.join(WIN_HOME, '.pi', 'agent', 'models-store.json')], cli: 'pi', url: 'https://pi.dev' },
