@@ -725,6 +725,23 @@ test('new built-in providers reach old configs once; deleted defaults never resu
   assert.deepEqual(reloaded.providers.map((p) => p.id), ['cursor'], '用户删除过的内置服务商不再复活');
 });
 
+test('old config no longer gets an enabled qoder source by default', (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-default-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-default-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'config.json');
+  // 老配置里没有 qoder 条目：补默认项时不再默认启用
+  fs.writeFileSync(file, JSON.stringify({ providers: [{ id: 'deepseek', type: 'deepseek', enabled: false }] }));
+  const data = new JsonStore(file, defaultConfig).load();
+  const qoder = data.providers.find((p) => p.id === 'qoder');
+  assert.ok(qoder, 'qoder 条目仍在');
+  assert.equal(qoder.enabled, false, 'qoder 额度源默认停用');
+
+  // 用户自己开过的照旧保留（不做自动启用，也不自动关停用户的选择）
+  fs.writeFileSync(file, JSON.stringify({ providers: [{ id: 'qoder', type: 'qoder', enabled: true }] }));
+  const kept = new JsonStore(file, defaultConfig).load();
+  assert.equal(kept.providers.find((p) => p.id === 'qoder').enabled, true, '用户显式启用的 qoder 源不受默认改动影响');
+});
 test('failed quip roles retry after backoff; successful roles wait their normal interval', () => {
   const now = 2000000000000, state = { updatedAt: now - 60000, characterAt: { codex: now - 60000 }, failed: ['claude'], retryAfter: now + 60000 };
   assert.deepEqual(dueCharacters({ intervalHours: 24 }, state, ['codex', 'claude'], now), []);
@@ -8801,6 +8818,83 @@ test('T-145 Qoder 无日志/企业模式时 ok:false 且不抛错', async (t) =>
   assert.match(enterprise.error, /企业/);
 });
 
+test('qoder snapshot marks unconfigured when there is no local log evidence, so failedCount and retry timer do not fire', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-unconfigured-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-unconfigured-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const qoder = require('../src/main/providers/qoder');
+
+  // 没装 / 没打开过 Qoder：本地没有日志证据 → 未配置，不是查询失败
+  const emptyLogs = path.join(dir, 'empty-logs');
+  fs.mkdirSync(emptyLogs, { recursive: true });
+  const empty = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: emptyLogs });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.unconfigured, true, '没有本地日志证据时标未配置');
+
+  // 日志在但没有额度摘要：同样未配置
+  const noSummaryLogs = path.join(dir, 'no-summary-logs');
+  qoderRun(noSummaryLogs, 'run-1', ['[2026-12-07T00:00:00.000Z] [INFO] [main] [Misc] 无关日志']);
+  const noSummary = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: noSummaryLogs });
+  assert.equal(noSummary.ok, false);
+  assert.equal(noSummary.unconfigured, true, '日志里没有额度快照时标未配置');
+
+  // 有可用快照 → 正常，不标未配置
+  const okLogs = path.join(dir, 'ok-logs');
+  qoderRun(okLogs, 'run-1', [qoderLogLine(Date.now() - 60e3, { userQuota: { total: 1000, used: 100, remaining: 900, percentage: 0.1 } })]);
+  const ok = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: okLogs });
+  assert.equal(ok.ok, true, ok.error);
+  assert.notEqual(ok.unconfigured, true, '成功时不标未配置');
+
+  // 主进程只在 !unconfigured 时计 failedCount → 未配置不触发失败补试定时器
+  const mainSource = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  assert.match(mainSource, /if \(!s\.unconfigured\) \{\s*failedCount\+\+;/, 'failedCount 只统计真实失败，未配置不计入');
+});
+test('readQoder reads only file tails and reuses the stat cache (no full-file read for large sessions)', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-tail-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-tail-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const projects = path.join(dir, 'projects');
+  isolatedQoder(projects);
+  const sessionDir = path.join(projects, 'encoded-project');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const sessionFile = path.join(sessionDir, 'session.jsonl');
+
+  // 大文件：主体是早期历史，真人输入与 assistant 模型都在尾部。
+  const filler = Array.from({ length: 6000 }, (_, i) => JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 3600e3 + i).toISOString(),
+    message: { role: 'assistant', model: 'gfmodel', content: [{ type: 'text', text: 'x'.repeat(300) }] },
+  })).join('\n');
+  const tail = [
+    JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 60e3).toISOString(), message: { role: 'user', content: '真正的用户输入' } }),
+    JSON.stringify({ type: 'assistant', timestamp: new Date(Date.now() - 30e3).toISOString(), message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '好' }] } }),
+  ].join('\n');
+  fs.writeFileSync(sessionFile, filler + '\n' + tail + '\n');
+  const size = fs.statSync(sessionFile).size;
+  assert.ok(size > 2 * 1024 * 1024, '夹具是大文件（' + size + ' 字节）');
+
+  // 装一个计数版 fs：整读会被记下来。
+  const realFs = require('fs');
+  const reads = [];
+  const spyFs = {
+    ...realFs,
+    readFileSync: (...a) => { reads.push({ full: a[0] }); return realFs.readFileSync(...a); },
+    readSync: (...a) => { reads.push({ bytes: a[3] }); return realFs.readSync(...a); },
+  };
+  const agentModel = mockedModule('src/main/agent-model.js', { fs: spyFs });
+
+  const info = agentModel.readQoder(projects);
+  assert.equal(info.ok, true, info.error);
+  assert.equal(info.model, 'claude-sonnet-4-5', '取到尾部 assistant 的真实模型名');
+  assert.equal(info.character, 'claude', '模型映射到对应角色');
+  assert.ok(info.at > 0, '真人输入时间取到');
+  assert.equal(reads.filter((r) => r.full === sessionFile).length, 0, '大文件不整读');
+  const readBytes = reads.filter((r) => r.bytes).reduce((sum, r) => sum + r.bytes, 0);
+  assert.ok(readBytes < size, '读到的字节数小于整文件（' + readBytes + ' < ' + size + '）');
+
+  // stat 缓存：文件没变时不再重复读盘。
+  reads.length = 0;
+  const again = agentModel.readQoder(projects);
+  assert.equal(again.model, info.model, '第二次读结果一致');
+  assert.equal(reads.filter((r) => r.full === sessionFile).length, 0, '第二次也不整读');
+});
 test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   const providers = require('../src/main/providers');
   assert.equal(providers.TYPE_META.qoder.label, 'Qoder（本地额度快照）');
@@ -8811,7 +8905,7 @@ test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   const def = require('../src/main/config').defaultConfig().providers.find((p) => p.id === 'qoder');
   assert.ok(def, '默认配置带 qoder 源');
   assert.equal(def.type, 'qoder');
-  assert.equal(def.enabled, true);
+  assert.equal(def.enabled, false, 'qoder 额度源默认停用（T-157）');
   assert.equal(def.character, 'qoder');
 
   const { detectQuotaRoutes, providerTool } = require('../src/main/quota-route');

@@ -133,19 +133,21 @@ async function fetchSnapshot(p) {
   const root = p.logDir || DEFAULT_LOG_ROOT;
   try {
     const run = newestRun(root);
-    if (!run) { s.error = '没找到 Qoder 日志（未安装，或还没打开过 Qoder）'; return s; }
+    if (!run) { s.error = '没找到 Qoder 日志（未安装，或还没打开过 Qoder）'; s.unconfigured = true; return s; }
     const scan = scanLog(run.file);
     if (!scan.best) {
       if (scan.enterprise) s.error = 'Qoder 企业额度需在企业后台查看';
       else if (scan.sawMarker) s.error = 'Qoder 日志里没有可用的额度快照（status/displayMode 不符）';
       else s.error = 'Qoder 日志里还没有额度快照（打开一次 Qoder 额度面板后更新）';
       if (scan.parseFailures) s.error += `；${scan.parseFailures} 行解析失败`;
+      // 本地日志没有可用证据 = 还没配置/没打开过，不是失败：不进失败重试，也不算「查询出错」。
+      s.unconfigured = true;
       return s;
     }
 
     const usage = scan.best.usage;
     const user = quotaPart(usage.userQuota);
-    if (!user) { s.error = 'Qoder 额度摘要缺少套餐积分字段'; return s; }
+    if (!user) { s.error = 'Qoder 额度摘要缺少套餐积分字段'; s.unconfigured = true; return s; }
     const addOn = quotaPart(usage.addOnQuota);
     const dedicated = (Array.isArray(usage.dedicatedResourcePackages) ? usage.dedicatedResourcePackages : [])
       .map(quotaPart).filter(Boolean);
@@ -204,6 +206,7 @@ async function fetchSnapshot(p) {
     s.error = e.code === 'ENOENT'
       ? '没找到 Qoder 日志（未安装，或还没打开过 Qoder）'
       : '读取 Qoder 日志失败：' + ((e && e.message) || e);
+    s.unconfigured = true;
     return s;
   }
 }

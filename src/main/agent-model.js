@@ -11,6 +11,10 @@ const WORKBUDDY_DB = path.join(process.env.USERPROFILE || '', '.workbuddy', 'wor
 const MINIMAX_DB = path.join(process.env.USERPROFILE || '', '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite');
 const QODER_ROOT = path.join(process.env.USERPROFILE || '', '.qoder-cn', 'projects');
 const CACHE_MS = 4000;
+// Qoder 会话文件可能很大、变化又不频繁：单独给更长的 TTL，少读盘。
+const QODER_CACHE_MS = 30000;
+// 只读会话文件尾部：按 256KB → 1MB → 4MB → 16MB 逐级放大，找到就停。
+const QODER_TAIL_LIMITS = [256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
 // WorkBuddy 自家档位名（算力档，不是厂商模型）：别拿去映射，原样显示
 const TIER_RE = /^(?:fast|smart|auto|default)[-_ ]?model$/i;
 
@@ -98,17 +102,42 @@ function qoderFiles(root) {
   } catch (_) { /* 目录缺失：上层按读不到处理 */ }
   return out.sort((a, b) => b.at - a.at);
 }
-// 按「最近一次真人输入」挑会话；同一文件里 assistant/tool_result 再多也不能盖过人的时间。
-function qoderLastUser(file) {
-  let text = '';
-  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return 0; }
-  let best = 0;
-  for (const line of text.split(/\r?\n/)) {
-    let o; try { o = JSON.parse(line); } catch (_) { continue; }
-    if (!qoderHumanUser(o)) continue;
-    const t = Date.parse(o.timestamp || '');
-    if (t > best) best = t;
+// 只读文件尾部：从字节中间开始读会截断首行，丢掉它，免得把半个 JSON 当候选。
+function readTailText(file, limit) {
+  const stat = fs.statSync(file);
+  const start = Math.max(0, stat.size - limit);
+  const size = stat.size - start;
+  if (!size) return '';
+  const buf = Buffer.alloc(size);
+  const fd = fs.openSync(file, 'r');
+  try { fs.readSync(fd, buf, 0, size, start); } finally { fs.closeSync(fd); }
+  const text = buf.toString('utf8');
+  if (start > 0) {
+    const nl = text.indexOf('\n');
+    return nl < 0 ? '' : text.slice(nl + 1);
   }
+  return text;
+}
+// 按 stat 缓存真人输入时间：文件没变就不重复读盘（照 providers/qoder.js 的 scanCache 口径）。
+const qoderUserCache = new Map();
+function qoderLastUser(file) {
+  let stat;
+  try { stat = fs.statSync(file); } catch (_) { return 0; }
+  const cached = qoderUserCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.at;
+  let best = 0;
+  for (const limit of QODER_TAIL_LIMITS) {
+    let text = '';
+    try { text = readTailText(file, limit); } catch (_) { break; }
+    for (const line of text.split(/\r?\n/)) {
+      let o; try { o = JSON.parse(line); } catch (_) { continue; }
+      if (!qoderHumanUser(o)) continue;
+      const t = Date.parse(o.timestamp || '');
+      if (t > best) best = t;
+    }
+    if (best || stat.size <= limit) break;
+  }
+  qoderUserCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, at: best });
   return best;
 }
 function readQoder(root = QODER_ROOT) {
@@ -124,12 +153,17 @@ function readQoder(root = QODER_ROOT) {
   }
   let model = '';
   try {
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      let o; try { o = JSON.parse(lines[i]); } catch (_) { continue; }
-      if (!o || o.type !== 'assistant') continue;
-      const m = String((o.message && o.message.model) || '').trim();
-      if (m) { model = m; if (!at) at = Date.parse(o.timestamp || '') || 0; break; }
+    // 模型字段在会话尾部：逐级放大尾部窗口，找到最后一条 assistant 就停。
+    const stat = fs.statSync(file);
+    for (const limit of QODER_TAIL_LIMITS) {
+      const lines = readTailText(file, limit).split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        let o; try { o = JSON.parse(lines[i]); } catch (_) { continue; }
+        if (!o || o.type !== 'assistant') continue;
+        const m = String((o.message && o.message.model) || '').trim();
+        if (m) { model = m; if (!at) at = Date.parse(o.timestamp || '') || 0; break; }
+      }
+      if (model || stat.size <= limit) break;
     }
   } catch (e) { return fail(e.message); }
   if (!model) return fail('Qoder 会话里没有模型字段');
@@ -159,7 +193,7 @@ function info(agentId, { dbPath, sessionDb, modelFile, modelPath, dir } = {}) {
   const db = dbPath || sessionDb || (agentId === 'qoder' ? dir : '');
   const cacheKey = JSON.stringify([agentId, db || '', modelFile || '', modelPath || '']);
   const hit = cache.get(cacheKey);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.info;
+  if (hit && Date.now() - hit.at < (agentId === 'qoder' ? QODER_CACHE_MS : CACHE_MS)) return hit.info;
   const next = reader(db);
   // 读失败（工具正写库/锁住）沿用上一次成功结果，避免角色闪动；读到档位名是真实状态，不沿用
   if (next.ok) lastGood.set(cacheKey, next);
@@ -167,6 +201,6 @@ function info(agentId, { dbPath, sessionDb, modelFile, modelPath, dir } = {}) {
   cache.set(cacheKey, { at: Date.now(), info: next });
   return next;
 }
-function resetCache() { cache.clear(); lastGood.clear(); }
+function resetCache() { cache.clear(); lastGood.clear(); qoderUserCache.clear(); }
 
 module.exports = { info, resetCache, readWorkbuddy, readMinimax, readQoder, readModelFile, WORKBUDDY_DB, MINIMAX_DB, QODER_ROOT };
