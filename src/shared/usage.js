@@ -23,11 +23,11 @@
   // 五态分类：有效零走正常展示（红色已用百分比），其余四态从错误文本归类，气泡与面板共用一套口径。
   function errorKind(error) {
     const e = String(error || '');
-    if (/401|403|令牌|凭证|登录|unauthorized|forbidden/i.test(e)) return { kind: 'auth', label: '凭证失效' };
-    if (/429|rate.?limit|限流|throttl/i.test(e)) return { kind: 'rate', label: '限流' };
-    if (/无额度字段|缺字段|无可用数据|日志已过期/i.test(e)) return { kind: 'missing', label: '数据不可用' };
-    if (/HTTP 0|fetch|network|ERR_|timeout|timed?.?out|aborted|ECONN|reset|HTTP 5\d\d/i.test(e)) return { kind: 'network', label: '网络失败' };
-    return { kind: 'unknown', label: '获取失败' };
+    if (/401|403|令牌|凭证|登录|unauthorized|forbidden/i.test(e)) return { kind: 'auth', label: '凭证失效', advice: '去设置里重新填 Key 或重新登录' };
+    if (/429|rate.?limit|限流|throttl/i.test(e)) return { kind: 'rate', label: '限流', advice: '被限流，稍后自动重试' };
+    if (/无额度字段|缺字段|无可用数据|日志已过期/i.test(e)) return { kind: 'missing', label: '数据不可用', advice: '这个额度源连不上，去设置里核对地址和 Key' };
+    if (/HTTP 0|fetch|network|ERR_|timeout|timed?.?out|aborted|ECONN|reset|HTTP 5\d\d/i.test(e)) return { kind: 'network', label: '网络失败', advice: '检查网络/代理后点刷新' };
+    return { kind: 'unknown', label: '获取失败', advice: '这个额度源连不上，去设置里核对地址和 Key' };
   }
   // 「陈旧」不等于「刷新失败」：额度快照只是按数据时间变旧时，面板/气泡/设置
   // 统一说清截至时间；只有刷新真的失败（无数据或带错误）才写失败、沿用最近值。

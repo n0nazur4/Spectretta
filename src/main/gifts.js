@@ -26,7 +26,8 @@ function giftClaimBody(c, w) {
 
 // 额度卡住时的「出路」文案：ZCode 端内重置机会 / Codex credits / 等自动重置
 function stuckBody(p, w, s) {
-  const left = w.resetsAt ? fmtLeft(w.resetsAt - Date.now() / 1000) + '后自动重置' : '等下个周期自动重置';
+  // 套餐到期不是重置：窗口自带 resetsAtLabel 时按它的口径写（Qoder 的「到期」）。
+  const left = w.resetsAt ? fmtLeft(w.resetsAt - Date.now() / 1000) + '后' + (w.resetsAtLabel || '自动重置') : '等下个周期自动重置';
   if (p.type === 'zhipu') return `${w.label}用完了。ZCode 端内闲时会发「重置机会」，留意输入框右下角的重置提示，点一下立即回满；没有的话${left}。`;
   const cr = s && s.credits;
   if (p.type === 'codex' && cr && !cr.overage_limit_reached && Number(cr.balance) > 0) {
@@ -46,15 +47,20 @@ function scanStuckClaims(list, { snapshots, providers, now = Date.now() }) {
     const w = [...s.windows].sort((a, b) => (a.windowMinutes || 1e9) - (b.windowMinutes || 1e9))[0];
     if (!Number.isFinite(w.usedPercent) || w.usedPercent < 99.5) continue;
     const key = `stuck:${p.id}:${w.key}:${w.resetsAt || 'na'}`;
+    // 出路文案同时存进 claim：面板把它挂到常规额度行的悬停提示上（不再单起一行）。
+    const body = stuckBody(p, w, s);
     let c = list.find((x) => x.key === key);
     if (!c) {
-      c = { key, kind: 'stuck', windowKey: w.key, label: w.label, providerId: p.id, providerName: p.name, resetsAt: w.resetsAt || null, remaining: null, granted: 0, unit: '', usedPercent: w.usedPercent, at: now, lastRemind: now, reminders: 0, claimed: false, notifId: null };
+      c = { key, kind: 'stuck', windowKey: w.key, label: w.label, providerId: p.id, providerName: p.name, resetsAt: w.resetsAt || null, resetsAtLabel: w.resetsAtLabel || null, advice: body, remaining: null, granted: 0, unit: '', usedPercent: w.usedPercent, at: now, lastRemind: now, reminders: 0, claimed: false, notifId: null };
       list.push(c);
-      out.push({ claim: c, title: `🍗 ${p.name} ${w.label}用完了`, body: stuckBody(p, w, s) });
+      out.push({ claim: c, title: `🍗 ${p.name} ${w.label}用完了`, body });
     } else if (c.resolved && !c.claimed) {
       // 同一周期又用完了（比如刚用掉一张重置卡又跑光了）：重新武装
-      c.resolved = false; c.lastRemind = now; c.reminders = 0;
-      out.push({ claim: c, title: `🍗 ${p.name} ${w.label}又用完了`, body: stuckBody(p, w, s) });
+      c.resolved = false; c.lastRemind = now; c.reminders = 0; c.advice = body;
+      out.push({ claim: c, title: `🍗 ${p.name} ${w.label}又用完了`, body });
+    } else if (!c.advice && !c.claimed && !c.resolved) {
+      // 升级前落库的旧登记没有出路文案：补写一次（面板 tooltip 才有出路），不重复提醒。
+      c.advice = body; c.resetsAtLabel = w.resetsAtLabel || null;
     }
     if (Number.isFinite(w.usedPercent)) c.usedPercent = w.usedPercent;
   }

@@ -161,14 +161,14 @@ test('status to label maps are unchanged snapshots', () => {
 test('quota error kinds keep the five-state copy', () => {
   const usage = require('../src/shared/usage');
   const cases = [
-    ['401 未授权', 'auth', '凭证失效'],
-    ['HTTP 429 rate limit', 'rate', '限流'],
-    ['无额度字段', 'missing', '数据不可用'],
-    ['fetch failed: ERR_NETWORK timeout', 'network', '网络失败'],
-    ['unexpected', 'unknown', '获取失败'],
+    ['401 未授权', 'auth', '凭证失效', '去设置里重新填 Key 或重新登录'],
+    ['HTTP 429 rate limit', 'rate', '限流', '被限流，稍后自动重试'],
+    ['无额度字段', 'missing', '数据不可用', '这个额度源连不上，去设置里核对地址和 Key'],
+    ['fetch failed: ERR_NETWORK timeout', 'network', '网络失败', '检查网络/代理后点刷新'],
+    ['unexpected', 'unknown', '获取失败', '这个额度源连不上，去设置里核对地址和 Key'],
   ];
-  for (const [error, kind, label] of cases) {
-    assert.deepEqual(usage.errorKind(error), { kind, label });
+  for (const [error, kind, label, advice] of cases) {
+    assert.deepEqual(usage.errorKind(error), { kind, label, advice });
   }
   assert.match(panelJs, /stateClass = s\.unconfigured \? 'q-missing' : 'q-' \+ ek\.kind/);
   for (const state of ['q-ok', 'q-stale', 'q-hot', 'q-missing', 'q-auth', 'q-rate', 'q-network', 'q-unknown', 'q-loading']) {

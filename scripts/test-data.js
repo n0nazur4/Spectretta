@@ -3744,10 +3744,16 @@ test('quota rows drop providers whose tool was deleted (quotaProviderIds) while 
   assert.deepEqual(payload.quotaProviderIds, [], '工具被删掉的额度源不占额度行');
   assert.deepEqual(payload.config.providers.map((p) => p.id), ['qoder'], 'config.providers 保留原条目，设置页仍可管理');
 
+  // 赠送提示跟着同一口径：没有额度行的源，面板上也不该留下悬空的提示行
+  ctx.state.data.giftClaims = [{ key: 'c1', providerId: 'qoder', claimed: false, resolved: false }];
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).giftClaims, [], '额度行没有的源，赠送提示也不下发');
+
   // 工具条目还在 → 额度源照旧占行
   ctx.config.data.agents = [{ id: 'qoder' }];
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(sent.at(-1).quotaProviderIds, ['qoder'], '工具条目还在时额度源照旧渲染');
+  assert.deepEqual(sent.at(-1).giftClaims.map((c) => c.key), ['c1'], '额度源还在时赠送提示照旧下发');
 });
 
 test('API-key sources without a local tool are never filtered out of quotaProviderIds', () => {
@@ -3904,7 +3910,9 @@ test('relay quota card falls back to cumulative usage with the source host, and 
   let html = card({ ok: true, currency: 'USD', balance: null, usedTotal: 1766.16, extra: { unlimited: true, used: 1766.16 } });
   assert.match(html, /累计已用 \$1766/);
   assert.match(html, /chat\.ekti\.cc/);
-  assert.match(html, /该站不提供剩余余额/);
+  // 「该站不提供剩余余额」只在悬停提示里：主行不得出现该串
+  assert.doesNotMatch(html.replace(/ title="[^"]*"/g, ''), /该站不提供剩余余额/, '主行不写余额口径');
+  assert.match(html, /title="[^"]*该站不提供剩余余额/, '余额口径留在悬停提示上');
   assert.doesNotMatch(html, /余额不可查询|—/);
 
   // 有余额：仍然优先显示余额，不拿累计值冒充剩余。
@@ -3923,6 +3931,175 @@ test('relay quota card falls back to cumulative usage with the source host, and 
   assert.match(html, /网络失败/);
 });
 
+test('stuck claim merges into the quota row instead of adding a second line', () => {
+  const usage = require('../src/shared/usage');
+  const nodes = new Map();
+  function element() {
+    return { value: '', innerHTML: '', textContent: '', hidden: false, checked: false, title: '', style: {}, scrollWidth: 0, clientWidth: 10, scrollHeight: 300, children: [], listeners: {}, classList: { toggle() {} },
+      addEventListener(name, cb) { this.listeners[name] = cb; }, append(child) { this.children.push(child); }, replaceChildren() { this.children = []; }, setAttribute() {} };
+  }
+  const query = (selector) => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); };
+  let dataHandler = null;
+  const ctx = vm.createContext({
+    document: {
+      querySelector: query,
+      documentElement: { style: { setProperty() {} } },
+      createElement: element, createElementNS: (_ns, _tag) => element(),
+      addEventListener() {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    localStorage: { getItem: () => '', setItem() {} },
+    requestAnimationFrame: (cb) => cb(),
+    window: {
+      pet: { invoke: async () => ({}), on(ch, cb) { if (ch === 'data') dataHandler = cb; }, send() {} },
+      PetUsage: usage,
+      addEventListener() {},
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
+  const provider = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
+  const claim = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600, resetsAtLabel: '到期', advice: '套餐额度用完了，2天后到期。' };
+  const payload = (snapshots, claims = [claim], provs = [provider]) => ({
+    colors: ['#111111', '#222222', '#333333'], character: 'claude', why: '', giftClaims: claims,
+    config: {
+      appearance: { character: 'claude', scale: 1, sound: 'off', volume: 0.5, peakMode: 'default', bubbleOn: true, quipsOn: true, snapWindows: true, alwaysOnTop: true },
+      providers: provs,
+    },
+    snapshots, ledgers: {}, quotaProviderIds: provs.map((p) => p.id),
+    availableCharacters: [], characters: [], quotaOnly: false,
+  });
+  const card = (snapshots, claims, provs) => { dataHandler(payload(snapshots, claims, provs)); return query('#info').innerHTML; };
+  // 断言只看行本身（title / data-claim 都挂在行上），不靠整表里别处出现的同一串。
+  const rowCount = (html) => (html.match(/<div class="row/g) || []).length;
+  const claimRow = (html) => (html.match(/<div class="row[^"]*"[^>]*data-claim="[^"]*"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
+  const claimTitle = (html) => (claimRow(html).match(/title="([^"]*)"/) || ['', ''])[1];
+
+  // (a) 有出路文案 + 有常规额度行 → 提示行合并进那一行，那一行自己就是已读入口。
+  let html = card({ qoder: { ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
+  assert.doesNotMatch(html, /💡/, '同一个源不再出两行');
+  assert.equal(rowCount(html), 1, '同一个源只渲染一行');
+  assert.match(html, /已用 100%/);
+  assert.match(html, /title="[^"]*套餐额度用完了/, '出路建议挂到常规行的悬停提示上');
+  assert.match(html, /后到期/, '套餐到期不写成重置');
+  assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '合并行自己带已读入口（点一下标记已读）');
+  const title = claimTitle(html);
+  assert.match(title, /套餐额度用完了/, '那一行的悬停提示带出路文案');
+  assert.match(title, /点一下标记已读，停止提醒/, '同一行的悬停提示写明怎么停提醒');
+
+  // (b) legacy（升级前落库、没有出路文案）：提示行照旧单起一行，且仍带已读入口。
+  const legacy = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600 };
+  html = card({ qoder: { ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } }, [legacy]);
+  const tipRow = (html.match(/<div class="row claim claim-stuck"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
+  assert.ok(tipRow, '没有出路的旧登记仍单起提示行');
+  assert.match(tipRow, /data-claim="stuck:qoder:primary:1799337600"/, '提示行仍带已读入口');
+
+  // (c) gemini 官方模型窗口：出路文案落到模型行，那一行同样带已读入口。
+  const gprov = { id: 'gcli', type: 'gemini', name: 'Gemini CLI', enabled: true };
+  const gclaim = { key: 'stuck:gcli:pro:1799337600', kind: 'stuck', windowKey: 'pro', label: 'Pro', providerId: 'gcli', providerName: 'Gemini CLI', resetsAt: 1799337600, resetsAtLabel: '重置', advice: 'Pro 用完了，2天后重置。' };
+  html = card({ gcli: { ok: true, windows: [{ key: 'pro', label: 'Pro', usedPercent: 100, resetsAt: 1799337600 }], geminiModelWindows: [{ label: 'gemini-3-pro', group: 'pro', usedPercent: 100, resetsAt: 1799337600 }] } }, [gclaim], [gprov]);
+  assert.match(html, /gemini-3-pro/, '官方模型行照旧渲染');
+  assert.match(html, /data-claim="stuck:gcli:pro:1799337600"/, 'gemini 模型窗口那一行也带已读入口');
+  assert.match(claimTitle(html), /Pro 用完了/, '模型行的悬停提示带出路文案');
+  assert.match(claimTitle(html), /点一下标记已读，停止提醒/);
+
+  // (d) 快照变旧：合并行照旧带已读入口。
+  html = card({ qoder: { ok: true, stale: true, at: Date.now(), windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
+  assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '快照变旧时合并行仍带已读入口');
+
+  // 额度行没了（刷新失败）→ 提示行照旧保留，不丢信息。
+  html = card({ qoder: { ok: false, error: 'fetch failed: ERR_NETWORK timeout' } });
+  assert.match(html, /💡/);
+});
+
+test('stuck advice follows the window wording, and legacy claims get their advice backfilled', () => {
+  const gifts = require('../src/main/gifts');
+  const resetsAt = Math.floor(Date.now() / 1000) + 2 * 86400;
+  const win = { key: 'primary', label: '套餐额度', usedPercent: 100, windowMinutes: 43200, resetsAt, resetsAtLabel: '到期' };
+  const prov = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
+  const snaps = { qoder: { ok: true, windows: [win] } };
+
+  // 新登记：出路文案按窗口自己的口径写（套餐到期 ≠ 重置）
+  const list = [];
+  const out = gifts.scanStuckClaims(list, { snapshots: snaps, providers: [prov] });
+  assert.equal(out.length, 1);
+  assert.match(out[0].body, /后到期/, '出路文案按窗口口径写到期');
+  assert.doesNotMatch(out[0].body, /后自动重置|后重置/);
+  assert.equal(list[0].advice, out[0].body);
+  assert.equal(list[0].resetsAtLabel, '到期');
+
+  // 升级前落库的旧登记没有 advice：再扫一次补写出路文案，但不重复提醒
+  const legacy = {
+    key: `stuck:qoder:primary:${resetsAt}`, kind: 'stuck', windowKey: 'primary', label: '套餐额度',
+    providerId: 'qoder', providerName: 'Qoder', resetsAt, remaining: null, granted: 0, unit: '',
+    usedPercent: 100, at: 0, lastRemind: 0, reminders: 0, claimed: false, notifId: null,
+  };
+  const list2 = [legacy];
+  const again = gifts.scanStuckClaims(list2, { snapshots: snaps, providers: [prov] });
+  assert.equal(again.length, 0, '补写出路文案不重复提醒');
+  assert.match(legacy.advice, /后到期/, '旧登记补写出路文案');
+  assert.equal(legacy.resetsAtLabel, '到期');
+});
+
+test('a stuck claim stored before the advice field existed still shows its way out on the panel', () => {
+  const usage = require('../src/shared/usage');
+  const nodes = new Map();
+  function element() {
+    return { value: '', innerHTML: '', textContent: '', hidden: false, checked: false, title: '', style: {}, scrollWidth: 0, clientWidth: 10, scrollHeight: 300, children: [], listeners: {}, classList: { toggle() {} },
+      addEventListener(name, cb) { this.listeners[name] = cb; }, append(child) { this.children.push(child); }, replaceChildren() { this.children = []; }, setAttribute() {} };
+  }
+  const query = (selector) => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); };
+  let dataHandler = null;
+  const ctx = vm.createContext({
+    document: {
+      querySelector: query,
+      documentElement: { style: { setProperty() {} } },
+      createElement: element, createElementNS: (_ns, _tag) => element(),
+      addEventListener() {},
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    localStorage: { getItem: () => '', setItem() {} },
+    requestAnimationFrame: (cb) => cb(),
+    window: {
+      pet: { invoke: async () => ({}), on(ch, cb) { if (ch === 'data') dataHandler = cb; }, send() {} },
+      PetUsage: usage,
+      addEventListener() {},
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
+  const provider = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
+  // 升级前落库的旧登记：既没有 advice，也没有 resetsAtLabel
+  const legacy = {
+    key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度',
+    providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600, remaining: null, granted: 0, unit: '',
+    usedPercent: 100, at: 0, lastRemind: 0, reminders: 0, claimed: false, notifId: null,
+  };
+  const payload = (snapshot, claims = [legacy], provs = [provider]) => ({
+    colors: ['#111111', '#222222', '#333333'], character: 'claude', why: '', giftClaims: claims,
+    config: {
+      appearance: { character: 'claude', scale: 1, sound: 'off', volume: 0.5, peakMode: 'default', bubbleOn: true, quipsOn: true, snapWindows: true, alwaysOnTop: true },
+      providers: provs,
+    },
+    snapshots: { [provs[0].id]: snapshot }, ledgers: {}, quotaProviderIds: provs.map((p) => p.id),
+    availableCharacters: [], characters: [], quotaOnly: false,
+  });
+  const card = (snapshot, claims, provs) => { dataHandler(payload(snapshot, claims, provs)); return query('#info').innerHTML; };
+  const claimRow = (html) => (html.match(/<div class="row claim claim-stuck"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
+
+  // 常规额度行在，但旧登记没有出路文案：提示行必须留下（出路信息不许净丢失）
+  let html = card({ ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] });
+  let row = claimRow(html);
+  assert.ok(row, '旧登记的出路提示行还在');
+  assert.match(row, /后到期/, '提示行按窗口口径写到期');
+  assert.doesNotMatch(row, /后重置/);
+  assert.match(html, /已用 100%/, '常规额度行照旧在');
+
+  // 直连 API Key 的 Gemini 源没有窗口行：出路提示不许被并进不存在的行
+  const gprov = { id: 'gcli', type: 'gemini', name: 'Gemini CLI', enabled: true };
+  const gclaim = { ...legacy, key: 'stuck:gcli:primary:1799337600', providerId: 'gcli', providerName: 'Gemini CLI', advice: '每日额度用完了，2天后到期。' };
+  html = card({ ok: true, source: 'api-key', windows: [{ key: 'primary', label: '每日额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] }, [gclaim], [gprov]);
+  assert.ok(claimRow(html), 'API Key 直连源的出路提示行还在');
+  assert.match(html, /额度不可查询/);
+});
 test('sessions started by a takeover prompt are named by its task label, not the whole command', () => {
   const { sessionName } = require('../src/main/handoff-api');
   // 现在的指令只有「技能命令 + 任务名」，任务名就是会话名
