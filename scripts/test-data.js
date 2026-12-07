@@ -3658,7 +3658,7 @@ test('pushData carries the tray-caliber character list and falls back before res
     AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
     providerTool: require('../src/main/quota-route').providerTool,
   });
-  vm.runInContext(source.slice(source.indexOf('function toolBoundProviderAlive('), source.indexOf('\n}', source.indexOf('function toolBoundProviderAlive(')) + 2)
+  vm.runInContext(source.slice(source.indexOf('function toolBoundProviderAlive('), source.indexOf('\n}', source.indexOf('function idleProvider(')) + 2)
     + source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace(')), ctx);
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(order, ['menuCharacters', 'resolveCharacter'], '先做同口径回退再解析当前角色，托盘/面板/实际角色一致');
@@ -3704,7 +3704,7 @@ test('pushData carries the tray-caliber character list and falls back before res
 test('quota rows drop providers whose tool was deleted (quotaProviderIds) while config.providers keeps the entry', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
   const helperStart = source.indexOf('function toolBoundProviderAlive(');
-  const helperEnd = source.indexOf('\n}', helperStart) + 2;
+  const helperEnd = source.indexOf('\n}', source.indexOf('function idleProvider(')) + 2;
   const helper = source.slice(helperStart, helperEnd);
   const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
   const sent = [];
@@ -3759,7 +3759,7 @@ test('quota rows drop providers whose tool was deleted (quotaProviderIds) while 
 test('API-key sources without a local tool are never filtered out of quotaProviderIds', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
   const helperStart = source.indexOf('function toolBoundProviderAlive(');
-  const helperEnd = source.indexOf('\n}', helperStart) + 2;
+  const helperEnd = source.indexOf('\n}', source.indexOf('function idleProvider(')) + 2;
   const helper = source.slice(helperStart, helperEnd);
   const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
   const sent = [];
@@ -9318,4 +9318,227 @@ test('T-164 回退到的旧快照超过 6 小时标 stale 且不写错误', asyn
   const note = staleNote(s, { id: 'qoder', type: 'qoder', name: 'Qoder' });
   assert.match(note, /额度快照截至/);
   assert.doesNotMatch(note, /失败/);
+});
+
+// ---------- T-184：长期不活跃的额度源自动隐藏 ----------
+// 额度源隐藏只发生在推送层：config.providers[].enabled 与快照都不动，数值一变就恢复显示。
+function idleQuotaSandbox(providers, stateData) {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const helperStart = source.indexOf('function toolBoundProviderAlive(');
+  const helperEnd = source.indexOf('\n}', source.indexOf('function idleProvider(')) + 2;
+  const helper = source.slice(helperStart, helperEnd);
+  const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
+  const sent = [];
+  const cfg = { data: { refresh: {}, agents: [], providers } };
+  const ctx = vm.createContext({
+    menuCharacters: () => [],
+    resolveCharacter: () => 'grok',
+    currentCharacter: null, currentLaunchTarget: null,
+    launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
+    updateTrayMenu: () => {},
+    state: { data: stateData, saveSoon() {} },
+    publicConfig: () => cfg.data,
+    config: cfg,
+    enabledProviders: () => providers,
+    usageRate: { rates: () => ({}) },
+    codexWorking: false,
+    lastActivity: null,
+    ...capabilityStubs(true),
+    allCharacters: () => [{ id: 'grok', name: 'Grok 娘 · xAI' }],
+    characterImages: () => ({}),
+    sendPet: (ch, payload) => sent.push(payload),
+    sendSettings: () => {},
+    sendPanel: () => {},
+    winsnap: { available: () => false }, refreshing: false,
+    launcher: { resolve: () => ({ label: 'Codex' }) }, launchCfg: () => ({}),
+    whyCharacter: () => '', activeProviderIds: () => [], focusedQuotaRoute: () => null,
+    providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
+  });
+  vm.runInContext(helper + '\n' + push, ctx);
+  return { ctx, sent, stateData };
+}
+
+test('T-184 长期不活跃的额度源不再占额度行，配置与快照都留着', () => {
+  const now = Date.now();
+  const old = now - 30 * 86400000;
+  const providers = [{ id: 'relay-x', type: 'newapi', character: 'claude', enabled: true }];
+  const stateData = {
+    snapshots: { 'relay-x': { ok: true, at: old, balance: 12, currency: 'CNY', windows: [] } },
+    ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [],
+    lastUsedAt: { 'relay-x': old },
+  };
+  const { ctx, sent } = idleQuotaSandbox(providers, stateData);
+  vm.runInContext('pushData()', ctx);
+  const payload = sent.at(-1);
+  assert.deepEqual(payload.quotaProviderIds, [], '7 天没数据变化的源不再占额度行');
+  assert.deepEqual(payload.hiddenProviderIds, ['relay-x'], '隐藏的源在 payload 里报数');
+  assert.equal(payload.config.providers[0].enabled, true, 'enabled 不动，设置页仍可管理');
+  assert.ok(stateData.snapshots['relay-x'], '快照仍在，隐藏期间照旧刷新');
+});
+
+test('T-184 报错/未配置/额度用尽的源永不隐藏', () => {
+  const now = Date.now();
+  const old = now - 30 * 86400000;
+  const providers = [
+    { id: 'err', type: 'newapi', character: 'claude', enabled: true },
+    { id: 'uncfg', type: 'custom', enabled: true },
+    { id: 'used', type: 'newapi', character: 'claude', enabled: true },
+    { id: 'zero', type: 'custom', enabled: true },
+  ];
+  const stateData = {
+    snapshots: {
+      err: { ok: false, error: '接口 500', stale: false, at: old },
+      uncfg: { ok: false, unconfigured: true, error: '没配置 Key', stale: false, at: old },
+      used: { ok: true, at: old, balance: 5, windows: [{ key: 'primary', label: '周', usedPercent: 100, resetsAt: null }] },
+      zero: { ok: true, at: old, balance: 0, windows: [] },
+    },
+    ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [],
+    lastUsedAt: { err: old, uncfg: old, used: old, zero: old },
+  };
+  const { ctx, sent } = idleQuotaSandbox(providers, stateData);
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['err', 'uncfg', 'used', 'zero'], '报错/未配置/额度用尽都照旧显示');
+  assert.deepEqual(sent.at(-1).hiddenProviderIds, [], '这些源都不算隐藏');
+});
+
+test('T-184 工具型源：工具 7 天没活动就隐藏，工具刚用过就照旧显示', () => {
+  const now = Date.now();
+  const providers = [{ id: 'codex', type: 'codex', enabled: true }];
+  const stateData = {
+    snapshots: { codex: { ok: true, at: now, balance: null, windows: [{ key: 'primary', label: '5小时', usedPercent: 10, resetsAt: null }] } },
+    ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [],
+    lastUsedAt: { codex: now },
+  };
+  const { ctx, sent } = idleQuotaSandbox(providers, stateData);
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['codex'], '没有工具活动记录时按活跃处理');
+  stateData.toolLastActiveAt = { codex: now - 8 * 86400000 };
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, [], '工具 8 天没活动：隐藏');
+  assert.deepEqual(sent.at(-1).hiddenProviderIds, ['codex']);
+  stateData.toolLastActiveAt = { codex: now - 2 * 86400000 };
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['codex'], '工具 2 天前用过：照旧显示');
+});
+
+test('T-184 第一次见到按活跃处理，本地源数据旧就立刻隐藏', () => {
+  const now = Date.now();
+  const old = now - 43 * 86400000;
+  const providers = [{ id: 'kimi', type: 'kimi', enabled: true }];
+  const stateData = { snapshots: {}, ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [] };
+  const { ctx, sent } = idleQuotaSandbox(providers, stateData);
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['kimi'], '第一次见到按活跃处理');
+  vm.runInContext(`noteQuotaActivity({ id: 'kimi' }, { ok: true, at: ${old}, balance: 3, windows: [] }, undefined, ${now})`, ctx);
+  assert.equal(stateData.lastUsedAt.kimi, old, '播种用的是数据自己的时间');
+  stateData.snapshots.kimi = { ok: true, at: old, balance: 3, windows: [] };
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, [], '数据本身 43 天没更新：立刻隐藏');
+});
+
+test('T-184 数值一变就恢复显示', () => {
+  const now = Date.now();
+  const old = now - 30 * 86400000;
+  const providers = [{ id: 'relay-x', type: 'newapi', character: 'claude', enabled: true }];
+  const prev = { ok: true, at: old, balance: 12, windows: [] };
+  const stateData = {
+    snapshots: { 'relay-x': prev },
+    ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [],
+    lastUsedAt: { 'relay-x': old },
+  };
+  const { ctx, sent } = idleQuotaSandbox(providers, stateData);
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, [], '先隐藏');
+  const next = { ok: true, at: now, balance: 10, windows: [] };
+  vm.runInContext(`noteQuotaActivity({ id: 'relay-x' }, ${JSON.stringify(next)}, ${JSON.stringify(prev)}, ${now})`, ctx);
+  assert.equal(stateData.lastUsedAt['relay-x'], now, '数值变了就刷新活跃时间');
+  stateData.snapshots['relay-x'] = next;
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['relay-x'], '恢复显示');
+});
+
+test('T-184 活跃度记录会落盘，重启不丢', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-idle-state-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-idle-state-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const file = path.join(dir, 'state.json');
+  const { JsonStore, defaultState } = require('../src/main/config');
+  const store = new JsonStore(file, defaultState);
+  store.load();
+  store.data.lastUsedAt = { 'relay-x': 123 };
+  store.data.toolLastActiveAt = { codex: 456 };
+  store.save();
+  const again = new JsonStore(file, defaultState);
+  again.load();
+  assert.deepEqual(again.data.lastUsedAt, { 'relay-x': 123 }, 'lastUsedAt 落盘');
+  assert.deepEqual(again.data.toolLastActiveAt, { codex: 456 }, 'toolLastActiveAt 落盘');
+});
+
+test('T-184 设置页提示已隐藏的额度源数量', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8');
+  const start = source.indexOf('function renderHiddenProviders(');
+  const fn = source.slice(start, source.indexOf('\n  }', start) + 4);
+  const created = [];
+  function makeEl() {
+    const e = { id: '', className: '', textContent: '', classes: [] };
+    e.classList = { toggle(c, on) { e.classes = on ? [...new Set([...e.classes, c])] : e.classes.filter((x) => x !== c); } };
+    return e;
+  }
+  const ctx = vm.createContext({
+    data: null,
+    document: {
+      getElementById: (id) => created.find((e) => e.id === id) || null,
+      createElement: () => { const e = makeEl(); created.push(e); return e; },
+    },
+    $: () => ({ before: () => {} }),
+  });
+  vm.runInContext(fn, ctx);
+  ctx.data = { hiddenProviderIds: [] };
+  vm.runInContext('renderHiddenProviders()', ctx);
+  assert.equal(created[0].textContent, '', '没有隐藏的源时没有提示文字');
+  assert.ok(created[0].classes.includes('hidden'), 'N=0 时提示不显示');
+  ctx.data = { hiddenProviderIds: ['a', 'b'] };
+  vm.runInContext('renderHiddenProviders()', ctx);
+  assert.match(created[0].textContent, /已自动隐藏 2 个长期不活跃的额度源/);
+  assert.ok(!created[0].classes.includes('hidden'), 'N>0 时提示显示');
+});
+
+test('T-184 隐藏期间不推该源的通知，数值一变就恢复', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const quotaRoute = require('../src/main/quota-route');
+  const now = Date.now();
+  const old = now - 30 * 86400000;
+  const provider = { id: 'relay-x', type: 'newapi', character: 'claude', enabled: true };
+  const state = {
+    data: { snapshots: { 'relay-x': { ok: true, at: old, balance: 12, windows: [] } }, ledgers: {}, maxBalanceSeen: {}, notifications: [], giftClaims: [], lastUsedAt: { 'relay-x': old } },
+    saveSoon() {},
+  };
+  const diffs = [];
+  let next = { ok: true, at: old, balance: 12, currency: 'CNY', windows: [] };
+  const ctx = vm.createContext({
+    ...quotaRoute, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
+    errorKind: require('../src/shared/usage').errorKind,
+    refreshing: false, lastModelsCheck: now, lastRssCheck: now, failRetryTimer: null,
+    config: { data: { providers: [provider], refresh: {}, notify: {}, appearance: { fullAmountCNY: 100 } } },
+    state,
+    usageRate: require('../src/main/usage-rate').createUsageRateTracker(),
+    notifyEngine: {
+      updateLedger: (previous) => previous || {},
+      diffSnapshots: (previous, snapshot, p) => { diffs.push(p.id); return []; },
+      diffModels: () => [], diffAnnouncements: () => ({ events: [], ids: [] }),
+    },
+    providers: { fetchSnapshot: () => Promise.resolve(next) },
+    pushData: () => {}, news: { feedsFor: () => [] }, clearTimeout() {}, log: () => {},
+  });
+  vm.runInContext(source.slice(source.indexOf('function enabledProviders('), source.indexOf('function focusedQuotaRoute(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('async function refreshAll('), source.indexOf('function scheduleRefresh(')), ctx);
+  await vm.runInContext('refreshAll()', ctx);
+  assert.deepEqual(diffs, [], '隐藏中的源不推通知');
+  assert.equal(state.data.lastUsedAt['relay-x'], old, '数值没变就不刷新活跃时间');
+  next = { ok: true, at: now, balance: 11, currency: 'CNY', windows: [] };
+  await vm.runInContext('refreshAll()', ctx);
+  assert.deepEqual(diffs, ['relay-x'], '数值一变就恢复通知');
+  assert.ok(state.data.lastUsedAt['relay-x'] >= now, '数值变了就刷新活跃时间');
 });

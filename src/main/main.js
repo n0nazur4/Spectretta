@@ -343,6 +343,50 @@ function toolBoundProviderAlive(p) {
   if (!AGENT_PRESETS.some((x) => x.id === tool)) return true;
   return (config.data.agents || []).some((a) => a && a.id === tool);
 }
+// T-184：长期不活跃的额度源自动隐藏（只影响推送层显示，不动 enabled）。
+const IDLE_HIDE_MS = 7 * 24 * 3600 * 1000;
+// 只有本机工具型源才有「工具用过没有」这个信号；中转站/纯 API 源被 providerTool 映射成 claude，
+// 那是路由归类不是工具 id，所以它们只按数据变化判定。
+const NATIVE_TOOL_BY_TYPE = { 'claude-oauth': 'claude', codex: 'codex', gemini: 'gemini', 'zhipu': 'zcode', qoder: 'qoder' };
+// 数据有没有变：余额、累计用量、各窗口已用比例与重置时间。
+function quotaSignature(s) {
+  if (!s) return '';
+  const wins = (s.windows || []).map((w) => `${w.key || ''}:${w.usedPercent}:${w.resetsAt ?? ''}`).join(',');
+  return `${s.balance ?? ''}|${s.usedTotal ?? ''}|${wins}`;
+}
+// 记「最近一次数据有变化」的时间；第一次见到用数据自身的时间播种（本地源数据旧就立刻不活跃）。
+function noteQuotaActivity(p, s, prev, now) {
+  const used = state.data.lastUsedAt || (state.data.lastUsedAt = {});
+  if (!used[p.id]) used[p.id] = s.at || now;
+  else if (quotaSignature(s) !== quotaSignature(prev)) used[p.id] = now;
+}
+// 记各工具最近活动时间（details 的键是路由归类，和 quota-route 的工具键同一套名字）。
+function noteToolActivity(details) {
+  const map = state.data.toolLastActiveAt || (state.data.toolLastActiveAt = {});
+  let dirty = false;
+  for (const [tool, t] of Object.entries(details || {})) {
+    if (!t || t <= (map[tool] || 0)) continue;
+    map[tool] = t; dirty = true;
+  }
+  if (dirty) state.saveSoon();
+}
+// 长期不活跃 = 数据超过 7 天没变，或本机工具超过 7 天没用过。
+// 报错（含 stale）、未配置、额度用尽的源永不隐藏；没有时间信息的源也不隐藏（无法证明它不活跃）。
+function idleProvider(p, snap) {
+  const s = snap || state.data.snapshots[p.id];
+  if (!s || !s.ok || s.error || s.stale || s.unconfigured) return false;
+  if ((s.windows || []).some((w) => Number(w.usedPercent) >= 99.5 || (w.remaining !== null && w.remaining !== undefined && Number(w.remaining) <= 0))) return false;
+  if (s.balance !== null && s.balance !== undefined && Number(s.balance) <= 0) return false;
+  const usedAt = (state.data.lastUsedAt || {})[p.id] || s.at || 0;
+  if (!usedAt) return false;
+  if (Date.now() - usedAt > IDLE_HIDE_MS) return true;
+  const tool = NATIVE_TOOL_BY_TYPE[p.type];
+  if (tool) {
+    const at = (state.data.toolLastActiveAt || {})[tool];
+    if (at && Date.now() - at > IDLE_HIDE_MS) return true;
+  }
+  return false;
+}
 // 已禁用 provider 的宿主/额度/通知不再渲染或弹出（state.json 里的旧快照也要挡）。
 function enabledProviderIdentity() {
   const ids = new Set();
@@ -812,12 +856,14 @@ function pushData() {
   // 已禁用 provider 的旧快照/通知不再下发给任何窗口（state.json 里残留也不渲染）。
   const enabledIds = new Set(sources.map((source) => source.id));
   // 额度行只认工具还活着的源；赠送提示跟着同一口径，避免面板上出现没有对应行的提示。
-  const quotaIds = sources.filter(toolBoundProviderAlive).map((p) => p.id);
+  // T-184：长期不活跃的源在推送层隐藏（不改 enabled），数值一变自动恢复显示。
+  const hiddenProviderIds = sources.filter((p) => idleProvider(p)).map((p) => p.id);
+  const quotaIds = sources.filter((p) => toolBoundProviderAlive(p) && !idleProvider(p)).map((p) => p.id);
   const visibleNotifications = state.data.notifications.filter((n) => !n.providerId || enabledIds.has(n.providerId));
   const payload = {
     snapshots: Object.fromEntries(Object.entries(state.data.snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
-    usageRates, quotaProviderIds: quotaIds, quotaRoute,
+    usageRates, quotaProviderIds: quotaIds, quotaRoute, hiddenProviderIds,
     portrait,
     giftClaims: (state.data.giftClaims || []).filter((c) => !c.claimed && !c.resolved && (!c.providerId || quotaIds.includes(c.providerId))),
     snapAvailable: winsnap.available(), refreshing, launchLabel: (launcher.resolve(launchTarget, launchCfg()) || {}).label || null,
@@ -1093,7 +1139,10 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
           const full = p.type === 'deepseek' ? (Number(config.data.appearance.fullAmountCNY) || 100) : Math.max(state.data.maxBalanceSeen[p.id] || 0, s.currency === 'USD' ? 20 : 100);
           s.fraction = Math.max(0, Math.min(1, s.balance / full));
         }
-        for (const ev of notifyEngine.diffSnapshots(prev, s, p, config.data.notify)) {
+        // T-184：数据变了才算「用过」；隐藏期间不推该源的通知。
+        noteQuotaActivity(p, s, prev, now);
+        const events = idleProvider(p, s) ? [] : notifyEngine.diffSnapshots(prev, s, p, config.data.notify);
+        for (const ev of events) {
           const n = pushNotification(ev, p.id);
           if (ev.claim && n) { n.claimKey = ev.claim.key; if (upsertGiftClaim(p, ev.claim, n) === 'exists') n.read = true; }
         }
@@ -1213,6 +1262,7 @@ function checkActivity() {
     codexWorking = nextCodexWorking;
     lastActivity = a;
     if (a.active) { state.data.lastActive = a.active; state.data.lastActiveAt = a.at; }
+    noteToolActivity(a.details);
     if (changed) log('activity ->', a.active);
     if (routesChanged && !refreshing) refreshAll({ reason: 'quota-route' });
     else if (routesChanged || changed || codexWorkingChanged || resolveCharacter() !== currentCharacter) pushData();

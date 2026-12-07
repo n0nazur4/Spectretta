@@ -207,6 +207,8 @@ function defaultState() {
     lastActiveAt: 0,
     codexModels: [],      // codex models_cache 里的 slug 列表
     maxBalanceSeen: {},   // providerId -> 观测过的最大余额（用于体型）
+    lastUsedAt: {},       // providerId -> 最近一次「数据有变化」的时间戳（毫秒）
+    toolLastActiveAt: {}, // 工具键 -> 最近一次工具活动时间戳（毫秒）
     alertPolicy: { version: 1, lastPopupAt: '', lastPopupByHost: {}, lastDigestAt: '' }, // 提醒冷却（全局/同宿主/每日汇总）
     quips: { updatedAt: 0, byCharacter: {}, lastError: null },
   };
