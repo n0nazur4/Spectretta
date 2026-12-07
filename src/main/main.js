@@ -252,9 +252,11 @@ function toolModelId(tool) {
   try {
     if (tool === 'cursor') { const i = cursorInfo(); return i && i.ok && !i.auto ? i.model : ''; }
     if (tool === 'zcode') { const a = hostModel.latest(); return (a && a.modelId) || ''; }
-    if (tool === 'dsh' || tool === 'claude' || tool === 'codex') {
+    // activity.detect 产出的 DSH Desktop 工具 id 是 deepseek，harness-model 只认 dsh。
+    const harness = tool === 'deepseek' ? 'dsh' : tool;
+    if (harness === 'dsh' || harness === 'claude' || harness === 'codex') {
       const root = charRailProject();
-      const o = root ? harnessModel.read({ harness: tool, projectRoot: root, home: homeDir() }) : null;
+      const o = root ? harnessModel.read({ harness, projectRoot: root, home: homeDir() }) : null;
       return (o && o.model) || '';
     }
     const m = agentModel.info(tool, (config.data.agents || []).find((a) => a.id === tool) || {});

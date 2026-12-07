@@ -4318,7 +4318,7 @@ test('Cursor mascot follows the active model and never borrows another host when
   // —— 立绘闸门（T-193）：在用模型 ≥ 3 个走 harness 立绘，≤ 2 个仍按模型立绘 ——
   // 每个场景用新上下文：闸门计数有 30 秒 TTL，同一个上下文里改不动。
   const now = Date.now();
-  const gateCtx = (details, readers = {}) => {
+  const gateCtx = (details, readers = {}, { activity = {}, clock = { t: Date.now() } } = {}) => {
     const c = vm.createContext({ ...capabilityStubs(true),
       cursorModel: { info: () => readers.cursor || null },
       agentModel: { info: (id) => readers[id] || null },
@@ -4328,7 +4328,8 @@ test('Cursor mascot follows the active model and never borrows another host when
       homeDir: () => os.homedir(),
       lastActivity: { details },
       portraitGate,
-      config: { data: { providers: [], agents: [], activity: {} } },
+      Date: { now: () => clock.t },
+      config: { data: { providers: [], agents: [], activity } },
       enabledProviders: () => [],
       allCharacters: () => [
         { id: 'deepseek', keys: ['deepseek'] }, { id: 'codex', keys: ['codex'] },
@@ -4362,6 +4363,66 @@ test('Cursor mascot follows the active model and never borrows another host when
   const idle = gateCtx({}, { cursor: claude, workbuddy: kimi('kimi-k2.5') });
   assert.equal(vm.runInContext("mascotOf('workbuddy')", idle), 'kimi', '没有在用工具时退化为按模型立绘');
   assert.equal(portraitGate.useHarnessPortrait(null), false, '计数算不出来时退化为按模型立绘');
+
+  // —— T-195：activity.detect 的 DSH Desktop 工具键是 deepseek，必须走 DSH 的模型读取器（harness-model 只认 dsh）——
+  const dsh = { model: 'deepseek-v3.2' };
+  const bridged = gateCtx({ deepseek: now, claude: now, codex: now },
+    { dsh, claude: { model: 'claude-opus-4-7' }, codex: { model: 'gpt-5-codex' }, workbuddy: kimi('kimi-k2.5') });
+  assert.deepEqual(Array.from(vm.runInContext('inUseModels()', bridged)),
+    ['deepseek-v3.2', 'claude-opus-4-7', 'gpt-5-codex'], 'deepseek 键按 DSH 读取模型，不算成读不到');
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", bridged), 'workbuddy', 'deepseek 也在用时共 3 个模型，改用 harness 立绘');
+
+  const dshOnly = gateCtx({ deepseek: now }, { dsh, workbuddy: kimi('kimi-k2.5') });
+  assert.deepEqual(Array.from(vm.runInContext('inUseModels()', dshOnly)), ['deepseek-v3.2'], '只映射到 DSH 一个读取器，不凭空多算模型');
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", dshOnly), 'kimi', 'deepseek 单工具只算 1 个模型，仍按模型立绘');
+
+  // —— T-195：TTL 内不重算，过期才重算 ——
+  const clock = { t: now };
+  const ttl = gateCtx({ cursor: now, workbuddy: now },
+    { cursor: claude, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } }, { clock });
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", ttl), 'kimi', '2 个在用模型时按模型立绘');
+  ttl.lastActivity.details = { cursor: now, workbuddy: now, zcode: now };
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", ttl), 'kimi', 'TTL 内不重算，新活跃的工具还不算数');
+  clock.t = now + 31000;
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", ttl), 'workbuddy', 'TTL 过期后重算，3 个模型改用 harness 立绘');
+
+  // —— T-195：超出活跃窗口（config.activity.windowMin，默认 15 分钟）的工具不计入 ——
+  const staleReaders = { cursor: claude, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } };
+  const stale = gateCtx({ cursor: now, workbuddy: now, zcode: now - 16 * 60000 }, staleReaders);
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", stale), 'kimi', '超出活跃窗口的工具不计入模型数');
+  const wide = gateCtx({ cursor: now, workbuddy: now, zcode: now - 16 * 60000 }, staleReaders, { activity: { windowMin: 30 } });
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", wide), 'workbuddy', 'windowMin 放宽后同一批工具计入 3 个模型');
+
+  // —— T-195：模型为 Auto 的工具不计入 ——
+  const autoCursor = gateCtx({ cursor: now, workbuddy: now, zcode: now },
+    { cursor: { ok: true, model: 'cursor-auto', character: null, auto: true }, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } });
+  assert.equal(vm.runInContext("mascotOf('workbuddy')", autoCursor), 'kimi', 'Cursor 是 Auto 时不计入模型数');
+  const autoAgent = gateCtx({ cursor: now, workbuddy: now, zcode: now },
+    { cursor: claude, workbuddy: { ok: true, model: 'fast-model', character: null, auto: true }, zcode: { modelId: 'glm-4.6', character: 'zcode' } });
+  assert.equal(vm.runInContext("mascotOf('cursor')", autoAgent), 'claude', 'agent 读到 Auto/档位名时不计入模型数');
+});
+
+test('T-195 额度排序用模型角色，不跟着立绘闸门走成 harness 角色', () => {
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const now = Date.now();
+  const providers = [
+    { id: 'p-model', type: 'custom', character: 'MODEL', enabled: true },
+    { id: 'p-harness', type: 'custom', character: 'HARNESS', enabled: true },
+  ];
+  const ctx = vm.createContext({
+    Date: { now: () => now },
+    enabledProviders: () => providers,
+    mascotOf: () => 'HARNESS',
+    modelMascotOf: () => 'MODEL',
+    quotaRoutes: {}, focusedQuotaRoute: () => null,
+    foreground: {}, currentCharacter: 'nobody',
+    lastActivity: { details: { workbuddy: now } },
+    harnessKind,
+    providerTool: require('../src/main/quota-route').providerTool,
+  });
+  vm.runInContext(main.slice(main.indexOf('function activeProviderIds('), main.indexOf('// ---------- 台词生成')), ctx);
+  assert.deepEqual(Array.from(vm.runInContext('activeProviderIds()', ctx)), ['p-model'],
+    '额度排序按模型角色取源；调用点改回 mascotOf 会拿到 harness 角色的源');
 });
 
 test('Cursor receipt ignores old commands, message edits and session reorder, and waits for new message bodies', () => {
