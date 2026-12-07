@@ -310,15 +310,23 @@ function providerAuth(provider) {
   return resolveAuth(provider);
 }
 
+// 用户显式停用的源（墓碑 id）：主进程在补种前告知，命中的源只补 Key、不启用。
+let offIdsDefault = new Set();
+function setOffIds(ids) {
+  offIdsDefault = ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []);
+}
+
 /**
  * 幂等补种（支持 plan+api 多条）：
  * - 已有同 auth 的 minimax 源且带 Key 时完全不动（尊重名称/启停/地址）；
  * - 缺 Key 的条目（默认模板或刚添加未填）补上 Key 并启用，否则补种出来的源永远不可见；
  * - 没有同 auth 条目才新增，id 固定 minimax-plan / minimax-api。
+ * @param {Set<string>|string[]} [offIds] 墓碑 id 集合：用户显式停用过的源只补 Key，不启用。
  * @returns {boolean} 是否改动了 providers
  */
-function seedProvider(providers, detected) {
+function seedProvider(providers, detected, offIds) {
   if (!Array.isArray(providers) || !detected) return false;
+  const off = offIds === undefined ? offIdsDefault : (offIds instanceof Set ? offIds : new Set(Array.isArray(offIds) ? offIds : []));
   const list = Array.isArray(detected) ? detected : [detected];
   let changed = false;
   for (const item of list) {
@@ -331,7 +339,8 @@ function seedProvider(providers, detected) {
       if (typeof existing.apiKey === 'string' && existing.apiKey.trim()) continue;
       existing.apiKey = apiKey;
       // 没有 Key 的默认模板不算用户主动停用；补 Key 与 Kimi API 一样同时启用。
-      existing.enabled = true;
+      // 墓碑里的源是用户显式停用过的：补 Key 也不启用。
+      if (!off.has(existing.id)) existing.enabled = true;
       changed = true;
       continue;
     }
@@ -369,4 +378,5 @@ module.exports = {
   fetchSnapshot,
   detectFromZcode,
   seedProvider,
+  setOffIds,
 };
