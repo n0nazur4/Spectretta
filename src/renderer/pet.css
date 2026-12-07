@@ -126,7 +126,9 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 
 /* 汉堡按钮：尺寸/偏移一律走 --u，--base 130～624px 两端都贴在立绘右侧同一比例位置 */
 .menu-btn { position: absolute; top: calc(40.55% + var(--u) * 16); right: calc(var(--u) * 16); width: max(18px, calc(var(--u) * 102)); height: max(18px, calc(var(--u) * 102)); border: none; border-radius: calc(var(--u) * 24); background: var(--line); opacity: 0; cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: max(2px, calc(var(--u) * 16)); padding: 0; z-index: 3; transition: opacity var(--dur-quick) ease, background var(--dur-quick) ease, box-shadow var(--dur-quick) ease; }
-.menu-btn span { display: block; width: 54%; height: max(2px, calc(var(--u) * 8)); background: var(--pet-surface); border-radius: 1px; }
+/* 汉堡图标与面板图标同族：16 网格 / 线宽 1.5 / round 端点；mask 着色跟随 currentColor */
+#menu-btn { --menu-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5h10M3 8h10M3 11.5h10'/%3E%3C/svg%3E"); }
+.menu-btn::before { content: ""; display: block; width: 54%; height: 54%; background: currentColor; mask: var(--menu-icon, none) center / contain no-repeat; pointer-events: none; }
 .menu-btn:hover { background: color-mix(in srgb, var(--line) 84%, var(--color-surface)); box-shadow: 0 2px 6px var(--pet-halo); }
 /* 键盘焦点必须看得见：可聚焦但透明会把焦点丢到看不见的按钮上 */
 .menu-btn:focus-visible { opacity: 1; outline: 2px solid var(--pet-ring); outline-offset: 2px; }

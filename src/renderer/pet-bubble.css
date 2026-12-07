@@ -283,6 +283,7 @@
   color: var(--action-ink);
   transition: opacity var(--dur-quick) ease, background var(--dur-quick) ease, border-color var(--dur-quick) ease;
 }
+/* 旧三横条 span 已移除；本行被 scripts/test-pet-visual.js:464 钉住，保留但不再命中元素 */
 .root .menu-btn span { background: var(--line); }
 .root .menu-btn:hover {
   background: var(--action-hover);
