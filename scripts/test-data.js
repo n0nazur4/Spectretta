@@ -3985,6 +3985,8 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   const title = claimTitle(html);
   assert.match(title, /套餐额度用完了/, '那一行的悬停提示带出路文案');
   assert.match(title, /点一下标记已读，停止提醒/, '同一行的悬停提示写明怎么停提醒');
+  assert.match(claimRow(html), /role="button"/, '合并行对屏幕阅读器是按钮');
+  assert.match(claimRow(html), /tabindex="0"/, '合并行键盘可停靠');
 
   // (b) legacy（升级前落库、没有出路文案）：提示行照旧单起一行，且仍带已读入口。
   const legacy = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600 };
@@ -3992,6 +3994,7 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   const tipRow = (html.match(/<div class="row claim claim-stuck"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
   assert.ok(tipRow, '没有出路的旧登记仍单起提示行');
   assert.match(tipRow, /data-claim="stuck:qoder:primary:1799337600"/, '提示行仍带已读入口');
+  assert.equal((html.match(/data-claim=/g) || []).length, 1, '旧登记只有一个已读入口');
 
   // (c) gemini 官方模型窗口：出路文案落到模型行，那一行同样带已读入口。
   const gprov = { id: 'gcli', type: 'gemini', name: 'Gemini CLI', enabled: true };
@@ -4001,6 +4004,33 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   assert.match(html, /data-claim="stuck:gcli:pro:1799337600"/, 'gemini 模型窗口那一行也带已读入口');
   assert.match(claimTitle(html), /Pro 用完了/, '模型行的悬停提示带出路文案');
   assert.match(claimTitle(html), /点一下标记已读，停止提醒/);
+
+  // (e) 同组多模型（gemini 官方模型窗口）：已读入口只挂该组 usedPercent 最高的那一行，
+  // 其余同组行保留出路文案，但不再挂入口（点了没用完的行也会停提醒，还多一个 Tab 停靠点）。
+  const multi = { gcli: { ok: true,
+    windows: [{ key: 'pro', label: 'Pro', usedPercent: 100, resetsAt: 1799337600 }, { key: 'flash', label: 'Flash', usedPercent: 10, resetsAt: 1799337600 }],
+    geminiModelWindows: [
+      { label: 'gemini-3-pro', group: 'pro', usedPercent: 100, resetsAt: 1799337600 },
+      { label: 'gemini-3-pro-preview', group: 'pro', usedPercent: 35, resetsAt: 1799337600 },
+      { label: 'gemini-3-flash', group: 'flash', usedPercent: 10, resetsAt: 1799337600 }] } };
+  html = card(multi, [gclaim], [gprov]);
+  const mrows = html.match(/<div class="row[\s\S]*?<\/div>/g) || [];
+  const usedRow = mrows.find((r) => /gemini-3-pro<\/span>/.test(r)) || '';
+  const spareRow = mrows.find((r) => /gemini-3-pro-preview<\/span>/.test(r)) || '';
+  const flashRow = mrows.find((r) => /gemini-3-flash<\/span>/.test(r)) || '';
+  assert.ok(usedRow && spareRow && flashRow, '同组两行加别的组一行都渲染');
+  assert.equal((html.match(/data-claim="stuck:gcli:pro:1799337600"/g) || []).length, 1, '同组多行时已读入口只出现一次');
+  assert.match(usedRow, /data-claim="stuck:gcli:pro:1799337600"/, '入口挂在该组用得最多的那行');
+  assert.match(usedRow, /role="button"/, '入口行是按钮');
+  assert.match(usedRow, /tabindex="0"/, '入口行键盘可停靠');
+  assert.match(usedRow, /剩 0%/, '用完那行显示剩 0%');
+  assert.match(usedRow, /title="[^"]*点一下标记已读，停止提醒/, '入口行的悬停提示写明怎么停提醒');
+  assert.doesNotMatch(spareRow, /data-claim/, '同组没用完的那行不带已读入口');
+  assert.doesNotMatch(spareRow, /role="button"/, '同组没用完的那行不当按钮播报');
+  assert.doesNotMatch(spareRow, /tabindex=/, '同组没用完的那行不多一个 Tab 停靠点');
+  assert.match(spareRow, /剩 65%/, '同组没用完的那行照旧显示剩余');
+  assert.match(spareRow, /title="[^"]*Pro 用完了/, '同组没用完的那行仍带出路文案');
+  assert.doesNotMatch(flashRow, /data-claim/, '别的组那行也不带已读入口');
 
   // (d) 快照变旧：合并行照旧带已读入口。
   html = card({ qoder: { ok: true, stale: true, at: Date.now(), windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
