@@ -232,6 +232,7 @@ function createHarness() {
   return {
     stats, world, nodes: { label, amount, hint, text, puff, bubble, actions, buttons, handoff, progress, root },
     window, handlers, notify, flushFrames, runTimers, setText, setClass,
+    pendingTimers: () => [...timers.values()].map((timer) => timer.ms),
     settle: async () => { await Promise.resolve(); await Promise.resolve(); flushFrames(); },
   };
 }
@@ -743,5 +744,53 @@ test('T-158 B: the bubble stale note stays short and provider-independent, so it
   const legacy = layout('额度快照截至 13:16，Qoder 下次取数后自动更新');
   assert.ok(legacy.clamped || legacy.title.length > 0,
     'the pre-fix copy must be clamped by the same model, otherwise this assertion proves nothing');
+});
+
+// ---------------------------------------------------------------- T-162
+// 覆盖缺口：T-158 B 只测了 bubbleStaleNote 函数体，调用点（buildPages）改回共享长文案时测试仍全绿；
+// T-158 A 只测了「兜底能收场 / 正常滚动会取消」，没测「每次请求都续期」与「兜底时长」。
+
+test('T-162 A: the bubble pages get their stale note from bubbleStaleNote, never the shared provider copy', () => {
+  const providers = [{ id: 'relay', type: 'newapi', name: 'Qoder 中转站', baseUrl: 'https://relay.example/v1', enabled: true }];
+  const at = new Date(2026, 11, 7, 13, 16).getTime();
+  const ctx = vm.createContext({
+    data: {
+      config: { providers }, ledgers: {},
+      snapshots: { relay: { ok: true, stale: true, at, error: null, balance: 12.3, currency: 'USD' } },
+      quotaProviderIds: ['relay'], activeProviders: ['relay'], quotaRoute: null,
+    },
+    character: 'claude', fmtMoney: (v) => '$' + v.toFixed(2), fmtLeft: () => '',
+    window: { PetUsage: require('../src/shared/usage') },
+  });
+  vm.runInContext(petSource.slice(petSource.indexOf('  function quotaProviders('), petSource.indexOf('  function updatePortrait(')), ctx);
+  vm.runInContext(petSource.slice(petSource.indexOf('  function amountStyle('), petSource.indexOf('  function randomLines(')), ctx);
+  const pages = JSON.parse(vm.runInContext('JSON.stringify(buildPages())', ctx));
+  const copy = pages.flatMap((page) => page.lines.map((line) => line.t));
+  const notes = copy.filter((text) => text.includes('自动更新'));
+
+  assert.ok(notes.length > 0, 'a stale snapshot must still say when it updates');
+  for (const note of notes) {
+    assert.equal(note, '快照截至 13:16，稍后自动更新', 'the call site must use the short bubble note');
+    assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
+  }
+  assert.ok(!copy.some((text) => text.includes('下次取数后自动更新')),
+    'the shared provider copy must not reach the bubble, got ' + JSON.stringify(copy));
+});
+
+test('T-162 B: every refit request while suspended re-arms exactly one 2000ms watchdog, and a clean roll leaves none', async () => {
+  const h = createHarness();
+  await h.settle();
+  h.flushFrames();
+  assert.deepEqual(h.pendingTimers(), [], 'no watchdog may be armed before a roll starts');
+
+  h.window.PetBubbleFit.suspend();
+  for (let i = 1; i <= 5; i++) {
+    h.setText(h.nodes.amount, '¥' + (100 - i).toFixed(2));
+    assert.deepEqual(h.pendingTimers(), [2000],
+      'each request must push the single watchdog back to 2000ms (longer than the 250ms delay + 700ms roll)');
+  }
+
+  h.window.PetBubbleFit.resume();
+  assert.deepEqual(h.pendingTimers(), [], 'a roll that ends on its own must disarm the watchdog');
 });
 
