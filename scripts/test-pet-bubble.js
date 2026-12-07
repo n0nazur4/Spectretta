@@ -183,6 +183,11 @@ function createHarness() {
 
   const requestAnimationFrame = (fn) => { const id = nextFrame++; frames.set(id, fn); return id; };
   const cancelAnimationFrame = (id) => { frames.delete(id); };
+  // 假定时器：T-158 的超时兜底必须能被测试确定性地推进，真实 setTimeout 会跨测试泄漏。
+  const timers = new Map();
+  let nextTimer = 1;
+  const setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+  const clearTimeout = (id) => { timers.delete(id); };
   const getComputedStyle = (node) => node._computed();
 
   const handlers = new Map();
@@ -190,6 +195,7 @@ function createHarness() {
 
   const context = vm.createContext({
     window, document, getComputedStyle, requestAnimationFrame, cancelAnimationFrame,
+    setTimeout, clearTimeout,
     MutationObserver, ResizeObserver, DOMPoint,
   });
   vm.runInContext(bubbleSource, context);
@@ -208,6 +214,12 @@ function createHarness() {
     for (const fn of pending) fn(0);
     return pending.length;
   }
+  function runTimers() {
+    const pending = [...timers.values()];
+    timers.clear();
+    for (const { fn } of pending) fn();
+    return pending.length;
+  }
   function setText(node, value) {
     node.textContent = value;
     notify('characterData');
@@ -219,7 +231,8 @@ function createHarness() {
 
   return {
     stats, world, nodes: { label, amount, hint, text, puff, bubble, actions, buttons, handoff, progress, root },
-    window, handlers, notify, flushFrames, setText, setClass,
+    window, handlers, notify, flushFrames, runTimers, setText, setClass,
+    pendingTimers: () => [...timers.values()].map((timer) => timer.ms),
     settle: async () => { await Promise.resolve(); await Promise.resolve(); flushFrames(); },
   };
 }
@@ -640,3 +653,144 @@ test('T-114: quipPool prefers the host own lines over the look, and dedups overl
   );
   assert.deepEqual(plain(dedup), ['重复句', 'look独有', 'gen独有'], 'host/look overlap must be deduped');
 });
+
+// ---------------------------------------------------------------- T-158
+// 症状 4：A 滚动挂起后 rAF 不触发会把重排永久卡死；B 气泡沿用带供应商名的长陈旧文案会被裁行。
+
+test('T-158 A: a roll whose rAF never fires is released by the watchdog, and a healthy roll cancels it', async () => {
+  const h = createHarness();
+  await h.settle();
+  h.flushFrames();
+  const { amount } = h.nodes;
+  const fit = h.window.PetBubbleFit;
+
+  // 窗口被隐藏/遮挡：rAF 一次都不触发，只有超时兜底能收场。
+  fit.suspend();
+  h.setText(amount, '¥100.00');
+  assert.equal(h.flushFrames(), 0, 'nothing may be fitted while the roll gate is closed');
+  const stuck = h.stats.computed;
+  h.runTimers();
+  assert.ok(h.stats.computed > stuck, 'the watchdog must release the gate and refit once');
+
+  const released = h.stats.computed;
+  h.setText(amount, '¥99.00');
+  h.flushFrames();
+  assert.ok(h.stats.computed > released, 'fitting must work again after the watchdog fired');
+
+  // 迟到的收尾 resume 仍然幂等：兜底已经恢复过，不能再排一次。
+  const settled = h.stats.computed;
+  fit.resume();
+  assert.equal(h.stats.computed, settled, 'a late resume after the watchdog must not refit again');
+
+  // 正常滚动：每帧续期兜底，滚动自己收尾时把它取消，到点不再多排一次。
+  const roll = createHarness();
+  await roll.settle();
+  roll.flushFrames();
+  roll.window.PetBubbleFit.suspend();
+  for (let i = 1; i <= 42; i++) {
+    roll.setText(roll.nodes.amount, '¥' + (100 - i).toFixed(2));
+    roll.flushFrames();
+  }
+  roll.window.PetBubbleFit.resume();
+  const atEnd = roll.stats.computed;
+  roll.runTimers();
+  assert.equal(roll.stats.computed, atEnd, 'a roll that ends on its own must cancel the watchdog');
+});
+
+test('T-158 B: the bubble stale note stays short and provider-independent, so it is not line-clamped', () => {
+  const start = petSource.indexOf('  function bubbleStaleNote(');
+  const end = petSource.indexOf('  function buildPages() {');
+  assert.ok(start > 0 && end > start, 'bubbleStaleNote helper missing');
+  const ctx = vm.createContext({ window: { PetUsage: require('../src/shared/usage') } });
+  vm.runInContext(petSource.slice(start, end) + '\nglobalThis.bubbleStaleNote = bubbleStaleNote;', ctx);
+  const bubbleStaleNote = ctx.bubbleStaleNote;
+  const at = new Date(2026, 11, 7, 13, 16).getTime();
+
+  const note = bubbleStaleNote({ ok: true, stale: true, at, error: null }, { name: 'Qoder' });
+  assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
+  assert.match(note, /13:16/, 'the as-of time must survive');
+  assert.match(note, /自动更新/, 'the auto-update promise must survive');
+  assert.doesNotMatch(note, /Qoder/, 'the provider name already sits on the page title line');
+  // 供应商名再长也不能把气泡文案撑长。
+  assert.equal(bubbleStaleNote({ ok: true, stale: true, at, error: null }, { name: 'x'.repeat(60) }).length, note.length);
+  // 非陈旧不给文案；刷新失败仍走共享文案（本来就短）。
+  assert.equal(bubbleStaleNote({ ok: true, stale: false, at, error: null }), null);
+  assert.equal(bubbleStaleNote({ ok: false, stale: true, at, error: 'HTTP 429 rate limit' }), '刷新失败（限流），沿用最近值');
+
+  // 几何：提示行宽度随文案长度走 —— 短文案在下限字号内放得下，长文案会落到裁行。
+  const layout = (copy) => {
+    const h = createHarness();
+    const { hint, text } = h.nodes;
+    h.world.fill = (point) => point.x <= 520;
+    Object.defineProperty(hint, '_rects', {
+      configurable: true,
+      get() {
+        const base = parseFloat(hint._base.fontSize);
+        const size = parseFloat(hint.style.fontSize) || base;
+        const width = Math.round(hint.textContent.length * 20 * size / base);
+        return [{ left: 200, top: 200, right: 200 + width, bottom: 240, width, height: 40 }];
+      },
+    });
+    h.setText(hint, copy);
+    h.flushFrames();
+    const clamped = [h.nodes.amount, h.nodes.label, hint].some((node) => node.style.getPropertyValue('--bubble-lines'));
+    return { clamped, title: text.title };
+  };
+
+  const short = layout(note);
+  assert.equal(short.clamped, false, 'the shortened note must not be line-clamped');
+  assert.equal(short.title, '', 'the shortened note must fit above the 0.6 floor tier');
+
+  const legacy = layout('额度快照截至 13:16，Qoder 下次取数后自动更新');
+  assert.ok(legacy.clamped || legacy.title.length > 0,
+    'the pre-fix copy must be clamped by the same model, otherwise this assertion proves nothing');
+});
+
+// ---------------------------------------------------------------- T-162
+// 覆盖缺口：T-158 B 只测了 bubbleStaleNote 函数体，调用点（buildPages）改回共享长文案时测试仍全绿；
+// T-158 A 只测了「兜底能收场 / 正常滚动会取消」，没测「每次请求都续期」与「兜底时长」。
+
+test('T-162 A: the bubble pages get their stale note from bubbleStaleNote, never the shared provider copy', () => {
+  const providers = [{ id: 'relay', type: 'newapi', name: 'Qoder 中转站', baseUrl: 'https://relay.example/v1', enabled: true }];
+  const at = new Date(2026, 11, 7, 13, 16).getTime();
+  const ctx = vm.createContext({
+    data: {
+      config: { providers }, ledgers: {},
+      snapshots: { relay: { ok: true, stale: true, at, error: null, balance: 12.3, currency: 'USD' } },
+      quotaProviderIds: ['relay'], activeProviders: ['relay'], quotaRoute: null,
+    },
+    character: 'claude', fmtMoney: (v) => '$' + v.toFixed(2), fmtLeft: () => '',
+    window: { PetUsage: require('../src/shared/usage') },
+  });
+  vm.runInContext(petSource.slice(petSource.indexOf('  function quotaProviders('), petSource.indexOf('  function updatePortrait(')), ctx);
+  vm.runInContext(petSource.slice(petSource.indexOf('  function amountStyle('), petSource.indexOf('  function randomLines(')), ctx);
+  const pages = JSON.parse(vm.runInContext('JSON.stringify(buildPages())', ctx));
+  const copy = pages.flatMap((page) => page.lines.map((line) => line.t));
+  const notes = copy.filter((text) => text.includes('自动更新'));
+
+  assert.ok(notes.length > 0, 'a stale snapshot must still say when it updates');
+  for (const note of notes) {
+    assert.equal(note, '快照截至 13:16，稍后自动更新', 'the call site must use the short bubble note');
+    assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
+  }
+  assert.ok(!copy.some((text) => text.includes('下次取数后自动更新')),
+    'the shared provider copy must not reach the bubble, got ' + JSON.stringify(copy));
+});
+
+test('T-162 B: every refit request while suspended re-arms exactly one 2000ms watchdog, and a clean roll leaves none', async () => {
+  const h = createHarness();
+  await h.settle();
+  h.flushFrames();
+  assert.deepEqual(h.pendingTimers(), [], 'no watchdog may be armed before a roll starts');
+
+  h.window.PetBubbleFit.suspend();
+  for (let i = 1; i <= 5; i++) {
+    h.setText(h.nodes.amount, '¥' + (100 - i).toFixed(2));
+    assert.deepEqual(h.pendingTimers(), [2000],
+      'each request must push the single watchdog back to 2000ms (longer than the 250ms delay + 700ms roll)');
+  }
+
+  h.window.PetBubbleFit.resume();
+  assert.deepEqual(h.pendingTimers(), [], 'a roll that ends on its own must disarm the watchdog');
+});
+

@@ -411,6 +411,15 @@
     ];
   }
 
+  // T-158：气泡的提示行只有一行宽，共享文案带供应商名且长度不受控，会把整页挤到下限字号并裁行。
+  // 本页标题行已经写明数据源，提示行只留「截至时间 + 会自动更新」；刷新失败仍用共享文案（本来就短）。
+  function bubbleStaleNote(s) {
+    if (!s.stale) return null;
+    if (!s.ok || s.error) return window.PetUsage.staleNote(s, null);
+    const clock = window.PetUsage.snapshotClock(s.at);
+    return clock ? `快照截至 ${clock}，稍后自动更新` : '最近快照，稍后自动更新';
+  }
+
   function buildPages() {
     const out = [];
     const cfgP = quotaProviders();
@@ -446,7 +455,7 @@
       const ek = window.PetUsage.errorKind(s.error);
       const statusText = portrait?.providerId === p.id
         ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
-      const staleText = statusText || (s.stale ? window.PetUsage.staleNote(s, p) : null);
+      const staleText = statusText || bubbleStaleNote(s);
       const current = toolTitle && (p.id === route?.id || p.id === currentSource?.id);
       const name = sourceName(p, current ? toolTitle : shortName(p));
       const plain = sourceName(p, shortName(p));
