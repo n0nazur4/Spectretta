@@ -1008,3 +1008,113 @@ test('T-148 没有项目时用 24h 内最近一次成功项目兜底，超期或
   assert.match(detail(), /none/);
   assert.match(detail(), /qoder/);
 });
+
+/* ---------- F.10 T-150 ZCode 空工作区 ---------- */
+
+/** 用真实 project-target 读 fixture setting.json，只在 vm 里跑项目解析块。 */
+function zcodeProjectContext(t, { zcodeDir, workspace, qoderProject }) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'main.js'), 'utf8');
+  const settingFile = path.join(zcodeDir, 'v2', 'setting.json');
+  fs.mkdirSync(path.dirname(settingFile), { recursive: true });
+  fs.writeFileSync(settingFile, JSON.stringify({
+    lastActiveTabIndex: 0,
+    lastActiveWorkspace: { kind: 'local', workspacePath: workspace },
+  }));
+  const now = Date.now();
+  const logs = [];
+  const projectTarget = require('../src/main/project-target');
+  // fixture 里没有真实 git 仓库：teamRoot 只能靠目录自带的 .team。
+  projectTarget.setProjectTargetDeps({ reset: true, git: () => { throw new Error('测试里不跑真 git'); } });
+  t.after(() => projectTarget.setProjectTargetDeps());
+  const ctx = vm.createContext({
+    fs, path,
+    config: { data: { projectLock: '', activity: {}, providers: [] }, save() {} },
+    // ZCode 在跑；Qoder 是另一个仍开着的工具，有真实的 PM 项目会话。
+    lastAgentWin: { hwnd: 'qoder-window', title: 'Qoder', tool: 'qoder', character: 'qoder' },
+    winsnap: { titledWindows: () => [], findWindow: () => ({ hwnd: 'zcode-window', title: 'ZCode' }) },
+    activity: { routeForWindow: () => 'qoder' },
+    agents: () => [],
+    handoffApi: {
+      KINDS: {
+        qoder: 'qoder', zcode: 'zcode', claude: 'claude', minimax: 'minimax',
+        cursor: 'cursor', codex: 'codex', workbuddy: 'workbuddy',
+      },
+      projectSessions: (kind) => (kind === 'qoder'
+        ? [{ project: qoderProject, at: now - 60e3, title: 'qoder' }]
+        : []),
+    },
+    projectTarget,
+    transcriptDirs: (kind) => (kind === 'zcode' ? [zcodeDir] : ['fixture-' + kind]),
+    log: (...args) => logs.push(args),
+  });
+  vm.runInContext(projectParserBlock(source), ctx);
+  return {
+    logs,
+    active: () => vm.runInContext('activeZcodeWorkspace()', ctx),
+    picked: () => vm.runInContext('currentProjectWorkspace()', ctx),
+  };
+}
+
+function zcodeFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-zcode-scratch-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('T-150 ZCode 数据目录里的工作区被忽略：即使有项目文件，也不挡 Qoder 的 PM 项目', (t) => {
+  const root = zcodeFixture(t);
+  const zcodeDir = path.join(root, '.zcode');
+  // 真实的 log 路径：~/.zcode/workspace/<id>；故意放 package.json，证明不是靠「空目录」判定。
+  const workspace = path.join(zcodeDir, 'workspace', '1796273556037-593b958c-fe30-438d-91af-e3803de1276a');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'package.json'), '{}');
+  const qoderProject = path.join(root, 'ai-pet');
+  fs.mkdirSync(path.join(qoderProject, '.team'), { recursive: true });
+
+  const h = zcodeProjectContext(t, { zcodeDir, workspace, qoderProject });
+  assert.equal(h.active(), null, 'zcodeDir 内的路径直接视为没打开项目');
+  const picked = h.picked();
+  assert.equal(picked.project, qoderProject, '发现流程继续看其它候选，Qoder 的 PM 项目胜出');
+  assert.equal(picked.source, 'qoder');
+  assert.ok(h.logs.some((args) => String(args[0]).includes('zcode workspace ignored') && String(args[1]) === workspace),
+    '日志要写清被忽略的 ZCode 工作区');
+  assert.ok(h.logs.some((args) => args.some((value) => String(value).includes('ZCode 数据目录'))), '日志要说明忽略原因');
+});
+
+test('T-150 zcodeDir 外的空工作区同样忽略：.v2c/.video_agent/out 不是项目', (t) => {
+  const root = zcodeFixture(t);
+  const zcodeDir = path.join(root, '.zcode');
+  const workspace = path.join(root, 'scratch-workspace');
+  for (const dir of ['.v2c', '.video_agent', 'out']) fs.mkdirSync(path.join(workspace, dir), { recursive: true });
+  const qoderProject = path.join(root, 'ai-pet');
+  fs.mkdirSync(path.join(qoderProject, '.team'), { recursive: true });
+
+  const h = zcodeProjectContext(t, { zcodeDir, workspace, qoderProject });
+  assert.equal(h.active(), null, '没有 .team、也没有常见项目文件 → 按空工作区忽略');
+  const picked = h.picked();
+  assert.equal(picked.project, qoderProject);
+  assert.ok(h.logs.some((args) => args.some((value) => String(value).includes('空工作区'))), '日志要写清空工作区被忽略');
+});
+
+test('T-150 真实的非 PM 项目仍保持 skipped 短路，不拿别的项目顶替', (t) => {
+  const root = zcodeFixture(t);
+  const zcodeDir = path.join(root, '.zcode');
+  const workspace = path.join(root, 'real-app');
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'package.json'), '{}');
+  const qoderProject = path.join(root, 'ai-pet');
+  fs.mkdirSync(path.join(qoderProject, '.team'), { recursive: true });
+
+  const h = zcodeProjectContext(t, { zcodeDir, workspace, qoderProject });
+  const active = h.active();
+  assert.ok(active, '有项目文件的目录仍然作为 ZCode 当前工作区');
+  assert.equal(active.hasTeam, false);
+  assert.equal(active.candidate, workspace);
+
+  const picked = h.picked();
+  assert.equal(picked.project, '', '真实非 PM 目录不拿 Qoder 的项目顶替');
+  assert.equal(picked.reason, 'no-team');
+  assert.equal(picked.skipped.project, workspace);
+  assert.equal(picked.skipped.source, 'ZCode 当前工作区');
+  assert.ok(!h.logs.some((args) => String(args[0]).includes('zcode workspace ignored')), '不能把真实项目当空工作区忽略');
+});

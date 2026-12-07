@@ -2650,17 +2650,27 @@ function zcodeRunning(now = Date.now()) {
 // 返回 { project, tabIndex, at, hasTeam } 或 null。
 // null = 没有可用信号（ZCode 没运行 / 设置读不到 / 工作区目录不存在），调用方走 fallback；
 // hasTeam=false = 当前工作区不是 PM 项目，面板应提示 skipped，不能退回另一个项目。
+// T-150：ZCode 自身的空工作区（~/.zcode/workspace/<id>，或没有 .team 也没有常见项目文件的目录）
+// 视为「没打开项目」，返回 null 让发现流程继续看 Qoder 等候选；真实非 PM 项目仍然短路。
 function activeZcodeWorkspace(now = Date.now()) {
   if (!zcodeRunning(now)) return null;
-  let info = null;
+  let info = null, zcodeDir = '';
   try {
     const dirs = transcriptDirs('zcode');
+    zcodeDir = dirs[0] || '';
     info = projectTarget.activeWorkspace(projectTarget.activeWorkspaceFile({ zcodeDir: dirs[0] }), { now });
   } catch (_) { return null; }
   if (!info || !info.project) return null;
   try { if (!fs.statSync(info.project).isDirectory()) return null; } catch (_) { return null; }
+  // 位于 ZCode 数据目录内的工作区不是用户项目；没有 .team、也没有常见项目文件的目录同样不算打开项目。
+  const inZcodeDir = !!zcodeDir && projectTarget.isInsideDir(info.project, zcodeDir);
   // 当前工作区就是 <repo>.wt/<worker> 这类工作树时，项目根要回到主仓（.team 在主仓里）。
-  const root = projectTarget.teamRoot(info.project);
+  const root = inZcodeDir ? '' : projectTarget.teamRoot(info.project);
+  if (!root && (inZcodeDir || projectTarget.looksLikeEmptyWorkspace(info.project))) {
+    log('charrail zcode workspace ignored:', info.project,
+      inZcodeDir ? '(ZCode 数据目录)' : '(空工作区：无 .team 且无常见项目文件)');
+    return null;
+  }
   return { ...info, project: root || info.project, candidate: info.project, hasTeam: !!root };
 }
 function currentProjectWorkspace() {
