@@ -421,8 +421,8 @@ test('不新增 infinite 动画、backdrop-filter、will-change，也不新增�
  *    只追加：上面的夹具与断言原样保留，新探针都在各测试内部包装。
  *    mock DOM 拿不到计算样式与排版，「显示出来 / 颜色 / 滚动」退回「行为 + 源码契约」两条腿。
  * ------------------------------------------------------------------ */
-// transfer.css 里所有规则的 [选择器, 声明体]；ruleBodies 取选择器完全等于 sel 的那些声明体
-const cssRules = () => [...transferCss.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]]);
+// transfer.css 里所有规则的 [选择器, 声明体]；先剥掉注释，免得上一条规则的说明被当成选择器的一部分
+const cssRules = () => [...transferCss.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]]);
 const ruleBodies = (sel) => cssRules().filter(([s]) => s === sel).map(([, body]) => body);
 // 声明体里某个属性的值：按「行首或分号之后」取，overflow 不会撞上 text-overflow
 const decl = (body, prop) => {
@@ -1080,5 +1080,119 @@ test('T-134 主进程：无前台来源时 openTransferPicker 回退到最近有
   const fallback = MAIN_SOURCE.slice(MAIN_SOURCE.indexOf('function defaultHandoffSource('), MAIN_SOURCE.indexOf('function openTransferPicker('));
   assert.match(fallback, /st\.mtimeMs > at/, '按记录目录 mtime 挑最近来源（轻量 stat）');
   assert.doesNotMatch(fallback, /recentSessions|jsonlFiles|readSession/, '回退只 stat 目录，不扫会话文件');
+});
+
+/* ------------------------------------------------------------------ *
+ * G. T-149 首页「选择会话」直达：pick 直接进 sessions、back 回 targets、
+ *    选完会话回 targets；「使用自动识别的会话」仍回自动识别（只追加）
+ * ------------------------------------------------------------------ */
+const TransferFlow = require('../src/shared/transfer-flow');
+const dataCalls = (h) => h.calls.filter((c) => c.channel === 'transfer:data').length;
+
+test('T-149 TransferFlow.pick：进入 sessions、target=null、保留已选会话，back 仍回 targets', () => {
+  const state = { ...TransferFlow.initial(), session: { file: 's1' }, target: 2 };
+  const picked = TransferFlow.change(state, { type: 'pick' });
+  assert.equal(picked.view, 'sessions', 'pick 直达会话列表');
+  assert.equal(picked.target, null, 'pick 后没有目标工具');
+  assert.equal(picked.session.file, 's1', '已选会话保留，进入列表时仍可见选中态');
+  const back = TransferFlow.change(picked, { type: 'back' });
+  assert.equal(back.view, 'targets', 'back 回首页');
+  assert.equal(back.target, null, 'back 后 target 仍为 null');
+});
+
+test('T-149 首页「选择会话」：直接进入当前来源的会话列表并重新拉取，不经过来源页', async () => {
+  const h = await harness();
+  const pick = h.el('#pick-session');
+  assert.ok(pick, '首页来源区有「选择会话」按钮');
+  assert.equal(pick.textContent, '选择会话', '按钮文案');
+  assert.strictEqual(pick.closest('.source'), h.el('.source'), '按钮在来源区');
+  assert.strictEqual(pick.parentNode, h.el('#change-source').parentNode, '与「更换」并排');
+  assert.equal(pick.hidden, false, '首页可见');
+  // 显眼：实心主色 + 可点高度与「更换」同级
+  const rule = ruleBodies('#pick-session')[0];
+  assert.ok(rule, 'transfer.css 有 #pick-session 规则');
+  assert.equal(decl(rule, 'background'), 'var(--line)', '实心主色，比「更换」更显眼');
+  assert.ok(parseFloat(decl(rule, 'min-height')) >= 24, '可点高度 ≥ 24px');
+  assert.match(decl(rule, 'font-size'), /^var\(--font-size-[\w]+\)$/, '字号走令牌');
+
+  const before = dataCalls(h);
+  pick.emit('click');
+  await h.settle();
+
+  assert.equal(h.el('#sessions').hidden, false, '直接进入 sessions 视图');
+  assert.equal(h.el('#targets').hidden, true, '首页收起');
+  assert.equal(h.el('#sources').hidden, true, '没有经过来源页');
+  assert.equal(h.el('#heading').textContent, '选择来源会话', '标题是选择来源会话');
+  assert.equal(dataCalls(h), before + 1, '进入时按当前来源重新拉取会话列表');
+  assert.equal(h.el('#session-list').querySelectorAll('button').length, 2, '当前来源的会话已渲染');
+  assert.equal(h.el('#back').hidden, false, '会话页可返回');
+  assert.equal(pick.hidden, true, '会话页不再重复显示直达按钮');
+});
+
+test('T-149 pick 直达沿用现有加载态与空态文案', async () => {
+  let loads = 0;
+  const loading = await harness({ data: () => ({ ...baseData(), sessions: [], loading: ++loads > 1 }) });
+  loading.el('#pick-session').emit('click');
+  await loading.settle();
+  const loadingNote = loading.el('#session-list').querySelector('p');
+  assert.equal(loadingNote.textContent, '正在读取来源会话…', '加载态沿用既有文案');
+  assert.equal(loadingNote.hidden, false, '加载时显示这一行');
+
+  const empty = await harness({ data: () => ({ ...baseData(), sessions: [] }) });
+  empty.el('#pick-session').emit('click');
+  await empty.settle();
+  const emptyNote = empty.el('#session-list').querySelector('p');
+  assert.equal(emptyNote.textContent, '没有读到会话。可返回使用自动识别，或重新打开此窗口检查。', '空态沿用既有文案');
+  assert.equal(emptyNote.hidden, false, '没有会话时显示空态');
+});
+
+test('T-149 pick 后 back 回首页且不关窗，首页按钮与目标列表恢复', async () => {
+  const h = await harness();
+  h.el('#pick-session').emit('click');
+  await h.settle();
+  assert.equal(h.el('#back').hidden, false, '会话页有返回');
+
+  h.el('#back').emit('click');
+  assert.equal(h.el('#back').hidden, true, '回到首页后不再显示返回');
+  assert.equal(h.el('#sessions').hidden, true, '会话页收起');
+  assert.equal(h.el('#targets').hidden, false, '目标工具列表回来');
+  assert.equal(h.el('#heading').textContent, '转接工具', '标题回到首页');
+  assert.equal(h.sent.filter((s) => s.channel === 'transfer:close').length, 0, '返回不关窗');
+  assert.equal(h.el('#pick-session').hidden, false, '「选择会话」入口仍在');
+  assert.equal(h.el('#target-list').querySelectorAll('button').length, 3, '三个目标工具原样');
+});
+
+test('T-149 pick 后选中会话回首页：来源行换成该会话，仍可再次直达会话页并回到自动识别', async () => {
+  const h = await harness();
+  h.el('#pick-session').emit('click');
+  await h.settle();
+  const sessions = h.el('#session-list').querySelectorAll('button');
+  h.el('#session-list').emit('click', { target: sessions[1] });
+  await h.settle();
+
+  assert.equal(h.el('#sessions').hidden, true, '选完会话离开会话页');
+  assert.equal(h.el('#targets').hidden, false, '选完会话回到首页');
+  assert.equal(h.el('#source-name').textContent, '会话二', '来源行显示挑中的旧会话');
+  assert.equal(h.el('#source-project').textContent, 'D:/proj/beta', '项目跟着会话走');
+  assert.equal(h.el('#pick-session').hidden, false, '回首页后又能直接再挑');
+
+  h.el('#pick-session').emit('click');
+  await h.settle();
+  const again = h.el('#session-list').querySelectorAll('button');
+  assert.equal(again[1].classList.contains('selected'), true, '再次进入时会话仍保留选中态');
+
+  h.el('#auto-source').emit('click');
+  await h.settle();
+  assert.equal(h.el('#sessions').hidden, true, '「使用自动识别的会话」离开会话页');
+  assert.equal(h.el('#targets').hidden, false, '回到首页');
+  assert.notEqual(h.el('#source-name').textContent, '会话二', '不再显示手选会话');
+  assert.equal(h.el('#session-list').querySelectorAll('button')[1].classList.contains('selected'), false, '自动识别会清掉选中态');
+});
+
+test('T-149 来源不可读时「选择会话」与「更换」一样禁用，入口不消失', async () => {
+  const h = await harness({ data: () => ({ ...baseData(), readable: false, tools: [] }) });
+  assert.equal(h.el('#change-source').disabled, true, '「更换」禁用');
+  assert.equal(h.el('#pick-session').disabled, true, '「选择会话」也禁用，避免进入空列表');
+  assert.equal(h.el('#pick-session').hidden, false, '按钮留在原位，用户知道入口存在');
 });
 

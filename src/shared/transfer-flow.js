@@ -4,6 +4,7 @@
   function change(state,action) {
     switch(action.type) {
       case 'sessions': return {...state,view:'sessions'};
+      case 'pick': return {...state,view:'sessions',target:null};
       case 'session': return {...state,session:action.session||null,target:null,view:'targets'};
       case 'target': return {...state,target:action.target,view:'modes'};
       case 'sources': return {...state,view:'sources'};
