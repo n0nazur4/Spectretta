@@ -10,6 +10,7 @@ const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledS
 const notifyEngine = require('./notify');
 const { errorKind } = require('../shared/usage');
 const portraitState = require('../shared/portrait-state');
+const portraitGate = require('../shared/portrait-gate');
 const harnessKind = require('../shared/harness-kind');
 const { codexTurnActive, createCodexCompletionTracker, createUsageRateTracker } = require('./usage-rate');
 const usageRate = createUsageRateTracker();
@@ -246,7 +247,38 @@ function cursorDbPath() {
   return p ? p.dbPath : undefined;
 }
 function cursorInfo() { return cursorModel.info(cursorDbPath()); }
-function mascotOf(key) {
+// 立绘闸门用：本机每个在用工具当前读到的模型 id；读不到（Auto/档位名/没有读取器）一律返回空串，按 harness 计。
+function toolModelId(tool) {
+  try {
+    if (tool === 'cursor') { const i = cursorInfo(); return i && i.ok && !i.auto ? i.model : ''; }
+    if (tool === 'zcode') { const a = hostModel.latest(); return (a && a.modelId) || ''; }
+    // activity.detect 产出的 DSH Desktop 工具 id 是 deepseek，harness-model 只认 dsh。
+    const harness = tool === 'deepseek' ? 'dsh' : tool;
+    if (harness === 'dsh' || harness === 'claude' || harness === 'codex') {
+      const root = charRailProject();
+      const o = root ? harnessModel.read({ harness, projectRoot: root, home: homeDir() }) : null;
+      return (o && o.model) || '';
+    }
+    const m = agentModel.info(tool, (config.data.agents || []).find((a) => a.id === tool) || {});
+    return m && m.ok && !m.auto ? m.model : '';
+  } catch (_) { return ''; }
+}
+// shortcut: 30 秒内复用上次计数，避免立绘随每秒的检测轮次抖动；读模型变慢或闸门误判时再升级成按工具事件重算
+const IN_USE_MODELS_TTL = 30000;
+let inUseModelsCache = { at: 0, models: null };
+function inUseModels() {
+  const now = Date.now();
+  if (now - inUseModelsCache.at < IN_USE_MODELS_TTL) return inUseModelsCache.models;
+  let models = null;
+  try {
+    const details = (lastActivity && lastActivity.details) || {};
+    const windowMs = (Number((config.data.activity || {}).windowMin) || 15) * 60000;
+    models = Object.keys(details).filter((tool) => now - details[tool] < windowMs).map(toolModelId);
+  } catch (_) { models = null; }
+  inUseModelsCache = { at: now, models };
+  return models;
+}
+function modelMascotOf(key) {
   if (key === 'cursor') {
     const info = cursorInfo();
     return (info && info.character) || null;
@@ -255,6 +287,10 @@ function mascotOf(key) {
   const m = agentModel.info(key, (config.data.agents || []).find(a => a.id === key) || {});
   if (m && m.character) return m.character;
   return charOf(key) || key;
+}
+// 桌宠主立绘：在用模型 ≥ 3 个时改用 harness 立绘（工具自身角色图），否则按模型立绘。
+function mascotOf(key) {
+  return portraitGate.useHarnessPortrait(inUseModels()) ? charOf(key) || key : modelMascotOf(key);
 }
 function characterImages() {
   const out = {};
@@ -619,7 +655,8 @@ function activeProviderIds() {
   const currentHost = focused?.tool || (foreground && foreground.tool) || cur;
   addForHost(currentHost, focused, cur);
   for (const [tool] of det) {
-    addForHost(tool, quotaRoutes[tool], mascotOf(tool));
+    // 额度排序要的是模型角色，不能跟着立绘闸门走成 harness 角色。
+    addForHost(tool, quotaRoutes[tool], modelMascotOf(tool));
   }
   return out;
 }
