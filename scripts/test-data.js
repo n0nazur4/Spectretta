@@ -8917,3 +8917,116 @@ test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   assert.deepEqual(route([{ id: 'a', type: 'qoder', enabled: true }, { id: 'b', type: 'qoder', enabled: true }]), { mode: 'manual' });
   assert.equal(providerTool({ type: 'qoder' }), 'qoder');
 });
+
+/* ---------- T-164 Qoder 额度快照回退到更旧的 run ---------- */
+
+// Qoder 每次启动新建一个 run，没打开过额度面板的 run 里一条 [AccountUsage] 都没有。
+// 用 mtime 排出新旧顺序，模拟「最新 run 是空的、上一个 run 才开过面板」。
+const qoderRunAt = (root, name, lines, mtimeMs) => {
+  const file = qoderRun(root, name, lines);
+  fs.utimesSync(file, new Date(mtimeMs), new Date(mtimeMs));
+  return file;
+};
+const qoderNoUsageLine = '[2026-12-07T00:00:00.000Z] [INFO] [main] [Misc] 无关日志';
+
+test('T-164 最新 run 没有快照时回退到次新 run 的真实额度', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  const at = now - 2 * 3600e3;
+  qoderRunAt(logs, 'run-new', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(at, {
+    userQuota: { total: 2000, used: 1500, remaining: 500, percentage: 0.75 },
+  })], at);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.at, at, 'at 用回退到的快照行内时间戳');
+  assert.equal(s.stale, false, '2 小时前的快照不算陈旧');
+  assert.equal(s.windows.length, 1);
+  assert.equal(s.windows[0].usedPercent, 75);
+  assert.equal(s.error, null, '回退到真实快照不算错误');
+  assert.notEqual(s.unconfigured, true, '回退到快照不算未配置');
+  assert.ok(s.extra.logFile.endsWith(path.join('run-old', 'main.log')), 'logFile 指向回退到的 run');
+});
+
+test('T-164 所有 run 都没有快照时仍是未配置', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-none-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-none-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  qoderRunAt(logs, 'run-1', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-2', [qoderNoUsageLine], now - 60e3);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, false);
+  assert.equal(s.unconfigured, true, '所有 run 都没有快照 = 未配置');
+  assert.match(s.error, /还没有额度快照/);
+  assert.equal(s.windows.length, 0);
+});
+
+test('T-164 回退上限为 4 个 run', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-limit-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-limit-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const now = Date.now();
+  const qoder = require('../src/main/providers/qoder');
+  const usage = { userQuota: { total: 1000, used: 400, remaining: 600, percentage: 0.4 } };
+
+  // 上限内：第 4 新的 run 才有快照 → 能回退到。
+  const inLimit = path.join(dir, 'in-limit');
+  for (let i = 1; i <= 3; i++) qoderRunAt(inLimit, 'run-' + i, [qoderNoUsageLine], now - i * 60e3);
+  qoderRunAt(inLimit, 'run-4', [qoderLogLine(now - 4 * 60e3, usage)], now - 4 * 60e3);
+  const a = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: inLimit });
+  assert.equal(a.ok, true, a.error);
+  assert.equal(a.windows[0].usedPercent, 40);
+
+  // 超出上限：共 5 个 run，只有最旧的一个有快照 → 不再往回找，按未配置处理。
+  const overLimit = path.join(dir, 'over-limit');
+  for (let i = 1; i <= 4; i++) qoderRunAt(overLimit, 'run-' + i, [qoderNoUsageLine], now - i * 60e3);
+  qoderRunAt(overLimit, 'run-5', [qoderLogLine(now - 5 * 60e3, usage)], now - 5 * 60e3);
+  const b = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: overLimit });
+  assert.equal(b.ok, false);
+  assert.equal(b.unconfigured, true, '超出 4 个 run 的上限就不再往回找');
+});
+
+test('T-164 更新的 run 是企业模式时不回退到更旧 run 的个人额度', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-ent-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-ent-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  qoderRunAt(logs, 'run-new', [qoderLogLine(now - 60e3, undefined, { displayMode: 'enterprise' })], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(now - 2 * 3600e3, {
+    userQuota: { total: 2000, used: 1, remaining: 1999, percentage: 0.01 },
+  })], now - 2 * 3600e3);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, false);
+  assert.match(s.error, /企业/, '更新的企业证据优先，不跨 run 回退个人额度');
+});
+
+test('T-164 回退到的旧快照超过 6 小时标 stale 且不写错误', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-fallback-stale-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-fallback-stale-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  const at = now - 7 * 3600e3;
+  qoderRunAt(logs, 'run-new', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(at, {
+    userQuota: { total: 2000, used: 500, remaining: 1500, percentage: 0.25 },
+  })], at);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.stale, true, '超过 6 小时标陈旧');
+  assert.equal(s.error, null, '陈旧但有真实快照不算失败');
+
+  const { staleNote } = require('../src/shared/usage');
+  const note = staleNote(s, { id: 'qoder', type: 'qoder', name: 'Qoder' });
+  assert.match(note, /额度快照截至/);
+  assert.doesNotMatch(note, /失败/);
+});
