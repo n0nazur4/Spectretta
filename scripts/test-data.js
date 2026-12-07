@@ -7946,10 +7946,19 @@ test('deleted agent preset does not resurrect on restart (agentsSeen tombstone);
   assert.equal(fresh.saves.length, 1, '有新增才写盘');
 
   // 已合入过的预置记进 agentsSeen，下次删除才不再复活
-  assert.deepEqual(t101Plain(fresh.config.data.agentsSeen), ['minimax-code', 'pi'], '记录已合入的预置 id');
+  assert.deepEqual(t101Plain(fresh.config.data.agentsSeen), ['minimax-code'], '只记真合入过 agents 的预置 id（pi 没装，不打墓碑）');
   const again = run(fresh.config.data.agents, fresh.config.data.agentsSeen, { 'minimax-code': { kind: 'app' } });
   assert.equal(again.saves.length, 0, '第二次启动不再改 agents');
-  assert.deepEqual(t101Plain(again.config.data.agentsSeen), ['minimax-code', 'pi'], 'agentsSeen 不重复累积');
+  assert.deepEqual(t101Plain(again.config.data.agentsSeen), ['minimax-code'], 'agentsSeen 不重复累积');
+
+  // 首启没装的预置不该打墓碑：之后才装上的能补进来（性质②）
+  const later = run([], ['minimax-code'], { 'minimax-code': { kind: 'app' } }, { dirExists: true });
+  assert.deepEqual(t101Plain(later.config.data.agents.map((a) => a.id)), ['pi'], '之后才装的预置能补进来');
+  assert.deepEqual(t101Plain(later.config.data.agentsSeen), ['minimax-code', 'pi'], 'agentsSeen 记下补进来的预置 id');
+
+  // 没装过的预置不打墓碑（性质①）：dir 型同理
+  const notInstalled = run([], ['pi'], {}, { dirExists: true });
+  assert.deepEqual(t101Plain(notInstalled.config.data.agents.map((a) => a.id)), [], '没装的预置不补进来');
 
   // 已有条目 + 新增模型字段：照旧合并，不受墓碑影响
   const merged = run([{ id: 'pi', name: 'Pi' }], ['minimax-code', 'pi'], { 'minimax-code': { kind: 'app' } }, { dirExists: true });
@@ -7976,7 +7985,7 @@ test('first-run agents seeding records agentsSeen so later deletions stick', () 
   });
   vm.runInContext(slice, ctx);
   assert.deepEqual(t101Plain(config.data.agents).map((a) => a.id), ['cursor'], '首启只播种本机装了的预置');
-  assert.deepEqual(t101Plain(config.data.agentsSeen), ['cursor', 'pi'], '首启就记下全部预置 id，之后删除不再复活');
+  assert.deepEqual(t101Plain(config.data.agentsSeen), ['cursor'], '首启只记真播种进去的预置 id');
   assert.equal(saves.length, 1, '首启播种要写盘');
 });
 test('T-111 cliPath 优先级：配置路径 > TEAM_PM_CLI > APPDATA 默认，相对路径忽略', (t) => {
@@ -8880,6 +8889,7 @@ test('readQoder reads only file tails and reuses the stat cache (no full-file re
   };
   const agentModel = mockedModule('src/main/agent-model.js', { fs: spyFs });
 
+  const syncReads = () => reads.filter((r) => r.bytes).length;
   const info = agentModel.readQoder(projects);
   assert.equal(info.ok, true, info.error);
   assert.equal(info.model, 'claude-sonnet-4-5', '取到尾部 assistant 的真实模型名');
@@ -8888,12 +8898,68 @@ test('readQoder reads only file tails and reuses the stat cache (no full-file re
   assert.equal(reads.filter((r) => r.full === sessionFile).length, 0, '大文件不整读');
   const readBytes = reads.filter((r) => r.bytes).reduce((sum, r) => sum + r.bytes, 0);
   assert.ok(readBytes < size, '读到的字节数小于整文件（' + readBytes + ' < ' + size + '）');
+  // 冷启动两次尾部读：真人输入扫描 + 模型尾部扫描（真人输入扫描被整个删掉时这条也会红）
+  const cold = syncReads();
+  assert.equal(cold, 2, '冷启动两次尾部读：真人输入扫描 + 模型尾部扫描');
 
   // stat 缓存：文件没变时不再重复读盘。
   reads.length = 0;
   const again = agentModel.readQoder(projects);
   assert.equal(again.model, info.model, '第二次读结果一致');
   assert.equal(reads.filter((r) => r.full === sessionFile).length, 0, '第二次也不整读');
+  assert.ok(syncReads() < cold, '第二次读盘次数必须少于第一次（stat 缓存命中）');
+  assert.equal(syncReads(), 1, '第二次只剩模型尾部那一次读盘，真人输入不再读盘');
+
+  // 缓存按 size+mtime 失效：文件一变就重新读盘。
+  fs.appendFileSync(sessionFile, JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 10e3).toISOString(),
+    message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '再补一句' }] },
+  }) + '\n');
+  reads.length = 0;
+  const third = agentModel.readQoder(projects);
+  assert.equal(third.model, 'claude-sonnet-4-5', '追加后读到的模型不变');
+  assert.equal(syncReads(), 2, '文件变了缓存失效：真人输入扫描 + 模型扫描各读一次');
+});
+
+test('readQoder picks the session whose last human input is outside the 16MB tail window', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-big-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-big-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const projects = path.join(dir, 'projects');
+  fs.mkdirSync(projects, { recursive: true });
+
+  // A：真人输入在文件开头，后面全是 assistant 输出（≈18MB）→ 16MB 尾部窗口看不到真人输入。
+  const dirA = path.join(projects, 'project-a');
+  fs.mkdirSync(dirA, { recursive: true });
+  const fileA = path.join(dirA, 'session-a.jsonl');
+  const head = JSON.stringify({
+    type: 'user', timestamp: new Date(Date.now() - 60e3).toISOString(),
+    message: { role: 'user', content: '开头的真人输入' },
+  });
+  const filler = [];
+  for (let i = 0; i < 60000; i++) filler.push(JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 3600e3 + i).toISOString(),
+    message: { role: 'assistant', model: 'gfmodel', content: [{ type: 'text', text: 'x'.repeat(160) }] },
+  }));
+  filler.push(JSON.stringify({
+    type: 'assistant', timestamp: new Date(Date.now() - 30e3).toISOString(),
+    message: { role: 'assistant', model: 'claude-sonnet-4-5', content: [{ type: 'text', text: '好' }] },
+  }));
+  fs.writeFileSync(fileA, [head].concat(filler).join('\n') + '\n');
+  const sizeA = fs.statSync(fileA).size;
+  assert.ok(sizeA > 16 * 1024 * 1024, '夹具必须超过 16MB（' + sizeA + ' 字节），否则测不出「尾部窗口漏掉真人输入」');
+
+  // B：小会话，真人输入更早（now-2h）→ 只能靠 A 的真人输入时间取胜。
+  const dirB = path.join(projects, 'project-b');
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.writeFileSync(path.join(dirB, 'session-b.jsonl'), [
+    JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 2 * 3600e3).toISOString(), message: { role: 'user', content: '早先的真人输入' } }),
+    JSON.stringify({ type: 'assistant', timestamp: new Date(Date.now() - 2 * 3600e3 + 1000).toISOString(), message: { role: 'assistant', model: 'gpt-5-codex', content: [{ type: 'text', text: 'ok' }] } }),
+  ].join('\n') + '\n');
+
+  const agentModel = require('../src/main/agent-model');
+  const info = agentModel.readQoder(projects);
+  assert.equal(info.ok, true, info.error);
+  assert.equal(info.model, 'claude-sonnet-4-5', '选中真人输入落在文件开头的那个会话');
 });
 test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
   const providers = require('../src/main/providers');
@@ -8990,6 +9056,22 @@ test('T-164 回退上限为 4 个 run', async (t) => {
   const b = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: overLimit });
   assert.equal(b.ok, false);
   assert.equal(b.unconfigured, true, '超出 4 个 run 的上限就不再往回找');
+});
+
+test('T-169 跨 run 累积 sawMarker：次新 run 有 marker 但快照无效时也报「没有可用的额度快照」', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-sawmarker-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-sawmarker-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  // 最新 run 完全没有 [AccountUsage]；次新 run 有 marker 但快照无效（status 500）。
+  qoderRunAt(logs, 'run-new', [qoderNoUsageLine], now);
+  qoderRunAt(logs, 'run-old', [qoderLogLine(now - 60e3, undefined, { status: 500 })], now - 60e3);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, false);
+  assert.match(s.error, /没有可用的额度快照/, '次新 run 见过 marker 就不能回落成「还没有额度快照」');
+  assert.doesNotMatch(s.error, /还没有额度快照/);
 });
 
 test('T-164 更新的 run 是企业模式时不回退到更旧 run 的个人额度', async (t) => {

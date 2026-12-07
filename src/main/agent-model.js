@@ -15,6 +15,9 @@ const CACHE_MS = 4000;
 const QODER_CACHE_MS = 30000;
 // 只读会话文件尾部：按 256KB → 1MB → 4MB → 16MB 逐级放大，找到就停。
 const QODER_TAIL_LIMITS = [256 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
+// 真人输入可能落在会话开头（长会话后面全是 assistant 输出）：这一路扫描单独放宽到 64MB，
+// 不动 QODER_TAIL_LIMITS，免得把模型扫描的「只读尾部」一起放宽。
+const QODER_USER_LIMITS = [...QODER_TAIL_LIMITS, 64 * 1024 * 1024];
 // WorkBuddy 自家档位名（算力档，不是厂商模型）：别拿去映射，原样显示
 const TIER_RE = /^(?:fast|smart|auto|default)[-_ ]?model$/i;
 
@@ -126,10 +129,12 @@ function qoderLastUser(file) {
   const cached = qoderUserCache.get(file);
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.at;
   let best = 0;
-  for (const limit of QODER_TAIL_LIMITS) {
+  for (const limit of QODER_USER_LIMITS) {
     let text = '';
     try { text = readTailText(file, limit); } catch (_) { break; }
     for (const line of text.split(/\r?\n/)) {
+      // 大窗口下先滤掉 assistant/工具行，省掉绝大多数 JSON.parse（真人输入行必然含 "user"）。
+      if (!line.includes('"user"')) continue;
       let o; try { o = JSON.parse(line); } catch (_) { continue; }
       if (!qoderHumanUser(o)) continue;
       const t = Date.parse(o.timestamp || '');

@@ -4446,12 +4446,16 @@ app.whenReady().then(() => {
           if (preset[key] !== undefined && JSON.stringify(existing[key]) !== JSON.stringify(preset[key])) { existing[key] = preset[key]; changed = true; }
         }
       }
-      config.data.agentsSeen = [...new Set([...seen, ...AGENT_PRESETS.map((p) => p.id)])];
+      // 只记真的进过 agents 的预置 id：没装的预置不该打墓碑，否则之后装上也永远进不来。
+      config.data.agentsSeen = [...new Set([
+        ...seen,
+        ...AGENT_PRESETS.filter((p) => config.data.agents.some((a) => a && a.id === p.id)).map((p) => p.id),
+      ])];
       if (changed) { config.save(); updateTrayMenu(); pushData(); }
       return;
     }
     config.data.agents = AGENT_PRESETS.filter((a) => launcher.agentSpec(a).kind === 'app' || (a.dir && fs.existsSync(a.dir)));
-    config.data.agentsSeen = AGENT_PRESETS.map((p) => p.id);
+    config.data.agentsSeen = config.data.agents.map((a) => a.id);
     config.save(); updateTrayMenu(); pushData();
   });
   refreshAll({ force: true, reason: 'startup' });
