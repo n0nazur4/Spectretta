@@ -2428,7 +2428,9 @@ test('character submenu follows tool availability: absent characters vanish, aut
   const saves = [], pushes = [], picks = [];
   const mk = (character) => vm.createContext({
     ...capabilityStubs(true),
-    config: { data: { appearance: { character, scale: 1, sound: 'off', peakMode: 'default', bubbleOn: true, quipsOn: true, alwaysOnTop: true, snapScreen: true, snapWindows: false }, autostart: false }, saveSoon: () => saves.push(character) },
+    // 角色清单现在按「预设 + 配置条目」双信号判定（见 availableCharacters），这两个是它要的输入。
+    AGENT_PRESETS: [],
+    config: { data: { appearance: { character, scale: 1, sound: 'off', peakMode: 'default', bubbleOn: true, quipsOn: true, alwaysOnTop: true, snapScreen: true, snapWindows: false }, agents: [], autostart: false }, saveSoon: () => saves.push(character) },
     state: { data: { notifications: [] } },
     allCharacters: () => [],
     setAppearance: (patch) => picks.push(patch.character),
@@ -2490,6 +2492,42 @@ test('character submenu follows tool availability: absent characters vanish, aut
   assert.deepEqual(saves, ['kimi'], '存在选中不触发保存');
   vm.runInContext('buildMenuTemplate().find(m => m.id === "appearance").submenu.find(m => m.id === "character").submenu.find(m => m.label === "Grok 娘 · xAI").click()', ctx2);
   assert.deepEqual(picks, ['grok'], '存在角色点击行为在册');
+});
+
+test('portrait-only character with a preset hides when its tool entry is deleted; pure portraits stay', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const slice = source.slice(source.indexOf('function availableCharacters('), source.indexOf('function menuCharacters('));
+  const mk = ({ agents, presets, spec, dirExists }) => vm.createContext({
+    config: { data: { agents } },
+    AGENT_PRESETS: presets,
+    CHARACTERS: [
+      { id: 'qoder', name: 'Qoder 娘 · Qoder', portraitOnly: true },
+      { id: 'mimo', name: 'MiMo 娘', portraitOnly: true },
+      { id: 'grok', name: 'Grok 娘 · xAI' },
+    ],
+    launcher: { resolve: (id) => ({ id }), menuAvailable: () => true, agentSpec: () => spec },
+    launchCfg: () => ({}),
+    agents: () => [],
+    portraitOnly: (id) => id === 'qoder' || id === 'mimo',
+    fs: { existsSync: () => dirExists },
+  });
+  const run = (ctx) => Array.from(vm.runInContext('availableCharacters()', ctx)).map((c) => c.id);
+  const preset = { id: 'qoder', name: 'Qoder', dir: 'C:\\qoder-projects' };
+
+  // 用户删了这个工具条目 → 有预设也不占菜单（本机 ~/.qoder-cn/projects 恒存在，不能用目录判断「已删除」）
+  const deleted = mk({ agents: [], presets: [preset], spec: { kind: 'app' }, dirExists: true });
+  vm.runInContext(slice, deleted);
+  assert.deepEqual(run(deleted), ['mimo', 'grok'], '有预设但配置里没有条目 → 隐藏；纯立绘与普通角色照旧');
+
+  // 条目在 + 本机装了 → 照旧可选
+  const installed = mk({ agents: [{ id: 'qoder' }], presets: [preset], spec: { kind: 'app' }, dirExists: true });
+  vm.runInContext(slice, installed);
+  assert.deepEqual(run(installed), ['qoder', 'mimo', 'grok'], '条目在且本机装了 → 角色可选');
+
+  // 条目在但本机没装 → 不占菜单（与首启播种同口径）
+  const notInstalled = mk({ agents: [{ id: 'qoder' }], presets: [preset], spec: { kind: 'url' }, dirExists: false });
+  vm.runInContext(slice, notInstalled);
+  assert.deepEqual(run(notInstalled), ['mimo', 'grok'], '条目在但本机没装 → 不占菜单');
 });
 
 test('kimi quota source reseeding follows tool availability: deleted source stays deleted, present tool seeds, explicit entries untouched', () => {
@@ -3600,8 +3638,11 @@ test('pushData carries the tray-caliber character list and falls back before res
     whyCharacter: () => '',
     activeProviderIds: () => [], focusedQuotaRoute: () => null,
     providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
   });
-  vm.runInContext(source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('function toolBoundProviderAlive('), source.indexOf('\n}', source.indexOf('function toolBoundProviderAlive(')) + 2)
+    + source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace(')), ctx);
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(order, ['menuCharacters', 'resolveCharacter'], '先做同口径回退再解析当前角色，托盘/面板/实际角色一致');
   const payload = sent.find(([w, ch]) => w === 'pet' && ch === 'data')[2];
@@ -3643,6 +3684,100 @@ test('pushData carries the tray-caliber character list and falls back before res
   assert.equal(sent.at(-1)[2].currentModelLabel, 'ZCode · MiniMax M2', '前台无标签时回退最近输入');
 });
 
+test('quota rows drop providers whose tool was deleted (quotaProviderIds) while config.providers keeps the entry', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const helperStart = source.indexOf('function toolBoundProviderAlive(');
+  const helperEnd = source.indexOf('\n}', helperStart) + 2;
+  const helper = source.slice(helperStart, helperEnd);
+  const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
+  const sent = [];
+  const cfg = { data: { refresh: {}, agents: [], providers: [{ id: 'qoder', type: 'qoder', enabled: true }] } };
+  const ctx = vm.createContext({
+    menuCharacters: () => [],
+    resolveCharacter: () => 'grok',
+    currentCharacter: null, currentLaunchTarget: null,
+    launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
+    updateTrayMenu: () => {},
+    state: { data: { snapshots: {}, ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [] } },
+    publicConfig: () => cfg.data,
+    config: cfg,
+    enabledProviders: () => [{ id: 'qoder', type: 'qoder', enabled: true }],
+    usageRate: { rates: () => ({}) },
+    codexWorking: false,
+    lastActivity: null,
+    ...capabilityStubs(true),
+    allCharacters: () => [{ id: 'grok', name: 'Grok 娘 · xAI' }],
+    characterImages: () => ({}),
+    sendPet: (ch, p) => sent.push(p),
+    sendSettings: () => {},
+    sendPanel: () => {},
+    winsnap: { available: () => false },
+    refreshing: false,
+    launcher: { resolve: () => ({ label: 'Codex' }) },
+    launchCfg: () => ({}),
+    whyCharacter: () => '',
+    activeProviderIds: () => [], focusedQuotaRoute: () => null,
+    providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
+  });
+  vm.runInContext(helper + '\n' + push, ctx);
+  vm.runInContext('pushData()', ctx);
+  const payload = sent.at(-1);
+  assert.deepEqual(payload.quotaProviderIds, [], '工具被删掉的额度源不占额度行');
+  assert.deepEqual(payload.config.providers.map((p) => p.id), ['qoder'], 'config.providers 保留原条目，设置页仍可管理');
+
+  // 工具条目还在 → 额度源照旧占行
+  ctx.config.data.agents = [{ id: 'qoder' }];
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['qoder'], '工具条目还在时额度源照旧渲染');
+});
+
+test('API-key sources without a local tool are never filtered out of quotaProviderIds', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const helperStart = source.indexOf('function toolBoundProviderAlive(');
+  const helperEnd = source.indexOf('\n}', helperStart) + 2;
+  const helper = source.slice(helperStart, helperEnd);
+  const push = source.slice(source.indexOf('function pushData('), source.indexOf('function panelPlace('));
+  const sent = [];
+  const cfg = { data: { refresh: {}, agents: [] } };
+  const ctx = vm.createContext({
+    menuCharacters: () => [],
+    resolveCharacter: () => 'grok',
+    currentCharacter: null, currentLaunchTarget: null,
+    launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
+    updateTrayMenu: () => {},
+    state: { data: { snapshots: {}, ledgers: {}, notifications: [], maxBalanceSeen: {}, giftClaims: [] } },
+    publicConfig: () => cfg.data,
+    config: cfg,
+    enabledProviders: () => [
+      { id: 'deepseek', type: 'deepseek', enabled: true },
+      { id: 'kimi-api', type: 'moonshot', enabled: true },
+      { id: 'custom', type: 'newapi', enabled: true },
+    ],
+    usageRate: { rates: () => ({}) },
+    codexWorking: false,
+    lastActivity: null,
+    ...capabilityStubs(true),
+    allCharacters: () => [{ id: 'grok', name: 'Grok 娘 · xAI' }],
+    characterImages: () => ({}),
+    sendPet: (ch, p) => sent.push(p),
+    sendSettings: () => {},
+    sendPanel: () => {},
+    winsnap: { available: () => false },
+    refreshing: false,
+    launcher: { resolve: () => ({ label: 'Codex' }) },
+    launchCfg: () => ({}),
+    whyCharacter: () => '',
+    activeProviderIds: () => [], focusedQuotaRoute: () => null,
+    providers: require('../src/main/providers'), harnessKind,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
+    providerTool: require('../src/main/quota-route').providerTool,
+  });
+  vm.runInContext(helper + '\n' + push, ctx);
+  vm.runInContext('pushData()', ctx);
+  assert.deepEqual(sent.at(-1).quotaProviderIds, ['deepseek', 'kimi-api', 'custom'], '纯 API/Key 源没有本机工具，永不隐藏');
+});
 test('panel character dropdown shares the tray caliber: absent characters vanish, auto stays, hidden selection falls back', () => {
   const nodes = new Map();
   function element() {
@@ -7757,6 +7892,76 @@ test('T-109 老配置补新预设：无会话目录但本机找得到 exe 的预
 
 
 
+test('deleted agent preset does not resurrect on restart (agentsSeen tombstone); existing presets and model-field merge unaffected', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('if (config.data.agents) {');
+  const end = source.indexOf('config.data.agents = AGENT_PRESETS.filter(', start);
+  assert.ok(start >= 0 && end > start, '老配置补预设段存在');
+  const slice = source.slice(start, end);
+
+  const presets = () => ([
+    { id: 'minimax-code', name: 'MiniMax Code', process: 'MiniMax Code.exe', url: 'https://www.minimax.io' },
+    { id: 'pi', name: 'Pi', process: 'pi.exe', dir: path.join(os.tmpdir(), 't157-missing-pi'), modelFile: 'C:/pi/settings.json', url: 'https://pi.dev' },
+  ]);
+  const run = (agents, agentsSeen, specs, { dirExists = false } = {}) => {
+    const saves = [], trays = [], pushes = [];
+    const config = { data: { agents, agentsSeen }, save: () => saves.push(1) };
+    const ctx = vm.createContext({
+      config,
+      AGENT_PRESETS: presets(),
+      launcher: { agentSpec: (p) => specs[p.id] || null },
+      fs: { existsSync: () => dirExists },
+      updateTrayMenu: () => trays.push(1),
+      pushData: () => pushes.push(1),
+    });
+    vm.runInContext('function mergePresets() {\n' + slice + '\n}\nmergePresets();', ctx);
+    return { config, saves, trays, pushes };
+  };
+
+  // 删掉的预置不复活：agentsSeen 有墓碑 → 不补回
+  const deleted = run([], ['minimax-code', 'pi'], { 'minimax-code': { kind: 'app' } });
+  assert.deepEqual(t101Plain(deleted.config.data.agents).map((a) => a.id), [], '删过的预置不再复活');
+  assert.equal(deleted.saves.length, 0, '没有变化不写盘');
+
+  // 没墓碑的照旧补（升级后首次启动：agentsSeen 为空 → 行为与今天一致）
+  const fresh = run([], [], { 'minimax-code': { kind: 'app' } });
+  assert.deepEqual(t101Plain(fresh.config.data.agents).map((a) => a.id), ['minimax-code'], '没墓碑的预置照旧补进来');
+  assert.equal(fresh.saves.length, 1, '有新增才写盘');
+
+  // 已合入过的预置记进 agentsSeen，下次删除才不再复活
+  assert.deepEqual(t101Plain(fresh.config.data.agentsSeen), ['minimax-code', 'pi'], '记录已合入的预置 id');
+  const again = run(fresh.config.data.agents, fresh.config.data.agentsSeen, { 'minimax-code': { kind: 'app' } });
+  assert.equal(again.saves.length, 0, '第二次启动不再改 agents');
+  assert.deepEqual(t101Plain(again.config.data.agentsSeen), ['minimax-code', 'pi'], 'agentsSeen 不重复累积');
+
+  // 已有条目 + 新增模型字段：照旧合并，不受墓碑影响
+  const merged = run([{ id: 'pi', name: 'Pi' }], ['minimax-code', 'pi'], { 'minimax-code': { kind: 'app' } }, { dirExists: true });
+  assert.equal(merged.config.data.agents.find((a) => a.id === 'pi').modelFile, 'C:/pi/settings.json', '已有条目补上模型字段');
+  assert.equal(merged.saves.length, 1, '模型字段变了要写盘');
+});
+
+test('first-run agents seeding records agentsSeen so later deletions stick', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('config.data.agents = AGENT_PRESETS.filter(');
+  const end = source.indexOf('  });', start);
+  assert.ok(start >= 0 && end > start, '首启播种段存在');
+  const slice = source.slice(start, end);
+
+  const saves = [];
+  const config = { data: {}, save: () => saves.push(1) };
+  const ctx = vm.createContext({
+    config,
+    AGENT_PRESETS: [{ id: 'cursor', name: 'Cursor' }, { id: 'pi', name: 'Pi' }],
+    launcher: { agentSpec: (p) => (p.id === 'cursor' ? { kind: 'app' } : { kind: 'url' }) },
+    fs: { existsSync: () => false },
+    updateTrayMenu: () => {},
+    pushData: () => {},
+  });
+  vm.runInContext(slice, ctx);
+  assert.deepEqual(t101Plain(config.data.agents).map((a) => a.id), ['cursor'], '首启只播种本机装了的预置');
+  assert.deepEqual(t101Plain(config.data.agentsSeen), ['cursor', 'pi'], '首启就记下全部预置 id，之后删除不再复活');
+  assert.equal(saves.length, 1, '首启播种要写盘');
+});
 test('T-111 cliPath 优先级：配置路径 > TEAM_PM_CLI > APPDATA 默认，相对路径忽略', (t) => {
   const projectStatus = require('../src/main/project-status');
   const previousEnv = process.env.TEAM_PM_CLI;

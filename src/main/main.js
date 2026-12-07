@@ -335,6 +335,14 @@ function updateScreenAreas() {
 }
 // 余额页与刷新都用启用源全集；quotaRoutes 只参与当前工具归属，不裁掉其它源。
 function enabledProviders() { return effectiveQuotaProviders(config.data.providers || []); }
+// 额度源绑定的本机工具被删掉后不再占额度行（与角色菜单同一个「已删除」信号）。
+// 纯 API/Key 源没有本机工具，永远不隐藏。
+function toolBoundProviderAlive(p) {
+  const tool = providerTool(p);
+  if (!tool) return true;
+  if (!AGENT_PRESETS.some((x) => x.id === tool)) return true;
+  return (config.data.agents || []).some((a) => a && a.id === tool);
+}
 // 已禁用 provider 的宿主/额度/通知不再渲染或弹出（state.json 里的旧快照也要挡）。
 function enabledProviderIdentity() {
   const ids = new Set();
@@ -807,7 +815,7 @@ function pushData() {
   const payload = {
     snapshots: Object.fromEntries(Object.entries(state.data.snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
-    usageRates, quotaProviderIds: sources.map((p) => p.id), quotaRoute,
+    usageRates, quotaProviderIds: sources.filter(toolBoundProviderAlive).map((p) => p.id), quotaRoute,
     portrait,
     giftClaims: (state.data.giftClaims || []).filter((c) => !c.claimed && !c.resolved && (!c.providerId || enabledIds.has(c.providerId))),
     snapAvailable: winsnap.available(), refreshing, launchLabel: (launcher.resolve(launchTarget, launchCfg()) || {}).label || null,
@@ -1401,8 +1409,9 @@ function currentHostName() {
 function rosterCharacters() {
   const ids = enabledProviderIdentity();
   const claudeEnabled = ids.has('relay') || ids.has('claude-oauth') || ids.has('claude');
-  return CHARACTERS.filter((character) => character.id !== 'claude' || claudeEnabled)
-    .map((character) => ({ character: character.id, label: character.name }));
+  return availableCharacters()
+    .filter((character) => character.id !== 'claude' || claudeEnabled)
+    .map((character) => ({ character: character.id, label: character.name || character.id }));
 }
 
 const HOST_TOOL = Object.freeze({
@@ -2364,7 +2373,16 @@ function availableCharacters() {
   const cfgKey = JSON.stringify(launchCfg());
   if (charCache && charCache.cfgKey === cfgKey && Date.now() - charCache.at < 30000) return charCache.list;
   const list = [
-    ...CHARACTERS.filter((c) => c.portraitOnly || launcher.menuAvailable(launcher.resolve(c.id, launchCfg()))),
+    ...CHARACTERS.filter((c) => {
+      if (!c.portraitOnly) return launcher.menuAvailable(launcher.resolve(c.id, launchCfg()));
+      // 只有立绘的角色（如 Qoder 娘）背后是一个工具预置：用户删了这个工具条目、或本机没装，就不占菜单；
+      // 纯立绘（mimo/hy/minimax/llama/mistral）没有对应工具，永远可选。
+      const preset = AGENT_PRESETS.find((p) => p.id === c.id);
+      if (!preset) return true;
+      if (!(config.data.agents || []).some((a) => a && a.id === c.id)) return false;
+      const spec = launcher.agentSpec(preset);
+      return !!(spec && spec.kind === 'app') || !!(preset.dir && fs.existsSync(preset.dir));
+    }),
     ...agents().filter((a) => !portraitOnly(a.id)),
   ];
   charCache = { cfgKey, at: Date.now(), list };
@@ -4392,6 +4410,8 @@ app.whenReady().then(() => {
   checkActivity();
   // 首次：只把本机装了的预设 agent 加进来
   launcher.discover([...agents(), ...AGENT_PRESETS]).then(() => {
+    // 探测刚跑完，30s 的角色/启动缓存要失效，否则本机刚装上的工具进不了菜单。
+    charCache = null; launchCache = null;
     // 自动导入必须在探测之后（要拿工具预设的安装结果）、在老配置补预设之前（避免同一条加两遍）。
     autoImportOnFirstRun(firstRun);
     if (config.data.agents) {
@@ -4401,26 +4421,37 @@ app.whenReady().then(() => {
       // 2) 没有可用会话目录、但有 process 的预置（如 MiniMax Code），只看本机能否确认装了 exe（agentSpec.kind === 'app'）。
       //    找不到的（url/cli/null）不补，避免给没装的工具塞死入口；已有同 id 条目一律不动。
       const MODEL_KEYS = ['modelFile', 'modelPath', 'modelCatalog'];
+      // 用户删过的预置不再复活：agentsSeen 记下已合入过的预置 id，删掉的条目不会被补回来。
+      const seen = Array.isArray(config.data.agentsSeen) ? config.data.agentsSeen : [];
       let changed = false;
       for (const preset of AGENT_PRESETS) {
+        const tombstoned = seen.includes(preset.id);
         const dirReady = !!(preset.dir && fs.existsSync(preset.dir));
         if (!dirReady) {
           if (!preset.process) continue;
           const spec = launcher.agentSpec(preset);
           if (!spec || spec.kind !== 'app') continue;
-          if (!config.data.agents.find((a) => a && a.id === preset.id)) { config.data.agents.push({ ...preset }); changed = true; }
+          if (!config.data.agents.find((a) => a && a.id === preset.id)) {
+            if (tombstoned) continue;
+            config.data.agents.push({ ...preset }); changed = true;
+          }
           continue;
         }
         const existing = config.data.agents.find((a) => a && a.id === preset.id);
-        if (!existing) { config.data.agents.push({ ...preset }); changed = true; continue; }
+        if (!existing) {
+          if (tombstoned) continue;
+          config.data.agents.push({ ...preset }); changed = true; continue;
+        }
         for (const key of MODEL_KEYS) {
           if (preset[key] !== undefined && JSON.stringify(existing[key]) !== JSON.stringify(preset[key])) { existing[key] = preset[key]; changed = true; }
         }
       }
+      config.data.agentsSeen = [...new Set([...seen, ...AGENT_PRESETS.map((p) => p.id)])];
       if (changed) { config.save(); updateTrayMenu(); pushData(); }
       return;
     }
     config.data.agents = AGENT_PRESETS.filter((a) => launcher.agentSpec(a).kind === 'app' || (a.dir && fs.existsSync(a.dir)));
+    config.data.agentsSeen = AGENT_PRESETS.map((p) => p.id);
     config.save(); updateTrayMenu(); pushData();
   });
   refreshAll({ force: true, reason: 'startup' });

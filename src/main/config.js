@@ -99,6 +99,7 @@ function defaultConfig() {
     },
     quips: { enabled: false, reuseQuotaKey: false, apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', intervalHours: 24, perCharacter: 25, keep: 80 },   // 用户主动启用后，使用自己的 DeepSeek Key 生成台词
     agents: null,               // null = 首次启动时按本机已装的 AGENT_PRESETS 自动填
+    agentsSeen: [],             // 合入过配置的工具预置 id；用户删过的内置预置不会在这里复活
     launch: {},                 // characterId -> { kind: app|store|wsl-cli|cli|url, label, target, match, distro, command, cwd }
     layout: { x: null, y: null, snapped: null },
     autostart: false,
