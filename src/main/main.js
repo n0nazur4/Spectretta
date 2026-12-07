@@ -210,6 +210,7 @@ const CHARACTERS = [
   { id: 'minimax', name: 'MiniMax 娘 · 稀宇科技', keys: ['minimax'], colors: ['#733650', '#9c5775', '#ba849c'], portraitOnly: true },
   { id: 'llama', name: '羊驼娘 · Llama', keys: ['llama'], colors: ['#51406f', '#7a659a', '#9989ae'], portraitOnly: true },
   { id: 'mistral', name: '法棍猫娘 · Mistral', keys: ['mistral'], colors: ['#792b36', '#a64d52', '#ba7f75'], portraitOnly: true },
+  { id: 'qoder', name: 'Qoder 娘 · Qoder', keys: ['qoder'], colors: ['#5b3a8c', '#8465b8', '#a894cf'], portraitOnly: true },
   { id: 'seed', name: '豆包（经典）', keys: ['doubao', 'seed', 'volc'], colors: ['#4a3732', '#795c52', '#a18a7d'] },
 ];
 function agents() { return (config.data.agents || []).filter((a) => a && a.id && !CHARACTERS.some((c) => c.id === a.id && !c.portraitOnly)); }

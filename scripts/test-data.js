@@ -8238,3 +8238,62 @@ test('MiniMax handoff lists visible sessions only and parses minimax refs', (t) 
   assert.equal(rs.messages[0].role, 'user');
   assert.equal(rs.messages[0].text, '你好');
 });
+
+/* ---------- T-139 Qoder 娘立绘接入 ---------- */
+
+test('T-139 Qoder 娘登记为 portraitOnly 角色，qoder 预置借用其立绘', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('const CHARACTERS = [');
+  assert.ok(start >= 0, 'CHARACTERS 表缺失');
+  const end = source.indexOf('function agentLaunch(', start);
+  assert.ok(end > start, 'CHARACTERS 表末尾缺失');
+  // 直接执行源码里的 CHARACTERS/agents/portraitOnly/allCharacters，登记表即真相源。
+  const ctx = vm.createContext({ config: { data: { agents: [] } } });
+  vm.runInContext(source.slice(start, end), ctx);
+
+  const qoder = vm.runInContext("CHARACTERS.find((c) => c.id === 'qoder')", ctx);
+  assert.ok(qoder, 'CHARACTERS 应包含 qoder');
+  assert.equal(qoder.name, 'Qoder 娘 · Qoder');
+  assert.equal(qoder.portraitOnly, true, 'qoder 是只有立绘的角色');
+  assert.deepEqual(Array.from(qoder.keys), ['qoder']);
+  assert.equal(vm.runInContext("portraitOnly('qoder')", ctx), true);
+
+  const inAll = vm.runInContext("allCharacters().filter((c) => c.id === 'qoder')", ctx);
+  assert.equal(inAll.length, 1, 'allCharacters() 里 qoder 只出现一次，不与 agent 重复');
+  assert.equal(inAll[0].portraitOnly, true);
+
+  const preset = require('../src/main/config').AGENT_PRESETS.find((a) => a.id === 'qoder');
+  assert.ok(preset, '预置里仍有 qoder');
+  assert.equal(preset.look, 'qoder', 'qoder 预置借用 Qoder 娘立绘，不再回落千问娘');
+});
+
+test('T-139 Qoder 立绘与 128/256/512 分档产物在册', () => {
+  const assets = path.join(__dirname, '..', 'assets', 'characters');
+  const tiersDir = path.join(assets, 'tiers');
+  for (const name of ['qoder.png', 'qoder-rest.png']) {
+    const file = path.join(assets, name);
+    assert.ok(fs.existsSync(file), name + ' 入库');
+    const buf = fs.readFileSync(file);
+    assert.equal(buf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', name + ' 是 PNG');
+    assert.equal(buf.readUInt32BE(16), 1024, name + ' 宽 1024');
+    assert.equal(buf.readUInt32BE(20), 1024, name + ' 高 1024');
+    assert.equal(buf[25], 6, name + ' 带 alpha 通道（RGBA，白底已切）');
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(tiersDir, 'manifest.json'), 'utf8'));
+  for (const name of ['qoder.png', 'qoder-rest.png']) {
+    const entry = manifest[name];
+    assert.ok(entry, name + ' 在 tiers manifest 里');
+    assert.equal(entry.srcBytes, fs.statSync(path.join(assets, name)).size, name + ' 源字节数与 manifest 一致');
+    for (const size of [128, 256, 512]) {
+      const tier = entry.tiers[String(size)];
+      assert.ok(tier, name + ' 缺 @' + size + ' 分档');
+      assert.equal(tier.file, name.slice(0, -4) + '@' + size + '.webp');
+      assert.equal(tier.w, size);
+      assert.equal(tier.h, size);
+      const file = path.join(tiersDir, tier.file);
+      assert.ok(fs.existsSync(file), tier.file + ' 存在');
+      assert.equal(fs.statSync(file).size, tier.bytes, tier.file + ' 字节数与 manifest 一致');
+    }
+  }
+});
