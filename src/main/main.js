@@ -1096,9 +1096,10 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
           for (const ev of r.events) pushNotification(ev, p.id);
           state.data.announcements[p.id] = r.ids;
         }
-        // 保留最近一次成功数据；失败时沿用（标记 stale）
+        // 保留最近一次成功数据；失败时沿用（标记 stale）。
+        // provider 自己按数据时间判定的 stale（Qoder 日志快照可能停在几小时前）要原样保留。
         s.todayUsage = state.data.ledgers[p.id] ? state.data.ledgers[p.id].todayUsage : null;
-        state.data.snapshots[p.id] = { ...s, models: undefined, announcements: (s.announcements || []).slice(0, 5), stale: false };
+        state.data.snapshots[p.id] = { ...s, models: undefined, announcements: (s.announcements || []).slice(0, 5), stale: s.stale === true };
       } else {
         if (!s.unconfigured) {
           failedCount++;

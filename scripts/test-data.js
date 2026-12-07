@@ -8404,3 +8404,176 @@ test('T-139 Qoder 立绘与 128/256/512 分档产物在册', () => {
   }
 
 });
+
+/* ---------- T-145 Qoder 额度接入（日志快照） ---------- */
+
+// 只构造日志行，不读本机真实 Qoder 日志；每条 = 时间戳 + 模块 + [AccountUsage] 摘要 JSON。
+const qoderLogLine = (at, summary, { status = 200, displayMode = 'qoder' } = {}) => {
+  const payload = {
+    operation: 'account.getQuotaUsage', method: 'GET', path: '/sash/api/v2/me/usage',
+    region: 'cn', status, displayMode, hasQoderUsage: displayMode === 'qoder',
+  };
+  if (displayMode === 'qoder') payload.qoderUsage = summary;
+  return `[${new Date(at).toISOString()}] [INFO] [main] [Auth] [AccountUsage] 用量响应摘要 ${JSON.stringify(payload)}`;
+};
+const qoderRun = (root, name, lines) => {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'main.log');
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  return file;
+};
+
+test('T-145 Qoder 额度快照读最新 run 的最后一条摘要并映射套餐窗口', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-quota-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const now = Date.now();
+  const expiresAt = now + 20 * 86400e3;
+  // 旧 run 是未登录/无套餐的 0/0 占位值：目录更旧，不能被当成当前额度。
+  const oldFile = qoderRun(logs, '20261206-010000.000-1-aaaaaaaa', [
+    qoderLogLine(now - 36 * 3600e3, { userQuota: { total: 0, used: 0, remaining: 0, percentage: 1 }, isQuotaExceeded: true }),
+  ]);
+  fs.utimesSync(oldFile, new Date(now - 36 * 3600e3), new Date(now - 36 * 3600e3));
+  const at = now - 60e3;
+  qoderRun(logs, '20261207-040009.651-23660-66caec38', [
+    qoderLogLine(now - 120e3, { userQuota: { total: 2000, used: 1500, remaining: 500, percentage: 0.75 }, addOnQuota: 'missing', expiresAt }),
+    qoderLogLine(at, {
+      userType: 'invalid', usageType: 'credits', expiresAt, totalUsagePercentage: 0.67,
+      isQuotaExceeded: false, isPlanQuotaProrated: false,
+      userQuota: { total: 2000, used: 1983, remaining: 17, percentage: 0.99, cap: 'missing', available: 'missing', unit: 'credits' },
+      addOnQuota: { total: 100, used: 100, remaining: 0, percentage: 1, cap: 'missing', available: 'missing', unit: 'credits' },
+      orgResourcePackage: 'missing', dedicatedResourcePackageCount: 1,
+      dedicatedResourcePackages: [{ total: 1000, used: 0, remaining: 1000, percentage: 0, cap: 'missing', available: true, unit: 'credits' }],
+    }),
+  ]);
+
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.kind, 'window');
+  assert.equal(s.source, 'local');
+  assert.equal(s.at, at, 'at 用日志行内时间戳，不用文件 mtime');
+  assert.equal(s.stale, false);
+  assert.equal(s.windows.length, 1, '加量包/专属包不进 windows，避免被当成套餐额度用尽');
+  const w = s.windows[0];
+  assert.equal(w.key, 'primary');
+  assert.equal(w.label, '套餐积分');
+  assert.equal(w.usedPercent, 99);
+  assert.equal(w.total, 2000);
+  assert.equal(w.used, 1983);
+  assert.equal(w.remaining, 17);
+  assert.equal(w.unit, 'credits');
+  assert.equal(w.resetsAt, Math.round(expiresAt / 1000), 'resetsAt 用 expiresAt/1000');
+  assert.equal(w.resetsAtLabel, '到期', '套餐到期不是积分重置');
+  assert.ok(Math.abs(s.fraction - 1017 / 3100) < 1e-9, 'fraction 按总池（套餐+加量+专属）计算');
+  const text = s.lines.join('\n');
+  assert.match(text, /套餐积分 1983\/2000 · 剩 17/);
+  assert.match(text, /加量包 100\/100 · 剩 0/);
+  assert.match(text, /专属包 1 个 · 剩 1000/);
+  assert.match(text, /套餐到期 \d{4}-\d{2}-\d{2}（非重置）/);
+  assert.equal(s.extra.isQuotaExceeded, false);
+  assert.equal(s.extra.totalUsagePercentage, 0.67);
+});
+
+test('T-145 Qoder 快照缺字段时容错：字符串 missing 当无值，剩余比例可反推', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-miss-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-quota-miss-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  qoderRun(logs, 'run-1', [qoderLogLine(Date.now() - 5 * 60e3, {
+    userQuota: { total: 400, used: 100, remaining: 300, cap: 'missing', available: 'missing' },
+    addOnQuota: 'missing', orgResourcePackage: 'missing',
+  })]);
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  const w = s.windows[0];
+  assert.equal(w.usedPercent, 25, '没有 percentage 时用 used/total 反推');
+  assert.equal(w.resetsAt, null, '缺 expiresAt 时不给假的到期时间');
+  assert.equal(w.unit, 'credits');
+  assert.equal(s.fraction, 0.75);
+  const text = s.lines.join('\n');
+  assert.doesNotMatch(text, /加量包/);
+  assert.doesNotMatch(text, /套餐到期/);
+});
+
+test('T-145 Qoder 快照超过 30 分钟标 stale，用尽时 100% 且 fraction=0', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-stale-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-quota-stale-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  qoderRun(logs, 'run-1', [qoderLogLine(Date.now() - 2 * 3600e3, {
+    userQuota: { total: 2000, used: 2000, remaining: 0, percentage: 1 },
+    isQuotaExceeded: true, expiresAt: Date.now() + 86400e3,
+  })]);
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.stale, true);
+  assert.equal(s.windows[0].usedPercent, 100);
+  assert.equal(s.fraction, 0);
+  assert.match(s.lines.join('\n'), /套餐积分已用尽/);
+});
+
+test('T-145 Qoder 摘要被后续日志挤出 256KB 尾部时仍能回看', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-far-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-quota-far-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const logs = path.join(dir, 'logs');
+  const at = Date.now() - 10 * 60e3;
+  const summaryLine = qoderLogLine(at, { userQuota: { total: 1000, used: 420, remaining: 580, percentage: 0.42 } });
+  // 真实日志在额度摘要后还会写大量普通行；摘要不能因为不在最后 256KB 就读不到。
+  const filler = Array.from({ length: 4000 }, (_, i) => `[${new Date(at + i).toISOString()}] [INFO] [main] [Misc] filler ${'x'.repeat(80)} ${i}`).join('\n');
+  qoderRun(logs, 'run-1', [summaryLine, filler]);
+  const qoder = require('../src/main/providers/qoder');
+  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  assert.equal(s.ok, true, s.error);
+  assert.equal(s.at, at);
+  assert.equal(s.windows[0].usedPercent, 42);
+});
+
+test('T-145 Qoder 无日志/企业模式时 ok:false 且不抛错', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-none-'));
+  t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-quota-none-'))); fs.rmSync(dir, { recursive: true, force: true }); });
+  const qoder = require('../src/main/providers/qoder');
+  const emptyLogs = path.join(dir, 'empty-logs');
+  fs.mkdirSync(emptyLogs, { recursive: true });
+  const empty = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: emptyLogs });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.windows.length, 0);
+  assert.match(empty.error, /Qoder 日志/);
+  const missing = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: path.join(dir, 'nope') });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /Qoder 日志/);
+
+  // 企业模式更新后不能回退到更早的个人额度。
+  const enterpriseLogs = path.join(dir, 'enterprise-logs');
+  qoderRun(enterpriseLogs, 'run-1', [
+    qoderLogLine(Date.now() - 120e3, { userQuota: { total: 2000, used: 1, remaining: 1999, percentage: 0.01 } }),
+    qoderLogLine(Date.now() - 60e3, undefined, { displayMode: 'enterprise' }),
+  ]);
+  const enterprise = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: enterpriseLogs });
+  assert.equal(enterprise.ok, false);
+  assert.match(enterprise.error, /企业/);
+});
+
+test('T-145 Qoder provider 注册与额度路由命中唯一启用源', (t) => {
+  const providers = require('../src/main/providers');
+  assert.equal(providers.TYPE_META.qoder.label, 'Qoder（本地额度快照）');
+  assert.equal(providers.TYPE_META.qoder.kind, 'window');
+  assert.equal(providers.TYPE_META.qoder.family, 'harness');
+  assert.deepEqual(Array.from(providers.TYPE_META.qoder.fields), ['logDir', 'warnPercent']);
+  assert.ok(providers.impls.qoder, 'impls.qoder 已注册');
+  const def = require('../src/main/config').defaultConfig().providers.find((p) => p.id === 'qoder');
+  assert.ok(def, '默认配置带 qoder 源');
+  assert.equal(def.type, 'qoder');
+  assert.equal(def.enabled, true);
+  assert.equal(def.character, 'qoder');
+
+  const { detectQuotaRoutes, providerTool } = require('../src/main/quota-route');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-route-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const route = (list) => detectQuotaRoutes({ providers: list }, { home, env: {} }).qoder;
+  assert.deepEqual(route([{ id: 'qoder', type: 'qoder', enabled: true }]), { mode: 'matched', id: 'qoder' });
+  assert.deepEqual(route([{ id: 'qoder', type: 'qoder', enabled: false }]), { mode: 'unmatched' });
+  assert.deepEqual(route([{ id: 'a', type: 'qoder', enabled: true }, { id: 'b', type: 'qoder', enabled: true }]), { mode: 'manual' });
+  assert.equal(providerTool({ type: 'qoder' }), 'qoder');
+});

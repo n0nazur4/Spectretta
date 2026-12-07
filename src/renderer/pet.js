@@ -489,7 +489,7 @@
           const left = w.resetsAt ? fmtLeft(w.resetsAt - Date.now() / 1000) : '';
           const warn = w.usedPercent >= (Number(p.warnPercent) || 90);
           const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()}` : '';
-          const sub = statusText || [rem ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后重置` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
+          const sub = statusText || [rem ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后${w.resetsAtLabel || '重置'}` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
           out.push({ pid: p.id, lines: [{ t: `${plain} ${w.label}`, s: 'A' }, { t: rem || `已用 ${Math.round(w.usedPercent)}%`, s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
         }
       }

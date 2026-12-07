@@ -8,7 +8,8 @@ const { defaultConfig } = require('../src/main/config');
 const { filesForRelease, scanRelease } = require('./release-files');
 test('fresh installs require explicit provider and paid quip opt-in', () => {
   const config = defaultConfig();
-  assert.ok(config.providers.every(p => !p.enabled && !p.apiKey && !p.accessToken));
+  // Qoder 是本地只读日志源：不需要 Key/令牌、不联网，默认启用不涉及代用户开通付费服务。
+  assert.ok(config.providers.every(p => !p.apiKey && !p.accessToken && (!p.enabled || p.type === 'qoder')));
   assert.equal(config.quips.enabled, false);
   assert.equal(config.quips.apiKey, '');
 });

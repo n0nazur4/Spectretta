@@ -127,6 +127,7 @@
     announcements: { label: '抓取公告', type: 'checkbox' },
     dbPath: { label: 'Cursor 数据文件', type: 'text', wide: true, placeholder: '留空用默认位置' },
     agentDir: { label: 'Kimi 数据目录', type: 'text', wide: true, placeholder: '留空用默认位置' },
+    logDir: { label: 'Qoder 日志目录', type: 'text', wide: true, placeholder: '留空用 %APPDATA%\\com.qodercn.app.stable\\logs' },
     cookie: { label: 'Cookie（可选）', type: 'password', wide: true, hint: '读不到本机登录时才需要填' },
     balancePath: { label: '余额字段', type: 'text', placeholder: 'data.balance' },
     usedPath: { label: '已用字段', type: 'text', placeholder: 'data.used' },

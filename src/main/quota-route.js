@@ -6,7 +6,7 @@ const path = require('node:path');
 const hostModel = require('./host-model');
 
 const SWITCH_ORIGIN = 'https://aicoding.2233.ai';
-const NATIVE_TYPES = { claude: 'claude-oauth', codex: 'codex', gemini: 'gemini', zcode: 'zhipu' };
+const NATIVE_TYPES = { claude: 'claude-oauth', codex: 'codex', gemini: 'gemini', zcode: 'zhipu', qoder: 'qoder' };
 const RELAY_TYPES = ['newapi', 'openai', 'custom', 'gemini'];
 // ZCode 客户端把 ZCODE_BASE_URL 固定写成应用地址，不是当前模型的 API 端点；
 // 这些域名只用于解释「不是中转站」，额度源要按实际模型/计划挑。
@@ -127,6 +127,15 @@ function readGemini(activity, providers, home, env) {
   if (!baseUrl) return MANUAL;
   if (urlFor(baseUrl)?.origin === 'https://generativelanguage.googleapis.com') return OFFICIAL;
   return { baseUrl, key };
+}
+
+// Qoder 没有可读的账号配置，额度源就是启用的 type:'qoder'（默认 id 'qoder'）。
+// 多个同时启用时不猜，交回手动；当前工具 qoder 就不会误挂别人的额度。
+function readQoder(providers) {
+  const list = (Array.isArray(providers) ? providers : [])
+    .filter((provider) => provider && provider.enabled && provider.type === 'qoder');
+  if (list.length === 1) return { mode: 'matched', id: list[0].id };
+  return list.length ? MANUAL : UNMATCHED;
 }
 
 function field(data, selector) {
@@ -344,6 +353,7 @@ function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zco
     zcode: zcodeRoute(home, env, zcodeModel),
     opencode: readOpenCode(home, env),
     pi: readPi(home, env),
+    qoder: readQoder(providers),
     ...adapters,
   };
   return Object.fromEntries(Object.entries(routes).map(([tool, route]) => [tool, matchRoute(route, providers, home)]));
@@ -388,4 +398,4 @@ function pruneDisabledState(state, activeIds) {
   return changed;
 }
 
-module.exports = { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, zcodeVendor };
+module.exports = { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, readQoder, zcodeVendor };

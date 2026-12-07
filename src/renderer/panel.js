@@ -1768,7 +1768,7 @@
         for (let i = 0; i < windows.length; i++) {
           const w = windows[i];
           const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()} · ` : '';
-          const reset = w.resetsAt ? `${fmtLeft(w.resetsAt - nowSec)}后重置` : '';
+          const reset = w.resetsAt ? `${fmtLeft(w.resetsAt - nowSec)}后${w.resetsAtLabel || '重置'}` : '';
           const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : ''].filter(Boolean).join(' · ');
           const hot = w.usedPercent >= (Number(p.warnPercent) || 90);
           const percent = geminiOfficial ? `剩 ${Math.round(100 - w.usedPercent)}%` : `${Math.round(w.usedPercent)}%`;
