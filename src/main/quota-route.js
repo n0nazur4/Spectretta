@@ -386,7 +386,8 @@ function pruneDisabledState(state, activeIds) {
   // 跨 vm realm 的 Set 不能靠 instanceof 判断，直接按可迭代对象重建。
   const ids = new Set(activeIds && typeof activeIds[Symbol.iterator] === 'function' ? activeIds : []);
   let changed = false;
-  for (const bucket of ['snapshots', 'models', 'announcements', 'ledgers', 'maxBalanceSeen']) {
+  // T-185：活跃度记录也按源 id 存，删源/改源时一并清掉。
+  for (const bucket of ['snapshots', 'models', 'announcements', 'ledgers', 'maxBalanceSeen', 'lastUsedAt']) {
     const map = state[bucket];
     if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
     for (const id of Object.keys(map)) {

@@ -348,10 +348,21 @@ const IDLE_HIDE_MS = 7 * 24 * 3600 * 1000;
 // 只有本机工具型源才有「工具用过没有」这个信号；中转站/纯 API 源被 providerTool 映射成 claude，
 // 那是路由归类不是工具 id，所以它们只按数据变化判定。
 const NATIVE_TOOL_BY_TYPE = { 'claude-oauth': 'claude', codex: 'codex', gemini: 'gemini', 'zhipu': 'zcode', qoder: 'qoder' };
+// gemini 类型同时覆盖官方 OAuth 与中转站/api-key 直连：官方 OAuth 的额度记在本机 Gemini CLI 账号上，
+// 中转/api-key 的额度记在中转站或 Key 上——本机 CLI 停用不代表它没在用，所以后者不看工具信号。
+// 判据：快照的 source 说明这次读到的是哪条路（oauth=官方，relay/api-key=别的）；读不出来时看配置的 auth。
+// 仍判不出官方 OAuth 就当不是：宁可少隐藏，也不把在用的中转站误隐藏。
+function geminiOfficialOAuth(p, snap) {
+  const source = snap && snap.source;
+  if (source === 'relay' || source === 'api-key') return false;
+  if (source === 'oauth') return true;
+  if (p.auth === 'oauth') return true;
+  return false;
+}
 // 数据有没有变：余额、累计用量、各窗口已用比例与重置时间。
 function quotaSignature(s) {
   if (!s) return '';
-  const wins = (s.windows || []).map((w) => `${w.key || ''}:${w.usedPercent}:${w.resetsAt ?? ''}`).join(',');
+  const wins = (Array.isArray(s.windows) ? s.windows : []).map((w) => `${w.key || ''}:${w.usedPercent}:${w.resetsAt ?? ''}`).join(',');
   return `${s.balance ?? ''}|${s.usedTotal ?? ''}|${wins}`;
 }
 // 记「最近一次数据有变化」的时间；第一次见到用数据自身的时间播种（本地源数据旧就立刻不活跃）。
@@ -370,17 +381,23 @@ function noteToolActivity(details) {
   }
   if (dirty) state.saveSoon();
 }
+// 本机工具信号只给真正绑本机工具的源：gemini 只有官方 OAuth 才算（见 geminiOfficialOAuth）。
+function idleNativeTool(p, snap) {
+  if (p.type === 'gemini') return geminiOfficialOAuth(p, snap) ? 'gemini' : null;
+  return NATIVE_TOOL_BY_TYPE[p.type] || null;
+}
 // 长期不活跃 = 数据超过 7 天没变，或本机工具超过 7 天没用过。
 // 报错（含 stale）、未配置、额度用尽的源永不隐藏；没有时间信息的源也不隐藏（无法证明它不活跃）。
 function idleProvider(p, snap) {
   const s = snap || state.data.snapshots[p.id];
   if (!s || !s.ok || s.error || s.stale || s.unconfigured) return false;
-  if ((s.windows || []).some((w) => Number(w.usedPercent) >= 99.5 || (w.remaining !== null && w.remaining !== undefined && Number(w.remaining) <= 0))) return false;
+  const windows = Array.isArray(s.windows) ? s.windows : [];
+  if (windows.some((w) => Number(w.usedPercent) >= 99.5 || (w.remaining !== null && w.remaining !== undefined && Number(w.remaining) <= 0))) return false;
   if (s.balance !== null && s.balance !== undefined && Number(s.balance) <= 0) return false;
   const usedAt = (state.data.lastUsedAt || {})[p.id] || s.at || 0;
   if (!usedAt) return false;
   if (Date.now() - usedAt > IDLE_HIDE_MS) return true;
-  const tool = NATIVE_TOOL_BY_TYPE[p.type];
+  const tool = idleNativeTool(p, s);
   if (tool) {
     const at = (state.data.toolLastActiveAt || {})[tool];
     if (at && Date.now() - at > IDLE_HIDE_MS) return true;
@@ -393,10 +410,31 @@ function enabledProviderIdentity() {
   for (const provider of enabledProviders()) { if (provider.id) ids.add(provider.id); if (provider.type) ids.add(provider.type); }
   return ids;
 }
+// T-185：长期不活跃被隐藏的源（推送层口径）：面板不显示，赠送提醒也不弹。
+function hiddenQuotaProviderIds() {
+  const ids = new Set();
+  for (const provider of enabledProviders()) if (idleProvider(provider)) ids.add(provider.id);
+  return ids;
+}
 function filterDisabledHosts(radar) {
   return charrail.filterEnabledHosts(radar, enabledProviderIdentity());
 }
 
+// T-185：删源时清掉它占用的本机工具活动记录（还有别的源在用这个工具就留着）。
+// 工具键和隐藏判定同一套映射（NATIVE_TOOL_BY_TYPE），中转站/纯 API 源不算本机工具。
+function pruneToolActivity(removedTypes) {
+  const map = state.data.toolLastActiveAt;
+  if (!map || typeof map !== 'object' || !removedTypes || !removedTypes.size) return false;
+  const used = new Set(enabledProviders().map((provider) => NATIVE_TOOL_BY_TYPE[provider.type]).filter(Boolean));
+  let changed = false;
+  for (const type of removedTypes) {
+    const key = NATIVE_TOOL_BY_TYPE[type];
+    if (!key || used.has(key)) continue;
+    delete map[key];
+    changed = true;
+  }
+  return changed;
+}
 // 停用 provider 的旧快照/模型/账本一律清掉（Gemini 停用后就不再出现旧中转站文案）。
 function pruneDisabledProviderState() {
   const active = new Set(enabledProviders().map((provider) => provider.id));
@@ -409,15 +447,20 @@ function resetChangedQuotaSources(previousProviders) {
   const current = new Map(enabledProviders().map((provider) => [provider.id, quotaSourceIdentity(provider)]));
   const retained = new Set(current.keys());
   let changed = current.size !== previousProviders.length;
+  // T-185：源被删掉/停用时记下它的类型，清掉对应的工具活动记录。
+  const removedTypes = new Set();
   for (const previous of previousProviders) {
     if (current.get(previous.id) === quotaSourceIdentity(previous)) continue;
     changed = true;
     retained.delete(previous.id);
     portraitQuotaChecks.delete(previous.id);
     usageRate.sample(previous, null);
+    if (!current.has(previous.id)) removedTypes.add(previous.type);
   }
   if (!changed) return;
+  // T-185：retained 里没有改源/删掉的源，pruneDisabledState 连它的 lastUsedAt 一起清掉。
   if (pruneDisabledState(state.data, retained)) state.saveSoon();
+  if (pruneToolActivity(removedTypes)) state.saveSoon();
   quotaRouteRevision++;
 }
 
@@ -857,7 +900,8 @@ function pushData() {
   const enabledIds = new Set(sources.map((source) => source.id));
   // 额度行只认工具还活着的源；赠送提示跟着同一口径，避免面板上出现没有对应行的提示。
   // T-184：长期不活跃的源在推送层隐藏（不改 enabled），数值一变自动恢复显示。
-  const hiddenProviderIds = sources.filter((p) => idleProvider(p)).map((p) => p.id);
+  // T-185：只数真正因不活跃而隐藏的源（工具已删的源本来就不占额度行，不重复计）。
+  const hiddenProviderIds = sources.filter((p) => toolBoundProviderAlive(p) && idleProvider(p)).map((p) => p.id);
   const quotaIds = sources.filter((p) => toolBoundProviderAlive(p) && !idleProvider(p)).map((p) => p.id);
   const visibleNotifications = state.data.notifications.filter((n) => !n.providerId || enabledIds.has(n.providerId));
   const payload = {
@@ -1086,7 +1130,11 @@ function pushNotification(ev, providerId) {
 function upsertGiftClaim(p, claim, notif) { return gifts.upsertGiftClaim(state.data.giftClaims || (state.data.giftClaims = []), p, claim, notif ? notif.id : null); }
 function checkGiftReminders() {
   const enabledIds = enabledProviderIdentity();
-  const list = (state.data.giftClaims || []).filter((claim) => !claim.providerId || enabledIds.has(claim.providerId));
+  const all = (state.data.giftClaims || []).filter((claim) => !claim.providerId || enabledIds.has(claim.providerId));
+  if (!all.length) return;
+  // T-185：隐藏中的源不弹赠送提醒（与面板同一口径），登记留着，源恢复后继续提醒。
+  const hidden = hiddenQuotaProviderIds();
+  const list = all.filter((claim) => !claim.providerId || !hidden.has(claim.providerId));
   if (!list.length) return;
   const nc = config.data.notify;
   const r = gifts.collectGiftReminders(list, { snapshots: state.data.snapshots, providerById, notify: nc, quiet: notifyEngine.inQuietHours(nc.quietHours) });
@@ -1095,9 +1143,9 @@ function checkGiftReminders() {
   // 额度类后台提醒只进托盘/消息中心，不弹桌宠气泡。
   for (const n of r.notices) { sendSettings('notification', n); }
   updateTrayMenu();
-  const pruned = gifts.pruneGiftClaims(list);
-  if (pruned.length !== list.length) state.data.giftClaims = pruned;
-  if (r.dirty || pruned.length !== list.length) { state.saveSoon(); updateTrayMenu(); pushData(); }
+  const pruned = gifts.pruneGiftClaims(all);
+  if (pruned.length !== all.length) state.data.giftClaims = pruned;
+  if (r.dirty || pruned.length !== all.length) { state.saveSoon(); updateTrayMenu(); pushData(); }
 }
 
 // ---------- 刷新 ----------
@@ -1141,18 +1189,20 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
         }
         // T-184：数据变了才算「用过」；隐藏期间不推该源的通知。
         noteQuotaActivity(p, s, prev, now);
-        const events = idleProvider(p, s) ? [] : notifyEngine.diffSnapshots(prev, s, p, config.data.notify);
+        // T-185：隐藏中的源连模型/公告提醒也不弹（数据照旧更新，恢复后不补发旧消息）。
+        const hidden = idleProvider(p, s);
+        const events = hidden ? [] : notifyEngine.diffSnapshots(prev, s, p, config.data.notify);
         for (const ev of events) {
           const n = pushNotification(ev, p.id);
           if (ev.claim && n) { n.claimKey = ev.claim.key; if (upsertGiftClaim(p, ev.claim, n) === 'exists') n.read = true; }
         }
         if (Array.isArray(s.models)) {
-          for (const ev of notifyEngine.diffModels(state.data.models[p.id], s.models, p, config.data.notify)) pushNotification(ev, p.id);
+          if (!hidden) for (const ev of notifyEngine.diffModels(state.data.models[p.id], s.models, p, config.data.notify)) pushNotification(ev, p.id);
           state.data.models[p.id] = s.models;
         }
         if (Array.isArray(s.announcements)) {
           const r = notifyEngine.diffAnnouncements(state.data.announcements[p.id], s.announcements, p, config.data.notify);
-          for (const ev of r.events) pushNotification(ev, p.id);
+          if (!hidden) for (const ev of r.events) pushNotification(ev, p.id);
           state.data.announcements[p.id] = r.ids;
         }
         // 保留最近一次成功数据；失败时沿用（标记 stale）。
