@@ -20,6 +20,14 @@ const capabilityStubs = (enabled) => ({
 const { isRelay, relayMetric } = require('../src/shared/usage');
 const harnessKind = require('../src/shared/harness-kind');
 
+// T-141：activity.detect 收不到 qoder agent 时会兜底扫真实 ~/.qoder-cn/projects，
+// 宿主正在用的 Qoder 会话会混进 det，测试结果随本机状态漂移。
+// 凡是在测试里调 detect 的地方都传入一个临时空 projects 目录覆盖预置目录。
+const isolatedQoder = (projects) => {
+  fs.mkdirSync(projects, { recursive: true });
+  return { id: 'qoder', dir: projects };
+};
+
 test('project panel reads a selected workspace through the trusted CLI', async (t) => {
   const { readProjectStatus } = require('../src/main/project-status');
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-project-'));
@@ -4184,7 +4192,7 @@ test('Kimi desktop windows and kimi-agent writes both map to the kimi character'
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-kimi-act-'));
   try {
     fs.writeFileSync(path.join(dir, 'file-edit-journal.json'), '{"version":1,"turns":[]}');
-    const a = activity.detect({ kimiDir: dir, codexDir: '', geminiDir: '', qwenDir: '' }, [], []);
+    const a = activity.detect({ kimiDir: dir, codexDir: '', geminiDir: '', qwenDir: '' }, [], [isolatedQoder(path.join(dir, 'qoder-projects'))]);
     assert.equal(a.details.kimi > 0, true);
     assert.equal(a.active, 'kimi');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -8141,10 +8149,10 @@ test('MiniMax activity reads the newest sqlite message time and stays silent whe
   db.prepare('insert into local_runtime_message_rows (id, session_id, role, created_at_ms, data_json) values (?, ?, ?, ?, ?)').run(2, 's1', 'assistant', at + 4000, '{"msg_content":"done"}');
   db.close();
   // 用 agent 的 sessionDb 覆盖默认路径，读到最新消息时间
-  const r = activity.detect({}, [], [{ id: 'minimax-code', sessionDb: dbPath }]);
+  const r = activity.detect({}, [], [{ id: 'minimax-code', sessionDb: dbPath }, isolatedQoder(path.join(dir, 'qoder-projects'))]);
   assert.equal(r.details['minimax-code'], at);
   // 库缺失：不出现在 det 且不抛错
-  const r2 = activity.detect({}, [], [{ id: 'minimax-code', sessionDb: path.join(dir, 'nope.sqlite') }]);
+  const r2 = activity.detect({}, [], [{ id: 'minimax-code', sessionDb: path.join(dir, 'nope.sqlite') }, isolatedQoder(path.join(dir, 'qoder-projects'))]);
   assert.equal('minimax-code' in r2.details, false);
 });
 
@@ -8160,7 +8168,7 @@ test('MiniMax activity ignores assistant-only messages and does not fall back to
   db.prepare('insert into local_runtime_message_rows (id, session_id, role, created_at_ms, data_json) values (?, ?, ?, ?, ?)').run(1, 's1', 'assistant', Date.now() - 2000, '{"msg_content":"background"}');
   db.prepare('insert into local_runtime_sessions (session_id, updated_at_ms) values (?, ?)').run('s1', Date.now() - 1000);
   db.close();
-  const r = activity.detect({}, [], [{ id: 'minimax-code', sessionDb: dbPath }]);
+  const r = activity.detect({}, [], [{ id: 'minimax-code', sessionDb: dbPath }, isolatedQoder(path.join(dir, 'qoder-projects'))]);
   assert.equal('minimax-code' in r.details, false, '只有 assistant 消息不算人活跃');
 });
 
