@@ -425,6 +425,19 @@
     renderProviderStatus();
     providersReady = true;
   }
+  // T-184：主进程下发的「已隐藏额度源」数量（只读展示，不改配置）。
+  function renderHiddenProviders() {
+    const n = ((data && data.hiddenProviderIds) || []).length;
+    let hint = document.getElementById('providers-hidden');
+    if (!hint) {
+      hint = document.createElement('p');
+      hint.id = 'providers-hidden';
+      hint.className = 'hint';
+      $('#providers').before(hint);
+    }
+    hint.textContent = n ? `已自动隐藏 ${n} 个长期不活跃的额度源，重新活跃后会自动恢复` : '';
+    hint.classList.toggle('hidden', !n);
+  }
   function renderProviderStatus() {
     if (!cfg) return;
     document.querySelectorAll('.prov').forEach((card) => {
@@ -1070,7 +1083,7 @@
     window.PetOnboarding.mount({ cfg, meta, reopen: !!reopen, ...guideHooks });
   }
   $('#restart-guide').addEventListener('click', () => openGuide(true));
-  window.pet.on('data', (d) => { data = d; applyTheme(d); renderProviderStatus(); renderNotifications(); });
+  window.pet.on('data', (d) => { data = d; applyTheme(d); renderProviderStatus(); renderHiddenProviders(); renderNotifications(); });
   // 主进程首次启动自动导入写完盘后会发 config:changed：设置页那时可能还拿着导入前的快照（首启先开导入页、后跑自动导入）。
   // 干净时重读配置并重渲染；有未保存更改时不动 cfg，免得冲掉用户正在编辑的内容，也不弹窗打扰。
   window.pet.on('config:changed', async () => {
