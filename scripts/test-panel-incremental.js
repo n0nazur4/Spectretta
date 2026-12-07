@@ -236,6 +236,36 @@ test('a changed state class patches the class without replacing the row', () => 
   assert.match(codexRow.children[1].innerHTML, /96%/);
 });
 
+const infoText = (info) => info.children
+  .map((row) => row.children.map((cell) => cell.innerHTML).join(' '))
+  .join('\n');
+
+test('T-146 a stale but valid snapshot shows its clock time, not a refresh failure', () => {
+  const run = boot();
+  const next = data();
+  next.config.providers.push({ id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true });
+  next.snapshots.qoder = {
+    ok: true, stale: true, error: null, at: new Date(2026, 11, 7, 13, 16).getTime(),
+    windows: [{ key: 'primary', label: '套餐积分', usedPercent: 25, remaining: 500 }],
+  };
+  run.emit('data', next);
+  const text = infoText(run.document.querySelector('#info'));
+  assert.match(text, /额度快照截至 13:16，Qoder 下次取数后自动更新/);
+  assert.doesNotMatch(text, /刷新失败/);
+});
+
+test('T-146 a failed refresh keeps the failure wording in the panel', () => {
+  const run = boot();
+  const next = data();
+  next.config.providers.push({ id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true });
+  next.snapshots.qoder = {
+    ok: false, stale: true, error: 'HTTP 429 rate limit', at: Date.now(),
+    windows: [{ key: 'primary', label: '套餐积分', usedPercent: 25, remaining: 500 }],
+  };
+  run.emit('data', next);
+  assert.match(infoText(run.document.querySelector('#info')), /刷新失败（限流），沿用最近值/);
+});
+
 test('rows are added and removed one node at a time', () => {
   const run = boot();
   run.emit('data', data());

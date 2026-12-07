@@ -441,8 +441,9 @@
       const value = relay ? relay.label + ' ' + fmt(relay.value) + (relayHost ? ' · ' + relayHost : '') + ' · ' + relay.hint
         : s.balance != null ? '余额 ' + fmt(s.balance) + (s.granted != null ? ' · 其中赠送 ' + fmt(s.granted) : '')
         : (s.windows || []).map((w) => `${w.label} 已用 ${Math.round(w.usedPercent)}%`).join(' · ');
-      out.textContent = value + ' · ' + (s.stale ? '刷新失败，保留最近值' : s.source === 'session-log' ? '本地会话记录' : '接口查询') + ' · ' + time;
-      if (s.stale && s.error) out.title = s.error;
+      const note = window.PetUsage.staleNote(s, p);
+      out.textContent = value + ' · ' + (note || (s.source === 'session-log' ? '本地会话记录' : '接口查询')) + ' · ' + time;
+      if (s.error) out.title = s.error;
       else out.removeAttribute('title');
     });
   }

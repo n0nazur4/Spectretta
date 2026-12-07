@@ -446,7 +446,7 @@
       const ek = window.PetUsage.errorKind(s.error);
       const statusText = portrait?.providerId === p.id
         ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
-      const staleText = statusText || (s.stale ? `刷新失败（${ek.label}），沿用最近值` : null);
+      const staleText = statusText || (s.stale ? window.PetUsage.staleNote(s, p) : null);
       const current = toolTitle && (p.id === route?.id || p.id === currentSource?.id);
       const name = sourceName(p, current ? toolTitle : shortName(p));
       const plain = sourceName(p, shortName(p));

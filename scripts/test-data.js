@@ -8497,21 +8497,62 @@ test('T-145 Qoder 快照缺字段时容错：字符串 missing 当无值，剩�
   assert.doesNotMatch(text, /套餐到期/);
 });
 
-test('T-145 Qoder 快照超过 30 分钟标 stale，用尽时 100% 且 fraction=0', async (t) => {
+test('T-146 Qoder 按需日志快照 6 小时内不算 stale，超过 6 小时才 stale，用尽时 100% 且 fraction=0', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-qoder-quota-stale-'));
   t.after(() => { assert.ok(dir.startsWith(path.join(os.tmpdir(), 'aipet-qoder-quota-stale-'))); fs.rmSync(dir, { recursive: true, force: true }); });
-  const logs = path.join(dir, 'logs');
-  qoderRun(logs, 'run-1', [qoderLogLine(Date.now() - 2 * 3600e3, {
-    userQuota: { total: 2000, used: 2000, remaining: 0, percentage: 1 },
-    isQuotaExceeded: true, expiresAt: Date.now() + 86400e3,
-  })]);
   const qoder = require('../src/main/providers/qoder');
-  const s = await qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
-  assert.equal(s.ok, true, s.error);
-  assert.equal(s.stale, true);
-  assert.equal(s.windows[0].usedPercent, 100);
-  assert.equal(s.fraction, 0);
-  assert.match(s.lines.join('\n'), /套餐积分已用尽/);
+  const summaries = {
+    fresh: qoderLogLine(Date.now() - 2 * 3600e3, {
+      userQuota: { total: 2000, used: 2000, remaining: 0, percentage: 1 },
+      isQuotaExceeded: true, expiresAt: Date.now() + 86400e3,
+    }),
+    old: qoderLogLine(Date.now() - 7 * 3600e3, {
+      userQuota: { total: 2000, used: 500, remaining: 1500, percentage: 0.25 },
+      expiresAt: Date.now() + 86400e3,
+    }),
+  };
+  const fetchAt = async (name, line) => {
+    const logs = path.join(dir, name, 'logs');
+    qoderRun(logs, 'run-1', [line]);
+    return qoder.fetchSnapshot({ id: 'qoder', type: 'qoder', name: 'Qoder', logDir: logs });
+  };
+  // 按需日志源 2 小时没更新仍可用；30 分钟阈值会把这种正常状态误报成刷新失败。
+  const fresh = await fetchAt('fresh', summaries.fresh);
+  assert.equal(fresh.ok, true, fresh.error);
+  assert.equal(fresh.stale, false, '6 小时内不算陈旧');
+  assert.equal(fresh.windows[0].usedPercent, 100);
+  assert.equal(fresh.fraction, 0);
+  assert.match(fresh.lines.join('\n'), /套餐积分已用尽/);
+  // 超过 6 小时才标陈旧，旧值继续保留。
+  const old = await fetchAt('old', summaries.old);
+  assert.equal(old.ok, true, old.error);
+  assert.equal(old.stale, true, '超过 6 小时标陈旧');
+  assert.equal(old.windows[0].usedPercent, 25);
+});
+
+test('T-146 陈旧且 ok 的额度文案写快照时间，ok:false 或带错误才写刷新失败', () => {
+  const { staleNote } = require('../src/shared/usage');
+  const provider = { id: 'qoder', type: 'qoder', name: 'Qoder' };
+  const at = new Date(2026, 11, 7, 13, 16, 0).getTime();
+
+  const staleOk = staleNote({ ok: true, stale: true, at, error: null }, provider);
+  assert.equal(staleOk, '额度快照截至 13:16，Qoder 下次取数后自动更新');
+  assert.doesNotMatch(staleOk, /失败|沿用最近值/);
+
+  assert.equal(staleNote({ ok: false, stale: true, at, error: 'HTTP 429 rate limit' }, provider),
+    '刷新失败（限流），沿用最近值');
+  assert.equal(staleNote({ ok: false, stale: true, at, error: null }, provider),
+    '刷新失败（获取失败），沿用最近值');
+  // 刷新失败后主进程会沿用上一份 ok 快照，但 error 仍在：这仍是失败，不能伪装成普通陈旧。
+  assert.equal(staleNote({ ok: true, stale: true, at, error: 'fetch failed: timeout' }, provider),
+    '刷新失败（网络失败），沿用最近值');
+  assert.equal(staleNote({ ok: true, stale: false, at, error: null }, provider), null);
+
+  // 面板、桌宠气泡、设置页共用同一份文案，避免三个入口各写一套。
+  for (const file of ['panel.js', 'pet.js', 'settings.js']) {
+    const src = fs.readFileSync(path.join(__dirname, '../src/renderer', file), 'utf8');
+    assert.match(src, /PetUsage\.staleNote\(/, file + ' 未使用共享的陈旧文案');
+  }
 });
 
 test('T-145 Qoder 摘要被后续日志挤出 256KB 尾部时仍能回看', async (t) => {

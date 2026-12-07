@@ -1775,6 +1775,17 @@
           rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: tip ? { title: tip } : {}, html: percent + ` <span class="k">${rem}${reset}</span>` }));
         }
       }
+      // 快照只是变旧时给出截至时间；刷新失败（无数据或带错误）仍显示失败并沿用最近值。
+      const staleNote = s.stale ? window.PetUsage.staleNote(s, p) : null;
+      if (staleNote) {
+        const failed = !s.ok || !!s.error;
+        const noteClass = failed ? 'q-' + window.PetUsage.errorKind(s.error).kind : 'q-stale';
+        rows.push(infoRow(rowKey + ':stale', 'row ' + noteClass, badge + esc(p.name), {
+          cls: 'v' + (failed ? ' err' : ' stale'),
+          html: esc(staleNote),
+          attrs: failed && s.error ? { title: String(s.error) } : {},
+        }));
+      }
     }
     syncInfo($('#info'), rows.length ? rows : [infoRow('empty', 'row', '还没有启用的数据源', null)]);
     // 「角色」下拉与托盘「🎭 角色」子菜单同口径：按主进程推送的 availableCharacters（menuCharacters 过滤）渲染，

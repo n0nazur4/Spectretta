@@ -2,13 +2,14 @@
 // Qoder 桌面版：只读 %APPDATA%\com.qodercn.app.stable\logs\<run>\main.log 的尾部，
 // 取时间最新的一条 [AccountUsage] 用量响应摘要（Qoder 自己请求 /sash/api/v2/me/usage
 // 后写下的脱敏摘要）。不读 .auth / auth.v1.dat / sdk-credentials，不联网。
-// 快照只在 Qoder 自己打开额度界面或登录态变化时更新；行内时间戳超过 30 分钟就标 stale，
+// 快照只在 Qoder 自己打开额度界面或登录态变化时更新，属于按需日志源：
+// 行内时间戳超过 6 小时才标 stale（30 分钟会把正常的按需快照误判成刷新失败），
 // 但保留旧值，避免额度卡闪没。没有日志时返回 ok:false，不抛错。
 const fs = require('fs');
 const path = require('path');
 const { base, num, toEpochSec } = require('./util');
 
-const STALE_MS = 30 * 60 * 1000;
+const STALE_MS = 6 * 60 * 60 * 1000;
 const TAIL_BYTES = 256 * 1024;
 // 日志可能在高频请求后堆出多 MB 的新行；从 256 KB 起逐步放大到 16 MB，
 // 找到最后一条摘要就停，避免为了几行额度去读整个 main.log。

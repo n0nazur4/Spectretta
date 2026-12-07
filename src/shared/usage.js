@@ -29,7 +29,25 @@
     if (/HTTP 0|fetch|network|ERR_|timeout|timed?.?out|aborted|ECONN|reset|HTTP 5\d\d/i.test(e)) return { kind: 'network', label: '网络失败' };
     return { kind: 'unknown', label: '获取失败' };
   }
-  const usage = { isRelay, relayMetric, providerHostname, errorKind };
+  // 「陈旧」不等于「刷新失败」：额度快照只是按数据时间变旧时，面板/气泡/设置
+  // 统一说清截至时间；只有刷新真的失败（无数据或带错误）才写失败、沿用最近值。
+  function snapshotClock(at) {
+    const d = new Date(Number(at));
+    if (!Number.isFinite(d.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function staleNote(snapshot, provider) {
+    const s = snapshot || {};
+    if (!s.stale) return null;
+    if (!s.ok || s.error) return `刷新失败（${errorKind(s.error).label}），沿用最近值`;
+    const clock = snapshotClock(s.at);
+    const name = (provider && (provider.name || provider.label)) || '额度';
+    return clock
+      ? `额度快照截至 ${clock}，${name} 下次取数后自动更新`
+      : `${name} 额度是最近一次快照，下次取数后自动更新`;
+  }
+  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote };
   if (typeof module === 'object' && module.exports) module.exports = usage;
   else root.PetUsage = usage;
 })(typeof globalThis === 'object' ? globalThis : this);
