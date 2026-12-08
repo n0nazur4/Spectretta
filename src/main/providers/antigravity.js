@@ -1,10 +1,13 @@
 'use strict';
+const fs = require('node:fs');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
-const { base } = require('./util');
+const { base, toEpochSec } = require('./util');
 
 const STALE_MS = 10 * 60 * 1000;
+const CLI_TIMEOUT_MS = 35000;
 const PANEL = '在 Antigravity 的 Settings → Models 查看额度';
+const EPOCH_ZERO_SEC = Date.parse('1970-01-01T00:00:00Z') / 1000;
 
 const READ_MODELS = String.raw`$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -82,6 +85,119 @@ async function readModels() {
   return output ? JSON.parse(output) : null;
 }
 
+function resolveAgyPath(env = process.env) {
+  const override = String(env.AGY_PATH || env.ANTIGRAVITY_CLI || '').trim();
+  if (override) return override;
+  const home = env.USERPROFILE || env.HOME || '';
+  const local = env.LOCALAPPDATA || (home ? path.join(home, 'AppData', 'Local') : '');
+  const candidates = [];
+  if (process.platform === 'win32' && local) candidates.push(path.join(local, 'agy', 'bin', 'agy.exe'));
+  if (home) candidates.push(path.join(home, '.local', 'bin', 'agy'));
+  for (const candidate of candidates) {
+    try { if (fs.existsSync(candidate)) return candidate; } catch (_) { /* ignore */ }
+  }
+  return null;
+}
+
+function runAgy(exe, args, timeoutMs = CLI_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    execFile(exe, args, {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 1024 * 1024,
+      env: process.env,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        reject(error);
+      } else resolve(String(stdout || '').trim());
+    });
+  });
+}
+
+function looksUnauthenticated(text, exitCode) {
+  if (exitCode === 2) return true;
+  return /api[_\s-]?key|not (signed|logged)\s*in|sign\s*in|log\s*in|unauthori[sz]ed|not authenticated|auth(?:entication)? (?:required|failed)|please\s+log/i.test(text || '');
+}
+
+function poolFromBucket(id, groupName) {
+  if (/^gemini(?:-|$)/i.test(id) || /^gemini\b/i.test(groupName || '')) return { pool: 'gemini', name: 'Gemini' };
+  if (/^(?:3p|claude)(?:-|$)/i.test(id) || /claude|gpt/i.test(groupName || '')) return { pool: 'claude-gpt', name: 'Claude / GPT' };
+  return null;
+}
+
+const PERIOD_META = {
+  weekly: { period: 'weekly', label: '七天', minutes: 10080 },
+  '5h': { period: '5h', label: '五小时', minutes: 300 },
+};
+
+function parseCliUsage(text) {
+  let data;
+  try { data = JSON.parse(String(text || '').replace(/^\uFEFF/, '').trim()); }
+  catch (_) { return { reason: 'cli-error' }; }
+  if (!data || typeof data !== 'object') return { reason: 'cli-error' };
+  const blob = [data.error, data.message, data.response, data.result?.error].map(v => v == null ? '' : String(v)).join('\n');
+  const status = String(data.status || '').toUpperCase();
+  if (data.is_error || status === 'ERROR' || status === 'FAILED') {
+    return { reason: looksUnauthenticated(blob) ? 'cli-unauthenticated' : 'cli-error' };
+  }
+  const groups = data.command?.data?.groups;
+  if (!Array.isArray(groups)) return { reason: 'cli-error' };
+  const windows = [];
+  for (const group of groups) {
+    const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    for (const bucket of buckets) {
+      const id = String(bucket?.id || '');
+      const meta = PERIOD_META[String(bucket?.window || '')];
+      const mapped = poolFromBucket(id, group?.name);
+      if (!meta || !mapped) continue;
+      const frac = Number(bucket.remaining_fraction ?? bucket.remainingFraction);
+      if (!Number.isFinite(frac) || frac < 0) continue;
+      const remaining = Math.max(0, Math.min(100, frac * 100));
+      const key = mapped.pool + '-' + meta.period;
+      if (windows.some(w => w.key === key)) continue;
+      let resetsAt = toEpochSec(bucket.reset_time ?? bucket.resetTime);
+      if (resetsAt !== null && resetsAt <= EPOCH_ZERO_SEC) resetsAt = null;
+      windows.push({
+        key,
+        pool: mapped.pool,
+        period: meta.period,
+        windowMinutes: meta.minutes,
+        label: mapped.name + ' · ' + meta.label,
+        remainingPercent: remaining,
+        usedPercent: 100 - remaining,
+        exhausted: remaining <= 1,
+        resetsAt,
+        resetInSeconds: null,
+      });
+    }
+  }
+  if (!windows.length) return { reason: 'cli-error' };
+  return { source: 'cli', windows };
+}
+
+async function readCliUsage(resolveAgy = resolveAgyPath) {
+  const exe = resolveAgy();
+  if (!exe) return { reason: 'cli-missing' };
+  try {
+    const output = await runAgy(exe, ['usage', '--json']);
+    return parseCliUsage(output);
+  } catch (error) {
+    if (error?.killed || error?.code === 'ETIMEDOUT' || /ETIMEDOUT|timed out/i.test(String(error?.message || ''))) {
+      return { reason: 'cli-timeout' };
+    }
+    if (error?.code === 'ENOENT') return { reason: 'cli-missing' };
+    const blob = [error?.stdout, error?.stderr, error?.message].map(v => v == null ? '' : String(v)).join('\n');
+    if (looksUnauthenticated(blob, error?.status ?? error?.code)) return { reason: 'cli-unauthenticated' };
+    const parsed = parseCliUsage(error?.stdout || '');
+    if (parsed.windows?.length) return parsed;
+    if (parsed.reason && parsed.reason !== 'cli-error') return parsed;
+    return { reason: 'cli-error' };
+  }
+}
+
 const POOLS = [
   ['Gemini Models', 'gemini', 'Gemini'],
   ['Claude and GPT models', 'claude-gpt', 'Claude / GPT'],
@@ -137,37 +253,93 @@ function parseWindows(pools, now, previous) {
   return windows;
 }
 
-// One bounded read for the active desktop account, shared across simultaneous refreshes.
-function createProvider(read = readModels, clock = Date.now) {
+function failureMessage(reason) {
+  switch (reason) {
+    case 'cli-timeout': return 'agy usage 超时';
+    case 'cli-unauthenticated': return 'agy 未登录';
+    case 'cli-error': return 'agy usage 失败';
+    case 'read-failed': return 'Antigravity 额度面板读取失败';
+    default: return PANEL;
+  }
+}
+
+function hasQuota(value) {
+  return Array.isArray(value?.windows) && value.windows.length > 0
+    || Object.keys(value?.pools || {}).length > 0;
+}
+
+// Prefer official `agy usage --json`; fall back to the Models panel. One coalesced read per refresh.
+function createProvider(readOrOpts, clockMaybe = Date.now) {
+  const legacy = typeof readOrOpts === 'function';
+  const opts = legacy
+    ? {
+      // Legacy tests inject the Models reader as the first argument and skip the CLI path.
+      readCli: async () => ({ reason: 'cli-missing' }),
+      readModels: readOrOpts,
+      clock: clockMaybe,
+    }
+    : {
+      readCli: readCliUsage,
+      readModels,
+      clock: Date.now,
+      ...(readOrOpts || {}),
+    };
+  const readCli = opts.readCli || readCliUsage;
+  const readPanel = opts.readModels || readModels;
+  const clock = opts.clock || Date.now;
   let inFlight, sample, retryAt = 0, previous;
+
   async function observe() {
     if (clock() >= retryAt) {
       if (!inFlight) {
-        inFlight = Promise.resolve().then(read).catch(() => ({ reason: 'read-failed' })).then(value => {
+        inFlight = Promise.resolve().then(async () => {
+          let cli = null;
+          try { cli = await readCli(); }
+          catch (_) { cli = { reason: 'cli-error' }; }
+          if (cli?.windows?.length) return cli;
+
+          let panel = null;
+          try { panel = await readPanel(); }
+          catch (_) { panel = { reason: 'read-failed' }; }
+          if (panel && (panel.accountKey || panel.pools || panel.reason)) {
+            if (cli?.reason && cli.reason !== 'cli-missing') panel = { ...panel, cliReason: cli.reason };
+            return panel;
+          }
+          // A skipped/missing CLI should not mask the Models-closed state.
+          if (!cli?.reason || cli.reason === 'cli-missing') return { reason: 'panel-closed' };
+          return cli;
+        }).then(value => {
           sample = value;
-          retryAt = clock() + (Object.keys(value?.pools || {}).length ? 45000 : 10000);
+          retryAt = clock() + (hasQuota(value) ? 45000 : 10000);
         }).finally(() => { inFlight = null; });
       }
       await inFlight;
     }
     return sample;
   }
+
   return async function fetchSnapshot(provider, ctx = {}) {
     const data = await observe();
     const now = clock();
-    const s = { ...base(provider), kind: 'window', source: 'local', at: now };
-    const accountKey = /^[a-f0-9]{64}$/.test(data?.accountKey || '') ? data.accountKey : null;
+    const s = { ...base(provider), kind: 'window', source: data?.source === 'cli' ? 'cli' : 'local', at: now };
+    let accountKey = /^[a-f0-9]{64}$/.test(data?.accountKey || '') ? data.accountKey : null;
+    if (!accountKey && data?.source === 'cli' && /^[a-f0-9]{64}$/.test(ctx.previousSnapshot?.accountKey || '')) {
+      accountKey = ctx.previousSnapshot.accountKey;
+    }
     if (accountKey && previous?.accountKey !== accountKey) {
       const last = ctx.previousSnapshot;
       previous = last?.ok && last.accountKey === accountKey && Number.isFinite(last.at) && last.at <= now && Array.isArray(last.windows)
         ? { accountKey, at: last.at, windows: last.windows, signature: windowSignature(last.windows) } : null;
     }
-    const windows = accountKey ? parseWindows(data.pools, now, previous) : [];
+    const windows = Array.isArray(data?.windows) && data.windows.length
+      ? data.windows
+      : (accountKey ? parseWindows(data.pools, now, previous) : []);
     if (!windows.length) {
-      const reason = data?.reason || (accountKey ? 'models-closed' : 'panel-closed');
+      const reason = data?.reason || data?.cliReason || (accountKey ? 'models-closed' : 'panel-closed');
       s.unconfigured = true;
-      s.error = reason === 'read-failed' ? 'Antigravity 额度面板读取失败' : PANEL;
+      s.error = failureMessage(reason);
       s.extra.reason = reason;
+      if (data?.cliReason) s.extra.cliReason = data.cliReason;
       s.accountKey = accountKey;
       s.discardPrevious = reason === 'account-unverified';
       if (s.discardPrevious) previous = null;
@@ -182,8 +354,18 @@ function createProvider(read = readModels, clock = Date.now) {
     s.at = at;
     s.stale = now - at >= STALE_MS;
     s.windows = windows;
+    if (data?.source === 'cli') s.extra.source = 'cli';
     return s;
   };
 }
 
-module.exports = { fetchSnapshot: createProvider(), createProvider, STALE_MS, runSystemPowerShell };
+module.exports = {
+  fetchSnapshot: createProvider(),
+  createProvider,
+  STALE_MS,
+  CLI_TIMEOUT_MS,
+  runSystemPowerShell,
+  resolveAgyPath,
+  parseCliUsage,
+  readCliUsage,
+};
