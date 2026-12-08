@@ -317,7 +317,7 @@ function trayPulse(radar) {
     blocked,
     total,
     label,
-    tooltip: label ? 'AI 桌宠 · ' + label : 'AI 桌宠',
+    tooltip: label ? 'Spectretta · ' + label : 'Spectretta',
   };
 }
 

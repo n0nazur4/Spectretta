@@ -78,6 +78,19 @@ function pmCliAvailable() {
   }
 }
 
+function pmCliInfo(userData) {
+  const cli = cliPath();
+  const root = path.dirname(path.dirname(cli));
+  const bundled = samePath(root, path.join(userData, 'pm-cli'));
+  const cliSource = bundled ? 'bundled' : configuredCliPath ? 'custom' : process.env.TEAM_PM_CLI === cli ? 'environment' : 'global';
+  let cliVersion = '';
+  for (const file of ['pm-cli.json', 'package.json']) {
+    try { cliVersion = JSON.parse(fsSync.readFileSync(path.join(root, file), 'utf8')).version || ''; } catch {}
+    if (cliVersion) break;
+  }
+  return { cliSource, cliVersion, cliPath: cli };
+}
+
 async function projectLocation(directory) {
   const selected = await fs.realpath(directory);
   if (!(await fs.stat(selected)).isDirectory()) throw new Error();
@@ -701,8 +714,7 @@ async function prepareControl(root, location) {
 // 绝不让 project:read 抛错。60 秒模块级缓存（与 gitGraph 同风格，但 Map 独立）。
 const EXTRAS_CACHE_MS = 60 * 1000;
 const EXTRAS_FILE_CAP = 2 * 1024 * 1024;
-// 与 PM 派工口径一致：窗口用量 ≥95% 视为额度用尽（hosts.json 的 windowCutoffPercent）。
-const QUOTA_EXHAUSTED_PERCENT = 95;
+const QUOTA_EXHAUSTED_PERCENT = 99;
 // 需要人处理的状态：待验收 / 阻塞 / 待仲裁（+ 等人），排序时排在最前。
 const HUMAN_STATUSES = new Set([
   '待验收', '阻塞', '待仲裁', '等人', 'ready', 'blocked', 'waiting', 'arbitrating',
@@ -735,10 +747,9 @@ function textOrEmpty(value) {
   return value === null || value === undefined ? '' : String(value);
 }
 
-// 额度用尽判定：usedPercent 必须是数字且 ≥95；null / 0 / 94 都不算用尽。
+// 前台显示的是额度状态。PM 调度另外保留自己的安全余量。
 function isQuotaExhausted(usedPercent) {
-  const value = numOrNull(usedPercent);
-  return value !== null && value >= QUOTA_EXHAUSTED_PERCENT;
+  return Number.isFinite(usedPercent) && usedPercent >= QUOTA_EXHAUSTED_PERCENT;
 }
 
 // quota-history.json → { sources: [{ source, usedPercent, resetAt, balance, currency, exhausted }], at }
@@ -1047,6 +1058,6 @@ module.exports = {
   // T-077：额度、转接与任务接收情况（只读控制面，只增不改）
   readControlExtras, attachControlExtras,
   buildQuota, buildHosts, buildReroutes, buildReception, sortReception,
-  isQuotaExhausted, setControlExtrasDeps, resetControlExtrasCache,
+  pmCliInfo, isQuotaExhausted, setControlExtrasDeps, resetControlExtrasCache,
   EXTRAS_CACHE_MS, QUOTA_EXHAUSTED_PERCENT, HUMAN_STATUSES, CLOSED_STATUSES,
 };

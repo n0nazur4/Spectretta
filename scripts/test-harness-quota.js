@@ -87,3 +87,169 @@ test('Pi and OpenCode follow session selections and decline concurrent accounts'
     assert.deepEqual(routes(path.join(home, 'unknown'))[tool], { mode: 'unmatched' });
   }
 });
+
+const mainSource = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+const vm = require('node:vm');
+
+test('one verified wallet retains one ledger, notification and rate across route failure, restart and rename', () => {
+  const { walletIdentity } = require('../src/shared/usage');
+  const notifyEngine = require('../src/main/notify');
+  const usageRate = require('../src/main/usage-rate').createUsageRateTracker();
+  const events = [];
+  const state = { data: { snapshots: {}, ledgers: {} } };
+  const context = { state, walletIdentity, notifyEngine, usageRate, idleProvider: () => false,
+    config: { data: { notify: { lowBalance: true, gifts: true }, refresh: { intervalSec: 60 } } },
+    pushNotification: event => events.push(event) };
+  const begin = mainSource.indexOf('function observeWallets(');
+  const observe = vm.runInNewContext(mainSource.slice(begin, mainSource.indexOf('async function refreshAll(', begin)) + '\nobserveWallets', context);
+  const a = { id: 'a', type: 'newapi', baseUrl: 'https://relay.invalid/v1', walletGroup: 'shared', lowBalance: 10 };
+  const b = { ...a, id: 'b', baseUrl: 'https://relay.invalid/other' };
+  const now = Date.now();
+  function round(readings) {
+    const samples = readings.map(([provider, balance, at]) => ({ provider, snapshot: balance == null ? { ok: false, at }
+      : { ok: true, balance, currency: 'USD', at } }));
+    observe(samples);
+    for (const { provider, snapshot } of samples) if (snapshot.ok) state.data.snapshots[provider.id] = snapshot;
+  }
+  round([[a, 20, now-120000], [b, 20, now-120000]]);
+  state.data = JSON.parse(JSON.stringify(state.data));
+  round([[a, null, now-60000], [b, 15, now-60000]]);
+  a.name = 'renamed';
+  round([[a, 8, now], [b, 9, now-1000]]);
+  assert.equal(events.length, 1);
+  assert.equal(state.data.ledgers.a.todayUsage, 12);
+  assert.equal(state.data.ledgers.a, state.data.ledgers.b);
+  assert.equal(usageRate.rates([a,b], 60, now).a.perHour, 360);
+  assert.equal(usageRate.rates([a,b], 60, now).b.perHour, 360);
+  round([[a, 8, now-3000], [b, 9, now-1000]]);
+  assert.equal(state.data.ledgers.a.lastBalance, 8);
+  const other = { ...a, id: 'other', walletGroup: '' };
+  assert.equal(walletIdentity(other, state.data.snapshots.a), '');
+  const switched = { ...a, walletGroup: 'another' };
+  delete state.data.snapshots.a; // a changed definition is pruned before the refresh
+  round([[switched, 80, now+1000]]);
+  assert.equal(state.data.ledgers.a.todayUsage, 0);
+  assert.equal(Object.keys(state.data.walletAccounts).length, 2);
+});
+
+test('always-on and summoned rail both require a loaded window with real running entries', () => {
+  const begin = mainSource.indexOf('function charRailShowable()');
+  const end = mainSource.indexOf('function applyCharRailVisibility', begin);
+  const context = { charRailEnabled: () => true, petWin: { isDestroyed: () => false, isVisible: () => true },
+    charRailModeValue: () => context.mode, charRailRelevant: 0, charRailReadyData: false, charRailLoadDone: true, charRailSummoned: true };
+  const show = vm.runInNewContext(mainSource.slice(begin,end) + '\ncharRailShowable', context);
+  for (const mode of ['always','summon']) {
+    context.mode = mode;
+    context.charRailReadyData = false;
+    context.charRailRelevant = 0;
+    assert.equal(show(), false);
+    context.charRailReadyData = true;
+    context.charRailRelevant = 1;
+    assert.equal(show(), true);
+  }
+  context.charRailLoadDone = false;
+  assert.equal(show(), false);
+});
+
+test('draft startup test uses the settings sender and never writes the saved launcher', async () => {
+  const begin = mainSource.indexOf("ipcMain.handle('launch:test'");
+  const end = mainSource.indexOf('// 「帮我找」', begin);
+  const saved = { custom: { kind: 'cli', command: 'old' } };
+  let handle;
+  const context = { ipcMain: { handle: (_id, fn) => { handle = fn; } }, fromSettingsWindow: e => e === 'settings',
+    agentLaunch: () => saved, launcher: { launch: (id, launch) => launch[id] } };
+  vm.runInNewContext(mainSource.slice(begin,end), context);
+  const override = { kind: 'app', target: 'draft' };
+  assert.equal(await handle('settings', { id: 'custom', override }), override);
+  assert.equal(saved.custom.command, 'old');
+  assert.throws(() => handle('pet', { id: 'custom', override }), /设置/);
+});
+
+test('rail renderer crash clears the preview, backs off and stops rebuilding after three retries', () => {
+  const begin = mainSource.indexOf('function createCharRailWindow()');
+  const end = mainSource.indexOf('function updateCharRailPosition', begin);
+  const { EventEmitter } = require('node:events');
+  const timers = [];
+  let overlays = 0, previews = 0, created = 0;
+  class Window extends EventEmitter {
+    constructor() {
+      super(); created++; this.webContents = new EventEmitter();
+      this.dead = false;
+    }
+    destroy() { this.dead = true; this.emit('closed'); }
+    isDestroyed() { return this.dead; }
+    setMenu() {} setAlwaysOnTop() {} setIgnoreMouseEvents() {} setVisibleOnAllWorkspaces() {}
+    loadFile() { return Promise.resolve(); }
+  }
+  const ctx = { BrowserWindow: Window, charRailWin: null, petWin: new Window(), charRailLoadDone: true,
+    charRailNoProject: false, charRailPinned: true, charRailModel: null, charRailCrashes: [], charRailRecoveryTimer: null,
+    quitting: false, charRailEnabled: () => true, petRect: () => ({}), areaFor() {}, displayFor() {}, charRailSize: {},
+    geometry: { charRailPlace: () => ({ width: 100, height: 60, x: 0, y: 0 }) },
+    __dirname, ROOT: __dirname, path, process, resetCharRailOverlay: () => overlays++, clearCharRailPreview: () => previews++,
+    clearCharRailConversation() {}, refreshCharRail() {}, log() {}, setTimeout: (fn, delay) => { timers.push({fn,delay}); return fn; }, clearTimeout() {} };
+  const create = vm.runInNewContext(mainSource.slice(begin, end) + '\ncreateCharRailWindow', ctx);
+  create();
+  for (let i = 1; i <= 4; i++) {
+    ctx.charRailWin.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    assert.equal(ctx.charRailWin, null);
+    assert.equal(ctx.charRailPinned, false);
+    if (i <= 3) {
+      const retry = timers.shift();
+      assert.equal(retry.delay, i * 500);
+      retry.fn();
+    }
+  }
+  assert.equal(timers.length, 0);
+  assert.equal(created, 5);
+  assert.ok(overlays >= 4 && previews >= 4);
+});
+
+test('environment scan keeps saved provider credentials and matches actual ZCode and readable sessions', async () => {
+  const start = mainSource.indexOf("ipcMain.handle('environment:scan'");
+  const end = mainSource.indexOf('// 接手技能', start);
+  const providers = [{type:'newapi',id:'relay',apiKey:'fixture-only'}];
+  let handle;
+  const sender = {};
+  const project = path.join(os.tmpdir(),'spectretta-scan-project');
+  const ctx = { ipcMain:{handle:(_id,fn)=>{handle=fn;}},
+    settingsWin:{isDestroyed:()=>false,webContents:sender},config:{data:{providers,agents:[],activity:{}}},
+    launcher:{discover:async()=>{},defaults:()=>({}),localAvailable:()=>true},launchCache:null,charCache:null,
+    require:()=>({definitions:()=>[{id:'zcode',transcript:'zcode'}],inspect:(_cfg,_spec,opt)=>({
+      route:opt.quotaRoutes.zcode, readable:opt.readableKinds, model:opt.modelInfo('zcode',{}),
+    })}), lockedProjectRoot:()=>'',quotaProjectRoot:()=>project,homeDir:()=>os.tmpdir(),
+    detectQuotaRoutes:(cfg,options)=>{ assert.equal(cfg.providers,providers); assert.equal(options.projectRoots.zcode,project);
+      return {zcode:{mode:'matched',id:'relay'}}; },fs,path,transcriptDirs:()=>[os.tmpdir()],
+    sessionScan:{recent:async()=>({list:[{}]})},hostModel:{latest:opts=>{assert.equal(opts.projectRoot,project);return {modelId:'fixture-model'};}} };
+  vm.runInNewContext(mainSource.slice(start,end),ctx);
+  const result = await handle({sender},{providers:[{id:'relay'}],activity:{zcodeDir:'draft'}});
+  assert.equal(result.model.model,'fixture-model');
+  assert.equal(result.route.id,'relay');
+  assert.deepEqual(Array.from(result.readable),['zcode']);
+  assert.equal(ctx.config.data.activity.zcodeDir,undefined);
+  assert.ok(!JSON.stringify(result).includes('fixture-only'));
+});
+
+test('Codex rail scopes the actual cwd and only dated execution can renew a live turn', t => {
+  const { codexTurnActive } = require('../src/main/usage-rate');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(),'spectretta-turn-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  const dir = path.join(home,'sessions','2026','12','08');
+  fs.mkdirSync(dir,{recursive:true});
+  const file = path.join(dir,'rollout-run.jsonl');
+  const root = path.join(home,'a');
+  const other = path.join(home,'ab');
+  const now = Date.now();
+  const append = (type,payload,at) => fs.appendFileSync(file,JSON.stringify({type,payload,timestamp:new Date(at).toISOString()})+'\n');
+  append('session_meta',{cwd:other},now-3600000);
+  append('turn_context',{cwd:path.join(root,'child')},now-3600000);
+  append('event_msg',{type:'task_started'},now-3600000);
+  fs.utimesSync(file,new Date(now),new Date(now));
+  assert.equal(codexTurnActive(home,now),false,'touch cannot reopen an old turn');
+  append('response_item',{type:'function_call_output'},now-1000);
+  assert.equal(codexTurnActive(home,now),true);
+  assert.equal(codexTurnActive(home,now,root),true);
+  assert.equal(codexTurnActive(home,now,other),false);
+  append('event_msg',{type:'turn_aborted'},now);
+  append('event_msg',{type:'token_count'},now);
+  assert.equal(codexTurnActive(home,now,root),false);
+});

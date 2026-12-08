@@ -327,14 +327,14 @@ test('stuck hints mention waiting when credits are absent and skip non-binding w
   const provs = [{ id: 'codex', type: 'codex', name: 'Codex / ChatGPT', enabled: true }];
   const snaps = { codex: { ok: true, credits: { has_credits: false, balance: '0' }, windows: [{ key: 'primary', label: '5小时', usedPercent: 100, windowMinutes: 300, resetsAt: Math.floor(T / 1000) + 3600 }, { key: 'secondary', label: '7天', usedPercent: 100, windowMinutes: 10080, resetsAt: Math.floor(T / 1000) + 86400 }] } };
   const out = gifts.scanStuckClaims(list, { snapshots: snaps, providers: provs, now: T });
-  assert.equal(out.length, 1, 'only the binding (shortest) window triggers');
-  assert.match(out[0].body, /5小时用完了/);
+  assert.equal(out.length, 1, 'only the binding window triggers');
+  assert.match(out[0].body, /7天用完了/);
   assert.match(out[0].body, /后自动重置/);
   assert.doesNotMatch(out[0].body, /credits/);
-  // 5 小时还有余量时，每周窗口耗尽不算卡住
+  // 短窗口有余量也无法绕过周限额。
   const list2 = [];
   snaps.codex.windows[0].usedPercent = 30;
-  assert.equal(gifts.scanStuckClaims(list2, { snapshots: snaps, providers: provs, now: T }).length, 0);
+  assert.equal(gifts.scanStuckClaims(list2, { snapshots: snaps, providers: provs, now: T })[0].claim.windowKey, 'secondary');
 });
 
 test('stuck hints resolve the moment quota recovers and re-arm if it runs out again', () => {

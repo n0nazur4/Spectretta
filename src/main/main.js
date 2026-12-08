@@ -8,7 +8,7 @@ const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = req
 const providers = require('./providers');
 const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
-const { errorKind } = require('../shared/usage');
+const { errorKind, windowUnavailable, quotaWindows, walletIdentity } = require('../shared/usage');
 const portraitState = require('../shared/portrait-state');
 const portraitGate = require('../shared/portrait-gate');
 const harnessKind = require('../shared/harness-kind');
@@ -61,7 +61,7 @@ if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 if (IS_WIN) app.setAppUserModelId(app.isPackaged ? EDITION.id : process.execPath);
 app.on('browser-window-created', (_event, win) => {
   // 设置是普通窗口：要能最小化到任务栏。桌宠、面板、转接菜单仍不占任务栏。
-  if (win.getTitle() === 'ToolPerch · 设置') return;
+  if (win.getTitle() === 'Spectretta · 设置') return;
   require('./window-policy').keepOffTaskbar(win);
 });
 
@@ -103,7 +103,9 @@ function refreshComponentStatus() {
       delete componentRoots.handoff;
     }
   }
-  componentStatus = components.describeComponents(componentRoots, config.data, selected.pm && projectStatus.pmCliAvailable());
+  const pmAvailable = projectStatus.pmCliAvailable();
+  componentStatus = components.describeComponents(componentRoots, config.data, pmAvailable);
+  if (pmAvailable) Object.assign(componentStatus.pm, projectStatus.pmCliInfo(userData));
   for (const [key, id] of [['modelApi', 'model-api'], ['handoff', 'handoff']]) {
     const status = componentStatus[key];
     if (!status.installed) {
@@ -117,10 +119,11 @@ config.load(); state.load();
 // 配置已加载：启动时就把设置里的 PM CLI 路径交给 project-status，
 // 之后每一次组建状态判断（含首次 refreshComponentStatus）都用它。
 // 没有配置路径、也没有全局/环境变量 CLI 时，用安装包内置的 PM 命令行（装完即用，离线可用）。
-if (!projectStatus.pmCliAvailable() || !projectStatus.cliPath()) {
+projectStatus.setCliPath(config.data.pmCliPath);
+if (!projectStatus.pmCliAvailable() || path.dirname(path.dirname(projectStatus.cliPath())) === path.join(userData, 'pm-cli')) {
   const bundled = components.installBundledPm({ resources: process.resourcesPath, userData });
   if (bundled) {
-    config.data.pmCliPath = config.data.pmCliPath || bundled.cli;
+    if (!config.data.pmCliPath || path.dirname(path.dirname(config.data.pmCliPath)) === path.join(userData, 'pm-cli')) config.data.pmCliPath = bundled.cli;
     config.save();
     log('pm cli', 'bundled', bundled.version);
   }
@@ -316,6 +319,8 @@ let flipped = false; // 当前是否贴左镜像
 let pendingSettle = null; // 等渲染层完成转身、上报新框后再落位
 let lastActivity = { active: null, at: 0, details: {} };
 let codexWorking = false;
+let runningRailHosts = [];
+let railHostSample = { at: 0, scope: '', hosts: [] };
 let refreshTimer = null, activityTimer = null, attachTimer = null, animTimer = null;
 let lastModelsCheck = 0, lastRssCheck = 0, refreshing = false;
 let quotaRoutes = {};
@@ -429,8 +434,7 @@ function idleNativeTool(p, snap) {
 function idleProvider(p, snap) {
   const s = snap || state.data.snapshots[p.id];
   if (!s || !s.ok || s.error || s.stale || s.unconfigured) return false;
-  const windows = Array.isArray(s.windows) ? s.windows : [];
-  if (windows.some((w) => Number(w.usedPercent) >= 99.5 || (w.remaining !== null && w.remaining !== undefined && Number(w.remaining) <= 0))) return false;
+  if (quotaWindows(p, s).some(windowUnavailable)) return false;
   if (s.balance !== null && s.balance !== undefined && Number(s.balance) <= 0) return false;
   const usedAt = (state.data.lastUsedAt || {})[p.id] || s.at || 0;
   if (!usedAt) return false;
@@ -482,13 +486,19 @@ function pruneDisabledProviderState() {
 }
 
 function resetChangedQuotaSources(previousProviders) {
-  const current = new Map(enabledProviders().map((provider) => [provider.id, quotaSourceIdentity(provider)]));
+  const current = new Map(enabledProviders().map(provider => [provider.id, provider]));
   const retained = new Set(current.keys());
   let changed = current.size !== previousProviders.length;
   // T-185：源被删掉/停用时记下它的类型，清掉对应的工具活动记录。
   const removedTypes = new Set();
   for (const previous of previousProviders) {
-    if (current.get(previous.id) === quotaSourceIdentity(previous)) continue;
+    const next = current.get(previous.id);
+    if (next && quotaSourceIdentity(next) === quotaSourceIdentity(previous)) continue;
+    if (next?.walletGroup && !previous.walletGroup && quotaSourceIdentity({ ...previous, walletGroup: next.walletGroup }) === quotaSourceIdentity(next)) {
+      // 初次标记同一钱包时，让新账本从现有路线中最新的单份历史继续。
+      changed = true;
+      continue;
+    }
     changed = true;
     retained.delete(previous.id);
     portraitQuotaChecks.delete(previous.id);
@@ -507,7 +517,9 @@ function quotaProjectRoot() {
   return active?.candidate || active?.project || '';
 }
 function syncQuotaRoutes() {
-  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoots: { zcode: quotaProjectRoot() } });
+  const zcodeProject = quotaProjectRoot();
+  const projectRoot = lockedProjectRoot() || zcodeProject;
+  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
   if (JSON.stringify(next) === JSON.stringify(quotaRoutes)) { pruneDisabledProviderState(); return false; }
   quotaRoutes = next;
   quotaRouteRevision++;
@@ -664,12 +676,12 @@ function modelRequest(url, options) {
   if (!quipsKey()) throw new Error('模型 API 已停用');
   return http.request(url, options);
 }
-async function refreshQuips({ force = false } = {}) {
+async function refreshQuips({ force = false, draft = null } = {}) {
   if (!canUseModelApi()) return { ok: false, message: '请在设置中启用模型 API 扩展' };
-  const q = config.data.quips || {};
+  const q = { ...config.data.quips, ...draft };
   if (quipsBusy) return { ok: false, message: '正在生成中' };
   if (!q.enabled && !force) return { ok: false, message: '已关闭' };
-  const key = quipsKey(); if (!key) return { ok: false, message: '没有可用的 DeepSeek API Key' };
+  const key = components.modelKey({ ...config.data, quips: q }); if (!key) return { ok: false, message: '没有可用的 DeepSeek API Key' };
   const st = state.data.quips || (state.data.quips = { updatedAt: 0, byCharacter: {}, lastError: null });
   const ids = CHARACTERS.map((c) => c.id);
   const due = force ? ids : quipsGen.dueCharacters(q, st, ids);
@@ -677,7 +689,10 @@ async function refreshQuips({ force = false } = {}) {
   quipsBusy = true; sendSettings('quips:progress', { text: '开始生成…' });
   try {
     const keep = Number(q.keep) || 80;
-    const r = await quipsGen.generateAll({ ...q, apiKey: key, request: modelRequest }, due, st.byCharacter, (id, n, err) => { log('quips', id, n, err || ''); sendSettings('quips:progress', { text: `${id}: ${err ? '失败 ' + err : n + ' 句'}` }); });
+    const r = await quipsGen.generateAll({ ...q, apiKey: key, request: (url, options) => {
+      if (!canUseModelApi()) throw new Error('模型 API 已停用');
+      return http.request(url, options);
+    } }, due, st.byCharacter, (id, n, err) => { log('quips', id, n, err || ''); sendSettings('quips:progress', { text: `${id}: ${err ? '失败 ' + err : n + ' 句'}` }); });
     for (const [id, lines] of Object.entries(r.quips)) {
       const prev = (st.byCharacter[id] || []).filter((x) => !lines.includes(x));
       st.byCharacter[id] = [...lines, ...prev].slice(0, keep);
@@ -943,6 +958,7 @@ function pushData() {
     snapshots: Object.fromEntries(Object.entries(state.data.snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
     usageRates, quotaProviderIds: quotaIds, quotaRoute, hiddenProviderIds,
+    quotaRoutes: Object.fromEntries(Object.entries(quotaRoutes).map(([tool, route]) => [tool, { mode: route.mode, id: route.id }])),
     portrait,
     giftClaims: (state.data.giftClaims || []).filter((c) => !c.claimed && !c.resolved && (!c.providerId || quotaIds.includes(c.providerId))),
     snapAvailable: winsnap.available(), refreshing, launchLabel: (launcher.resolve(launchTarget, launchCfg()) || {}).label || null,
@@ -1184,6 +1200,48 @@ function checkGiftReminders() {
 }
 
 // ---------- 刷新 ----------
+function observeWallets(samples) {
+  const accounts = state.data.walletAccounts || (state.data.walletAccounts = {});
+  const wallets = new Map();
+  for (const { provider: p, snapshot: snap } of samples) {
+    const previous = state.data.snapshots[p.id];
+    const wallet = walletIdentity(p, snap.ok ? snap : previous);
+    if (!wallet) continue;
+    if (!wallets.has(wallet)) wallets.set(wallet, { winner: null, previous: null, ledger: null, routes: [] });
+    const group = wallets.get(wallet);
+    group.routes.push(p);
+    if (snap.ok && !snap.stale && (!group.winner || (snap.at || 0) > (group.winner.snapshot.at || 0))) {
+      group.winner = { provider: p, snapshot: snap };
+    }
+    if (walletIdentity(p, previous) === wallet && (!group.previous || previous.at > group.previous.at)) {
+      group.previous = previous;
+      group.ledger = state.data.ledgers[p.id];
+    }
+  }
+  for (const [wallet, group] of wallets) {
+    if (!group.winner) continue;
+    const { provider, snapshot } = group.winner;
+    const prior = accounts[wallet];
+    if (prior?.snapshot?.at > snapshot.at) {
+      for (const route of group.routes) state.data.ledgers[route.id] = prior.ledger;
+      continue;
+    }
+    const previous = prior?.snapshot || group.previous;
+    const ledger = notifyEngine.updateLedger(prior?.ledger || group.ledger, snapshot.balance, snapshot.currency);
+    accounts[wallet] = { ledger, snapshot: { ok: true, at: snapshot.at, balance: snapshot.balance, currency: snapshot.currency,
+      granted: snapshot.granted, extra: { isAvailable: snapshot.extra?.isAvailable } } };
+    usageRate.sample(provider, snapshot, config.data.refresh.intervalSec);
+    for (const route of group.routes) {
+      state.data.ledgers[route.id] = ledger;
+      usageRate.share(route, wallet);
+    }
+    if (!idleProvider(provider, snapshot) || !previous || previous.balance !== snapshot.balance) {
+      for (const event of notifyEngine.diffSnapshots(previous, snapshot, provider, config.data.notify)) pushNotification(event, provider.id);
+    }
+  }
+  return wallets;
+}
+
 async function refreshAll({ force = false, reason = 'timer' } = {}) {
   if (refreshing) return;
   syncQuotaRoutes();
@@ -1200,23 +1258,29 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     syncQuotaRoutes();
     const active = enabledProviders();
     const activeById = new Map(active.map((provider) => [provider.id, provider]));
+    const samples = list.flatMap((provider, index) => {
+      const activeSource = activeById.get(provider.id);
+      if (!activeSource) return [];
+      const sameDefinition = JSON.stringify(activeSource) === requestedSources[index];
+      if (!sameDefinition && quotaSourceIdentity(activeSource) !== quotaSourceIdentity(JSON.parse(requestedSources[index]))) return [];
+      return [{ provider, snapshot: results[index], index, sameDefinition }];
+    });
+    const wallets = observeWallets(samples);
     let failedCount = 0;
     const networkFailures = new Set();
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i]; const s = results[i];
-      const activeSource = activeById.get(p.id);
-      if (!activeSource) continue;
-      const sameDefinition = JSON.stringify(activeSource) === requestedSources[i];
-      if (!sameDefinition && quotaSourceIdentity(activeSource) !== quotaSourceIdentity(JSON.parse(requestedSources[i]))) continue;
+    for (const { provider: p, snapshot: s, index: i, sameDefinition } of samples) {
       const prev = state.data.snapshots[p.id];
-      usageRate.sample(p, s, config.data.refresh.intervalSec);
+      const wallet = walletIdentity(p, s.ok ? s : prev);
+      if (!wallet) usageRate.sample(p, s, config.data.refresh.intervalSec);
+      else if (!wallets.get(wallet)?.winner) usageRate.sample(p, null);
+      if (!wallet && prev && walletIdentity(p, prev) && s.ok) delete state.data.ledgers[p.id];
       if (s.ok) {
         // 余额类：记账 + 体型基准
         if (s.balance === null && Number.isFinite(s.usedTotal)) {
           // 只有累计用量（不限额令牌）：把 -用量 当作余额记账，得到今日已用
           state.data.ledgers[p.id] = notifyEngine.updateLedger(state.data.ledgers[p.id], -s.usedTotal, (s.currency || 'USD') + '#used');
         } else if (s.balance !== null && s.balance !== undefined) {
-          state.data.ledgers[p.id] = notifyEngine.updateLedger(state.data.ledgers[p.id], s.balance, s.currency);
+          if (!wallet && !s.stale) state.data.ledgers[p.id] = notifyEngine.updateLedger(state.data.ledgers[p.id], s.balance, s.currency);
           const mx = state.data.maxBalanceSeen[p.id] || 0;
           if (s.balance > mx) state.data.maxBalanceSeen[p.id] = s.balance;
           const full = p.type === 'deepseek' ? (Number(config.data.appearance.fullAmountCNY) || 100) : Math.max(state.data.maxBalanceSeen[p.id] || 0, s.currency === 'USD' ? 20 : 100);
@@ -1226,7 +1290,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
         noteQuotaActivity(p, s, prev, now);
         // T-185：隐藏中的源连模型/公告提醒也不弹（数据照旧更新，恢复后不补发旧消息）。
         const hidden = idleProvider(p, s);
-        const events = hidden ? [] : notifyEngine.diffSnapshots(prev, s, p, config.data.notify);
+        const events = hidden || wallet ? [] : notifyEngine.diffSnapshots(prev, s, p, config.data.notify);
         for (const ev of events) {
           const n = pushNotification(ev, p.id);
           if (ev.claim && n) { n.claimKey = ev.claim.key; if (upsertGiftClaim(p, ev.claim, n) === 'exists') n.read = true; }
@@ -1419,8 +1483,22 @@ function checkActivity() {
     const routesChanged = syncQuotaRoutes();
     const a = activity.detect(config.data.activity, config.data.providers || [], agents());
     const changed = a.active !== lastActivity.active;
-    const hasCodexQuota = quotaRoutes.codex?.mode === 'matched' || enabledProviders().some((p) => p.type === 'codex');
-    const nextCodexWorking = hasCodexQuota && codexTurnActive(codexHome());
+    const now = Date.now();
+    const home = codexHome();
+    const nextCodexWorking = codexTurnActive(home, now);
+    const zcodeDir = config.data.activity.zcodeDir;
+    const lockRoot = lockedProjectRoot();
+    const projectRoot = lockRoot || quotaProjectRoot();
+    const scope = JSON.stringify([zcodeDir, projectRoot]);
+    if (scope !== railHostSample.scope || now - railHostSample.at >= 2000) {
+      railHostSample = { at: now, scope, hosts: hostModel.runningHosts({ home: homeDir(), zcodeDir, projectRoot, now }) };
+    }
+    const running = [...railHostSample.hosts];
+    if (nextCodexWorking && (!lockRoot || codexTurnActive(home, now, lockRoot))) running.push('codex');
+    if (running.join() !== runningRailHosts.join()) {
+      runningRailHosts = running;
+      refreshCharRail({ force: true });
+    }
     const codexWorkingChanged = codexWorking !== nextCodexWorking;
     codexWorking = nextCodexWorking;
     lastActivity = a;
@@ -1471,7 +1549,7 @@ function createPetWindow() {
     width, height, x: Math.round(x), y: Math.round(y),
     transparent: true, frame: false, resizable: false, movable: false, minimizable: false, maximizable: false,
     skipTaskbar: true, hasShadow: false, alwaysOnTop: !!config.data.appearance.alwaysOnTop, show: false, focusable: true,
-    title: 'ToolPerch', icon: path.join(ASSETS, 'app.ico'), backgroundColor: '#00000000',
+    title: 'Spectretta', icon: path.join(ASSETS, 'app.ico'), backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false, spellcheck: false },
   });
   petWin.setMenu(null);
@@ -1521,7 +1599,7 @@ function ensureOnScreen() {
 function openSettings(tab) {
   if (settingsWin && !settingsWin.isDestroyed()) { if(settingsWin.isMinimized())settingsWin.restore();settingsWin.show(); settingsWin.focus(); if (tab) sendSettings('goto', tab); return; }
   settingsWin = new BrowserWindow({
-    width: 960, height: 700, minWidth: 760, minHeight: 520, skipTaskbar: false, minimizable: true, title: 'ToolPerch · 设置', icon: path.join(ASSETS, 'app.ico'), autoHideMenuBar: true, backgroundColor: '#f6f7fb',
+    width: 960, height: 700, minWidth: 760, minHeight: 520, skipTaskbar: false, minimizable: true, title: 'Spectretta · 设置', icon: path.join(ASSETS, 'app.ico'), autoHideMenuBar: true, backgroundColor: '#f6f7fb',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false, spellcheck: false },
   });
   settingsWin.setMenu(null);
@@ -1544,7 +1622,7 @@ function openAgentMap() {
   if (!canUsePm()) return openSettings('components');
   if (agentMapWin && !agentMapWin.isDestroyed()) { if (agentMapWin.isMinimized()) agentMapWin.restore(); agentMapWin.show(); agentMapWin.focus(); return; }
   agentMapWin = new BrowserWindow({
-    width: 1180, height: 800, minWidth: 780, minHeight: 560, skipTaskbar: false, minimizable: true, title: 'ToolPerch · Agent 架构', icon: path.join(ASSETS, 'app.ico'), autoHideMenuBar: true, backgroundColor: '#f2f5fa',
+    width: 1180, height: 800, minWidth: 780, minHeight: 560, skipTaskbar: false, minimizable: true, title: 'Spectretta · Agent 架构', icon: path.join(ASSETS, 'app.ico'), autoHideMenuBar: true, backgroundColor: '#f2f5fa',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false, spellcheck: false },
   });
   agentMapWin.setMenu(null);
@@ -1557,7 +1635,7 @@ function openModuleTree() {
   if (!canUsePm()) return openSettings('components');
   if (moduleTreeWin && !moduleTreeWin.isDestroyed()) { if (moduleTreeWin.isMinimized()) moduleTreeWin.restore(); moduleTreeWin.show(); moduleTreeWin.focus(); return; }
   moduleTreeWin = new BrowserWindow({
-    width: 760, height: 640, minWidth: 480, minHeight: 360, skipTaskbar: true, title: 'ToolPerch · 模块进度', icon: path.join(ASSETS, 'app.ico'), autoHideMenuBar: true, backgroundColor: '#f2f5fa',
+    width: 760, height: 640, minWidth: 480, minHeight: 360, skipTaskbar: true, title: 'Spectretta · 模块进度', icon: path.join(ASSETS, 'app.ico'), autoHideMenuBar: true, backgroundColor: '#f2f5fa',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false, spellcheck: false },
   });
   moduleTreeWin.setMenu(null);
@@ -1577,7 +1655,8 @@ let charRailLoadDone = false, charRailNoProject = false, charRailLastResizeLog =
 let charRailRadar = null, charRailPrevConfirmTotal = null, charRailRelevant = 0, charRailCloseTimer = null;
 let charRailSummoned = false, charRailPinned = false, charRailHideTimer = null, charRailLeaveTimer = null;
 // 隐藏（summon 未召唤）时不必每 30 秒都跑雷达：距上次成功刷新 <90 秒直接跳过这一 tick。
-let charRailLastOkAt = 0;
+let charRailLastOkAt = 0, charRailRefreshPending = false;
+let charRailRecoveryTimer = null, charRailCrashes = [];
 // T-073：ziagent 小气泡/悬停卡与桌宠主气泡互斥。卡片打开时先把值守条事件气泡收进 deferred，
 // 卡片收起后再按新鲜 TTL 补显；主气泡那边由 charrail-overlay 通知让位/恢复。
 let charRailOverlay = bubbleYield.overlayState(null);
@@ -1619,8 +1698,9 @@ function hostActiveOf(host, now = Date.now()) {
 }
 // 当前活动的工具 → 团队宿主；用于过滤时不把「正在用的 ZCode」当闲置源藏掉。
 function currentHostName() {
-  const tool = (lastActivity && lastActivity.active) || (foreground && foreground.tool) || '';
-  return alertPolicy.hostForTool(tool) || '';
+  const focused = alertPolicy.hostForTool(foreground && foreground.tool);
+  if (focused) return focused;
+  return runningRailHosts.length === 1 ? runningRailHosts[0] : '';
 }
 // 召唤花名册：所有已知模型角色（relay/Claude 被禁用时不出现），没额度也留一个灰点。
 function rosterCharacters() {
@@ -1885,7 +1965,7 @@ function charRailProjectMissReason(info) {
   }
   return `没有找到带 .team 的项目（${(info && info.reason) || 'none'}；尝试来源 ${tried}）`;
 }
-function charRailProject(force = false) {
+function charRailProject(force = false, allowFallback = true) {
   if (!canUsePm()) return '';
   const now = Date.now();
   if (!force && charRailRoot && now - charRailRootAt < CHARRAIL_PROJECT_TTL) return charRailRoot;
@@ -1904,7 +1984,7 @@ function charRailProject(force = false) {
       const record = typeof state !== 'undefined' && state.data ? state.data.projectFallback : null;
       if (record && typeof projectTarget !== 'undefined' && projectTarget.fallbackProject) fallback = projectTarget.fallbackProject(record, { now });
     } catch (_) { fallback = null; }
-    if (fallback) {
+    if (fallback && allowFallback) {
       log('charrail project fallback:', fallback.root, '原因：' + detail);
       root = fallback.root;
       detail = '';
@@ -1935,7 +2015,7 @@ function createCharRailWindow() {
     width: place.width, height: place.height, x: place.x, y: place.y,
     transparent: true, frame: false, resizable: false, skipTaskbar: true, hasShadow: false,
     alwaysOnTop: true, show: false, focusable: false, backgroundColor: '#00000000',
-    title: 'ToolPerch · 角色值守条',
+    title: 'Spectretta · 角色值守条',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false, spellcheck: false },
   });
   charRailLoadDone = false;
@@ -1949,21 +2029,37 @@ function createCharRailWindow() {
     const { level, message, lineNumber, sourceId } = ev;
     if ((level !== 'info' && level !== 'debug') || process.env.AIPET_DEBUG) log('[charrail]', message, sourceId ? `(${path.basename(String(sourceId))}:${lineNumber})` : '');
   });
-  charRailWin.webContents.on('render-process-gone', (e, details) => {
+  const win = charRailWin;
+  function recover(reason) {
+    if (win !== charRailWin || win.isDestroyed()) return;
+    log('charrail recovery', reason);
+    clearCharRailPreview();
     resetCharRailOverlay();
-    log('charrail renderer gone', details && details.reason);
-  });
-  charRailWin.webContents.on('did-fail-load', (e, code, description) => {
-    resetCharRailOverlay();
-    log('charrail load failed', code, description);
+    clearCharRailConversation();
+    charRailPinned = false;
+    win.destroy();
+    const now = Date.now();
+    charRailCrashes = charRailCrashes.filter(at => now - at < 60000);
+    charRailCrashes.push(now);
+    if (quitting || !charRailEnabled() || charRailCrashes.length > 3) return;
+    clearTimeout(charRailRecoveryTimer);
+    charRailRecoveryTimer = setTimeout(() => {
+      charRailRecoveryTimer = null;
+      if (!quitting && charRailEnabled()) { createCharRailWindow(); refreshCharRail({ force: true }); }
+    }, charRailCrashes.length * 500);
+  }
+  win.webContents.on('render-process-gone', (_event, details) => recover(details.reason));
+  win.webContents.on('did-fail-load', (_event, code, description, _url, mainFrame) => {
+    if (mainFrame !== false && code !== -3) recover(description);
   });
   charRailWin.webContents.on('did-finish-load', () => {
     charRailLoadDone = true;
+    if (charRailModel) sendCharRailData();
     log('charrail load done');
     // 先按初始尺寸显示，不等 resize：隐藏窗口里渲染端的旧实现可能永远量不到尺寸。
     applyCharRailVisibility('load');
   });
-  charRailWin.loadFile(path.join(ROOT, 'src', 'renderer', 'charrail.html'));
+  charRailWin.loadFile(path.join(ROOT, 'src', 'renderer', 'charrail.html')).catch(error => recover(error.message));
   charRailWin.on('closed', () => { charRailWin = null; charRailLoadDone = false; resetCharRailOverlay(); clearCharRailPreview(); });
   return charRailWin;
 }
@@ -1999,10 +2095,7 @@ function clearCharRailConversation() {
 function charRailShowable() {
   const mode = charRailModeValue();
   const petVisible = !!petWin && !petWin.isDestroyed() && petWin.isVisible();
-  const relevantOk = mode !== 'summon' || charRailRelevant > 0;
-  const ready = mode === 'summon'
-    ? (charRailReadyData && relevantOk)
-    : (charRailReadyData || (charRailLoadDone && !charRailNoProject));
+  const ready = charRailLoadDone && charRailReadyData && charRailRelevant > 0;
   return charRailEnabled() && petVisible && (mode === 'always' || charRailSummoned) && ready;
 }
 
@@ -2104,6 +2197,7 @@ function stopCharRailPolling() { clearInterval(charRailTimer); charRailTimer = n
 function syncCharRail() {
   if (!charRailEnabled()) {
     stopCharRailPolling();
+    clearTimeout(charRailRecoveryTimer); charRailRecoveryTimer = null; charRailCrashes = [];
     clearCharRailTimers();
     resetCharRailOverlay();
     clearCharRailPreview();
@@ -2192,6 +2286,7 @@ function charRailLiveInfo(host, projectRoot) {
   const family = (providers.TYPE_META[provider.type] || {}).family || null;
   const badge = harnessKind.sourceBadge(family);
   live.providerId = provider.id;
+  live.providerType = provider.type;
   live.sourceLabel = provider.name || provider.label || provider.id;
   live.sourceKind = badge ? badge.kind : null;
   live.snapshot = state.data.snapshots[provider.id] || null;
@@ -2206,12 +2301,14 @@ function charRailLiveInfo(host, projectRoot) {
  */
 async function refreshCharRail(options = {}) {
   if (!charRailEnabled()) return;
-  if (!charRailWin || charRailWin.isDestroyed() || charRailBusy) return;
+  if (!charRailWin || charRailWin.isDestroyed()) return;
+  if (charRailBusy) { charRailRefreshPending ||= !!options.force; return; }
+  const sourceWindow = charRailWin;
   // 值守条隐藏且 90 秒内刚刷新成功：这次 30 秒 tick 直接跳过；展开/常显仍按 30 秒刷新。
   if (!options.force && charRailModeValue() !== 'always' && !charRailSummoned
     && charRailLastOkAt && Date.now() - charRailLastOkAt < 90000) return;
-  const root = charRailProject();
-  if (!root) { hideCharRail(charRailProject.detail || '没有找到带 .team 的项目'); return; }
+  const root = charRailProject(!!options.force, !runningRailHosts.length);
+  if (!root && !runningRailHosts.length) { hideCharRail(charRailProject.detail || '没有找到带 .team 的项目'); return; }
   if (charRailPrevRoot && charRailPrevRoot !== root) clearCharRailPreview();
   if (!options.force && charRailModel) {
     const generated = Date.parse(charRailModel.generatedAt || '');
@@ -2219,11 +2316,11 @@ async function refreshCharRail(options = {}) {
   }
   charRailBusy = true;
   try {
-    const radar = await teamRadar.readRadar({ projectRoot: root, userDataDir: userData, claudeDirs: transcriptDirs('claude') });
+    const radar = root ? await teamRadar.readRadar({ projectRoot: root, userDataDir: userData, claudeDirs: transcriptDirs('claude') }) : { hosts: [], lanes: [], live: [], project: null };
     const now = Date.now();
     // ZCode 的 zhipu 默认映射先按 DB 实际模型改掉，再挡掉已禁用 provider 与不活跃耗尽源。
-    await applyActualHostModel(radar, root);
-    if (!canUsePm()) return;
+    if (root) await applyActualHostModel(radar, root);
+    if (!charRailEnabled() || sourceWindow !== charRailWin) return;
     filterDisabledHosts(radar);
     const activityByHost = recentCharRailActivity();
     visibleRadarHosts(radar, now, Object.keys(activityByHost).filter((host) =>
@@ -2231,7 +2328,7 @@ async function refreshCharRail(options = {}) {
     // 托盘角标和值守条共用这一次雷达结果；不再单独起第二个定时器。
     applyTeamPulse(radar);
     const ledger = await charrail.readEventLedger(userData);
-    if (!canUsePm()) return;
+    if (!charRailEnabled() || sourceWindow !== charRailWin) return;
     const sameProject = charRailPrevRoot === root;
     const events = charrail.collectEvents({ prev: sameProject ? charRailPrev : null, next: radar });
     charRailRadar = radar;
@@ -2242,7 +2339,7 @@ async function refreshCharRail(options = {}) {
     const railMode = charRailModeValue();
     const lockRoot = lockedProjectRoot();
     const model = charrail.buildRail({
-      radar, rates: charRailRates(radar), now, currentHost, activityByHost,
+      radar, rates: charRailRates(radar), now, currentHost, activityByHost, runningHosts: runningRailHosts,
       knownCharacters: rosterCharacters(),
       // 悬停卡需要区分「已锁定」与「跟随最近输入」，不能只显示项目名。
       projectMode: lockRoot ? 'locked' : 'auto',
@@ -2292,7 +2389,7 @@ async function refreshCharRail(options = {}) {
       const event = planned.toast;
       const onClick = event.type === 'submitted'
         ? () => openAcceptancePanel({ root, id: event.id, source: event.source }) : undefined;
-      notifyToast(`ToolPerch · ${event.hostLabel || event.host}`, charrail.bubbleText(event), onClick);
+      notifyToast(`Spectretta · ${event.hostLabel || event.host}`, charrail.bubbleText(event), onClick);
     }
     // T-073：悬停卡/工单卡打开期间不抢事件气泡，先排队，卡片收起后补显。
     if (charRailOverlay.cards) {
@@ -2310,6 +2407,7 @@ async function refreshCharRail(options = {}) {
     charRailRoot = root;
     charRailModel = model;
     charRailReadyData = model.entries.length > 0;
+    if (!charRailReadyData) { clearCharRailPreview(); resetCharRailOverlay(); charRailPinned = false; }
     charRailLastOkAt = Date.now();
     charRailNoProject = !charRailReadyData;
     // 「N 项等你确认」每天最多一次；首次快照只记基线，避免启动就弹。
@@ -2322,12 +2420,12 @@ async function refreshCharRail(options = {}) {
       saveAlertPolicy(digest.policy);
       if (digest.allow) {
         const title = `${model.totals.confirm} 项等你确认`;
-        const first = model.entries.flatMap((entry) => entry.tickets || []).find((ticket) => ticket.lane === 'confirm');
+        const first = charrail.radarItems(radar).find((ticket) => ticket.lane === 'confirm');
         const more = model.totals.confirm > 1 ? ` 等 ${model.totals.confirm} 项` : '';
         const body = first
           ? `${first.id} ${first.title}${more}；打开项目进度，在「等你确认」点通过或标有问题`
           : '打开项目进度，在「等你确认」点通过或标有问题';
-        if (digest.channel === 'toast') notifyToast('ToolPerch · 等你确认', body);
+        if (digest.channel === 'toast') notifyToast('Spectretta · 等你确认', body);
         else if (digest.channel === 'bubble') sendQuietNotice({ kind: 'confirm-digest', title, body });
       }
     }
@@ -2344,6 +2442,7 @@ async function refreshCharRail(options = {}) {
     hideCharRail();
   } finally {
     charRailBusy = false;
+    if (charRailRefreshPending) { charRailRefreshPending = false; refreshCharRail({ force: true }); }
   }
 }
 
@@ -2705,14 +2804,14 @@ function petMenuModel() {
 function updateTrayMenu() {
   if (!tray) return;
   tray.setContextMenu(Menu.buildFromTemplate(buildMenuTemplate()));
-  const base = teamPulse?.tooltip || 'ToolPerch';
+  const base = teamPulse?.tooltip || 'Spectretta';
   tray.setToolTip(quotaReminderCount() ? `${base} · 额度提醒` : base);
 }
 function createTray() {
   try {
     const img = nativeImage.createFromPath(path.join(ASSETS, 'app.ico'));
     tray = new Tray(img);
-    tray.setToolTip('ToolPerch');
+    tray.setToolTip('Spectretta');
   tray.on('click', () => { setPetVisible(true); sendPet('cmd', { name: 'bubble' }); });
   tray.on('double-click', () => openSettings('providers'));
     updateTrayMenu();
@@ -3078,7 +3177,7 @@ function openTransferPicker(source) {
   if (source === undefined && !sourceReadable(resolved)) resolved = defaultHandoffSource();
   closePanel();
   if (process.env.AIPET_DEBUG) log('openTransferPicker source', resolved && resolved.title || '(none)');
-  const win = new BrowserWindow({width:300,height:380,frame:false,transparent:true,resizable:false,skipTaskbar:true,alwaysOnTop:true,show:false,hasShadow:false,parent:petWin,title:'ToolPerch：工具转接',
+  const win = new BrowserWindow({width:300,height:380,frame:false,transparent:true,resizable:false,skipTaskbar:true,alwaysOnTop:true,show:false,hasShadow:false,parent:petWin,title:'Spectretta：工具转接',
     webPreferences:{preload:path.join(__dirname,'preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:false,spellcheck:false}});
   const targetStarted = Date.now();
   const targetList = launchTargets();
@@ -3276,7 +3375,7 @@ function handoffAction({ action, id } = {}) {
       lastSaid = JSON.stringify(view);
       setPetVisible(true);
       sendPet('handoff', view);
-      if (tray) tray.setToolTip(`ToolPerch · 已交回：${job.engageId}`);
+      if (tray) tray.setToolTip(`Spectretta · 已交回：${job.engageId}`);
       updateTrayMenu();
       log('engage return receipt', receipt.handoffFile, receipt.returnedMarker || '(no repo marker)');
     } catch (e) {
@@ -3367,7 +3466,7 @@ function announceExternalHandoff(latest) {
     setPetVisible(true);
     lastSaid = JSON.stringify(view);
     sendPet('handoff', view);
-    if (tray) tray.setToolTip(`ToolPerch · 交接更新：${note.body}`);
+    if (tray) tray.setToolTip(`Spectretta · 交接更新：${note.body}`);
     updateTrayMenu();
     log('external handoff bubble', decision.reason, latest.file, 'host', tool);
     return;
@@ -3409,7 +3508,7 @@ function announceExternalHandoff(latest) {
   setPetVisible(true);
   lastSaid = JSON.stringify(view);
   sendPet('handoff', view);
-  if (tray) tray.setToolTip(`ToolPerch · 新交接：${note.body}`);
+  if (tray) tray.setToolTip(`Spectretta · 新交接：${note.body}`);
   updateTrayMenu();
   log('external handoff', decision.reason, latest.file, 'host', tool, view.canMarkReturned ? 'can-return' : '', up.merged ? 'merged' : 'new');
 }
@@ -3431,15 +3530,15 @@ function markExternalHandoffBaseline() {
   externalHandoffAt = latest?.at || Date.now();
   externalHandoffSuppressUntil = Date.now() + 4000;
 }
-function transcriptDirs(kind) {
-  if (kind === 'codex') return [codexHome()];
-  if (kind === 'cursor') return [cursorDbPath() || cursorModel.DEFAULT_DB];
+function transcriptDirs(kind, cfg = config.data) {
+  if (kind === 'codex') return [cfg.providers?.find(p => p.type === 'codex' && p.codexHome)?.codexHome || cfg.activity?.codexDir || path.join(homeDir(), '.codex')];
+  if (kind === 'cursor') return [cfg.providers?.find(p => p.type === 'cursor' && p.dbPath)?.dbPath || cursorModel.DEFAULT_DB];
   if (kind === 'dsh') return [process.env.DSH_HOME || path.join(homeDir(), '.dsh')];
-  if (kind === 'workbuddy') return [agents().find(a=>a.id==='workbuddy')?.sessionHome || process.env.WORKBUDDY_HOME || path.join(homeDir(), '.workbuddy')];
-  if (kind === 'zcode') return [(config.data.activity || {}).zcodeDir || process.env.ZCODE_HOME || path.join(homeDir(), '.zcode')];
+  if (kind === 'workbuddy') return [(cfg.agents || []).find(a=>a.id==='workbuddy')?.sessionHome || process.env.WORKBUDDY_HOME || path.join(homeDir(), '.workbuddy')];
+  if (kind === 'zcode') return [(cfg.activity || {}).zcodeDir || process.env.ZCODE_HOME || path.join(homeDir(), '.zcode')];
   if (kind === 'minimax') return [((AGENT_PRESETS.find((a) => a.id === 'minimax-code') || {}).sessionDb) || path.join(homeDir(), '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite')];
-  if (kind === 'qoder') return [(agents().find((a) => a.id === 'qoder' && a.dir) || AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir || path.join(homeDir(), '.qoder-cn', 'projects')];
-  return activity.detectClaudeDirs(config.data.activity || {});
+  if (kind === 'qoder') return [((cfg.agents || []).find((a) => a.id === 'qoder' && a.dir) || AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir || path.join(homeDir(), '.qoder-cn', 'projects')];
+  return activity.detectClaudeDirs(cfg.activity || {});
 }
 // 桌面目标没法知道用户何时发送：盯新 AI 的对话记录，接手指令出现了就说一声并收起；读不到记录的工具照旧定时收起
 function watchReceived(job, targetId, spec) {
@@ -3562,7 +3661,7 @@ async function runHandoff(targetId, spec, src, pin, { direct = false, summaryOnl
         }
         const q = config.data.quips || {};
         file = await handoffApi.run({ kind: srcKind, dirs: transcriptDirs(srcKind), winTitle: src.title, session: pin && pin.kind === srcKind ? pin.file : undefined, prepared, api: { apiKey: quipsKey(), baseUrl: q.baseUrl, model: q.model }, chat: handoffModel.chat, request: (url, options) => {
-            if (!canUseHandoff()) throw new Error('交接扩展已停用');
+            if (!canUseHandoff()) throw new Error('Spectretta Relay已停用');
             return modelRequest(url, options);
           },
           history: state.data.handoffTimings,
@@ -3815,16 +3914,33 @@ function setAppearance(patch) {
   pushData();
 }
 
-function startupLnk() { return path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', EDITION.oldName + '.lnk'); }
+function startupLnk(name = 'Spectretta') {
+  return path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', name + '.lnk');
+}
+function ownedStartupLinks() {
+  return ['Spectretta', 'ToolPerch', 'AI桌宠', EDITION.oldName].map(startupLnk).filter(file => {
+    try {
+      const link = shell.readShortcutLink(file);
+      if (path.relative(path.dirname(process.execPath), path.dirname(link.target)) !== '') return false;
+      return app.isPackaged
+        ? ['spectretta.exe', 'toolperch.exe', 'ai 桌宠.exe', 'ai桌宠.exe'].includes(path.basename(link.target).toLowerCase())
+        : path.relative(link.target, process.execPath) === '' && link.args === '"' + ROOT + '"';
+    } catch { return false; }
+  });
+}
 function setAutostart(on) {
-  config.data.autostart = !!on; config.saveSoon();
   try {
-    if (!on) { if (fs.existsSync(startupLnk())) fs.unlinkSync(startupLnk()); }
-    else if (!fs.existsSync(startupLnk())) {
-      const ps = `$ws = New-Object -ComObject WScript.Shell; $l = $ws.CreateShortcut(${JSON.stringify(startupLnk()).replace(/"/g, "'")}); $l.TargetPath = ${JSON.stringify(process.execPath).replace(/"/g, "'")}; $l.Arguments = '${app.isPackaged ? '' : '"' + ROOT.replace(/\\/g, '\\\\') + '"'}'; $l.WorkingDirectory = ${JSON.stringify(app.isPackaged ? path.dirname(process.execPath) : ROOT).replace(/"/g, "'")}; $l.IconLocation = ${JSON.stringify(app.isPackaged ? process.execPath : path.join(ASSETS, 'app.ico')).replace(/"/g, "'")}; $l.Save()`;
-      const enc = Buffer.from(ps, 'utf16le').toString('base64');
-      require('child_process').execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', enc], (err) => { if (err) log('autostart lnk failed', err.message); });
+    const links = ownedStartupLinks();
+    const current = startupLnk();
+    if (on) {
+      if (fs.existsSync(current) && !links.includes(current)) throw new Error('同名启动项已被其他安装使用');
+      if (!shell.writeShortcutLink(current, 'create', { target: process.execPath,
+        args: app.isPackaged ? '' : '"' + ROOT + '"', cwd: app.isPackaged ? path.dirname(process.execPath) : ROOT,
+        icon: app.isPackaged ? process.execPath : path.join(ASSETS, 'app.ico'), iconIndex: 0 })) throw new Error('无法写入启动项');
     }
+    for (const file of links) if (!on || file !== current) fs.unlinkSync(file);
+    config.data.autostart = !!on;
+    config.saveSoon();
   } catch (e) { log('autostart failed', e.message); }
   updateTrayMenu();
 }
@@ -3924,7 +4040,7 @@ function ensurePetMenuWindow() {
     width: 200, height: 200, x: -10000, y: -10000,
     transparent: true, frame: false, resizable: false, skipTaskbar: true, hasShadow: false,
     alwaysOnTop: true, show: false, focusable: true, backgroundColor: '#00000000',
-    title: 'ToolPerch · 菜单',
+    title: 'Spectretta · 菜单',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false, spellcheck: false },
   });
   win.setMenu(null);
@@ -4150,7 +4266,7 @@ function assertPmPanel(event) {
 
 ipcMain.handle('project:read', (e, directory, options) => {
   const isProjectWindow = [panelWin, agentMapWin].some((window) => window && !window.isDestroyed() && e.sender === window.webContents);
-  if (!canUsePm() || !isProjectWindow) throw new Error('请在设置中连接 Project Team PM');
+  if (!canUsePm() || !isProjectWindow) throw new Error('请在设置中连接 Schlenk');
   // 「刷新」强制重读：只清缓存，不无条件失效；不传 force 的行为一字不变。
   if (options && options.force) {
     projectStatus.clearProjectStatusCache();
@@ -4162,7 +4278,7 @@ ipcMain.handle('project:read', (e, directory, options) => {
 // Claude Code 会话候选：窗口不在前台也能从 transcript 认出项目/标题/最近真人输入。
 ipcMain.handle('project:candidates', (e) => {
   const isProjectWindow = [panelWin, agentMapWin].some((window) => window && !window.isDestroyed() && e.sender === window.webContents);
-  if (!canUsePm() || !isProjectWindow) throw new Error('请在设置中连接 Project Team PM');
+  if (!canUsePm() || !isProjectWindow) throw new Error('请在设置中连接 Schlenk');
   return claudeSessions.projectCandidates({ dirs: transcriptDirs('claude'), now: Date.now() });
 });
 
@@ -4291,14 +4407,38 @@ ipcMain.handle('agents:presets', async () => { await launcher.discover(AGENT_PRE
 ipcMain.handle('launch:defaults', async () => { await launcher.discover(agents()); return { ...launcher.defaults(), ...agentLaunch() }; });
 ipcMain.handle('environment:scan', async (e, draft) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可检查本机环境');
-  const next = draft && typeof draft === 'object' ? deepMerge(config.data, draft) : config.data;
+  const next = { ...config.data, ...Object.fromEntries(['agents', 'launch', 'activity'].filter(k => draft?.[k]).map(k => [k, draft[k]])) };
   const definitions = require('./tool-registry').definitions(next);
   await launcher.discover(definitions.map(t => t.agent || t.preset).filter(Boolean), { force: true });
   launchCache = null; charCache = null;
   const specs = { ...launcher.defaults(), ...Object.fromEntries(definitions.filter(t=>t.agent||t.preset).map(t=>[t.id,launcher.agentSpec(t.agent||t.preset)])) };
   for (const [id, override] of Object.entries(next.launch || {})) if (override?.kind) specs[id] = launcher.resolve(id, next.launch);
-  const routes = detectQuotaRoutes(next, { home: homeDir(), projectRoots: { zcode: quotaProjectRoot() } });
-  return require('./tool-registry').inspect(next, specs, { quotaRoutes: routes, available: launcher.localAvailable, modelInfo: (id,a)=>agentModel.info(id,a), cursorInfo:()=>cursorModel.info((next.providers||[]).find(p=>p.type==='cursor')?.dbPath) });
+  const zcodeProject = quotaProjectRoot();
+  const projectRoot = lockedProjectRoot() || zcodeProject || (canUsePm() && currentProjectWorkspace()?.project) || '';
+  const home = homeDir();
+  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const kinds = [...new Set(definitions.map(t => t.transcript).filter(Boolean))];
+  const readable = await Promise.all(kinds.map(async kind => {
+    const dirs = transcriptDirs(kind, next);
+    if (!dirs.some(dir => fs.existsSync(dir))) return null;
+    const result = await sessionScan.recent({ kind, dirs, title: '' }, { timeout: 15000 }).catch(() => null);
+    return result?.list?.length ? kind : null;
+  }));
+  const modelInfo = (id, agent) => {
+    if (agent.modelFile) return agentModel.info(id, agent);
+    if (id === 'zcode') {
+      const dbPath = path.join(transcriptDirs(id, next)[0], 'cli', 'db', 'db.sqlite');
+      const model = hostModel.latest({ home, dbPath, projectRoot: zcodeProject || projectRoot });
+      return model?.modelId ? { ok: true, model: model.modelId, at: model.at } : null;
+    }
+    const harness = id === 'deepseek' ? 'dsh' : id;
+    return harnessModel.read({ harness, home, projectRoot })
+      || agentModel.info(id, agent);
+  };
+  return { projectRoot, ...require('./tool-registry').inspect(next, specs, {
+    readableKinds: readable.filter(Boolean), quotaRoutes: routes, available: launcher.localAvailable, modelInfo,
+    cursorInfo: () => cursorModel.info(next.providers.find(p => p.type === 'cursor')?.dbPath),
+  }) };
 });
 // 接手技能：安装器不再拷技能，由首启向导和设置页按工具部署/移除
 ipcMain.handle('skills:list', (e) => {
@@ -4309,7 +4449,7 @@ ipcMain.handle('skills:list', (e) => {
 });
 ipcMain.handle('skills:set', (e, patch) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可部署技能');
-  if (!canUseHandoff()) throw new Error('请在设置中启用交接扩展');
+  if (!canUseHandoff()) throw new Error('请在设置中启用Spectretta Relay');
   const source = path.join(componentRoots.handoff, 'skills');
   const tools = Array.isArray(patch && patch.tools) ? patch.tools.filter((id) => typeof id === 'string') : [];
   if (!tools.length) throw new Error('请先选择要部署技能的工具');
@@ -4319,11 +4459,17 @@ ipcMain.handle('skills:set', (e, patch) => {
 });
 ipcMain.handle('takeover:inspect', (e, ref) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可校验接手来源');
-  if (!canUseHandoff()) return { ok: false, error: '请在设置中启用交接扩展' };
+  if (!canUseHandoff()) return { ok: false, error: '请在设置中启用Spectretta Relay' };
   try {
     const r = require('./session-reader').readSession(ref);
     return {ok:true,ref:r.ref,kind:r.kind,project:handoffApi.sessionWorkspace(r),title:r.title,messages:r.messages.length,truncated:r.truncated,repaired:r.repaired};
   } catch(err) { return {ok:false,error:err.message}; }
+});
+ipcMain.handle('launch:test', (e, { id, override } = {}) => {
+  if (!fromSettingsWindow(e) || typeof id !== 'string') throw new Error('仅设置窗口可测试启动方式');
+  const launch = { ...agentLaunch() };
+  if (override?.kind) launch[id] = override;
+  return launcher.launch(id, launch);
 });
 // 「帮我找」：等一次本机扫描结束后按内置规则定位工具；用户填了自定义入口时不覆盖，只返回检测结果
 ipcMain.handle('launch:find', async (e, id) => {
@@ -4345,11 +4491,11 @@ ipcMain.handle('wsl:distros', async () => {
   wslDistroCache = { at: Date.now(), list };
   return list;
 });
-ipcMain.handle('quips:generate', (e) => {
+ipcMain.handle('quips:generate', (e, draft) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) {
     throw new Error('仅设置窗口可生成台词');
   }
-  return refreshQuips({ force: true });
+  return refreshQuips({ force: true, draft });
 });
 ipcMain.handle('quips:state', () => ({ updatedAt: (state.data.quips || {}).updatedAt || 0, lastError: (state.data.quips || {}).lastError || null, counts: Object.fromEntries(Object.entries((state.data.quips || {}).byCharacter || {}).map(([k, v]) => [k, v.length])), hasKey: !!quipsKey() }));
 ipcMain.on('open-external', (e, url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
@@ -4519,6 +4665,20 @@ ipcMain.handle('module-tree:open', async (e, request) => {
   if (!canUsePm() || !moduleTreeWin || moduleTreeWin.isDestroyed() || e.sender !== moduleTreeWin.webContents) throw new Error('仅协作看板窗口可打开路径');
   const kind = request && request.kind;
   const target = request && request.target;
+  if (kind === 'manager') {
+    const root = validProjectRoot(target);
+    if (!root) throw new Error('项目目录不存在');
+    let ticketIds = [];
+    try {
+      const view = await teamRadar.readRadar({ projectRoot: root, userDataDir: userData, claudeDirs: transcriptDirs('claude') });
+      ticketIds = charrail.radarItems(view).filter(t => t.lane === 'confirm').map(t => t.id);
+      const modules = JSON.parse(await fs.promises.readFile(path.join(root, '.team', 'modules.json'), 'utf8'));
+      const targets = ticketIds.map(id => modules.acceptanceManagers?.[id]);
+      if (targets.length && targets.every(t => t?.host === 'codex' && t.sessionId === targets[0]?.sessionId)
+        && await launcher.openManagerSession(targets[0])) return true;
+    } catch (error) { log('manager session lookup', error.code || error.name); }
+    return openAcceptancePanel({ root, id: ticketIds.length === 1 ? ticketIds[0] : '', reason: '在项目里选择待验收事项' });
+  }
   if (kind !== 'log' && kind !== 'dir') throw new Error('只能打开日志或工作树目录');
   if (typeof target !== 'string' || !path.isAbsolute(target)) throw new Error('路径无效');
   const info = await fs.promises.stat(target).catch(() => null);
@@ -4752,15 +4912,10 @@ app.whenReady().then(() => {
   powerMonitor.on('resume', () => setTimeout(() => refreshAll({ force: true, reason: 'resume' }), 5000));
   powerMonitor.on('resume', checkUpdatesOnResume);
   screen.on('display-metrics-changed', () => setTimeout(() => { updateScreenAreas(); ensureOnScreen(); updateCharRailPosition(true); }, 500));
-  // 旧版（1.0.4 及以前，散装 electron.exe）留下的自启快捷方式指向已卸载的目录：安装版每次启动按当前 exe 重写
-  if (!dataDirArg) {
-    if (app.isPackaged && fs.existsSync(startupLnk())) {
-      try { fs.unlinkSync(startupLnk()); } catch (_) { /* 删不掉就沿用旧的 */ }
-      setAutostart(true);
-    } else {
-      config.data.autostart = fs.existsSync(startupLnk());
-      updateTrayMenu();
-    }
+  if (IS_WIN && !dataDirArg) {
+    const links = ownedStartupLinks();
+    if (links.some(file => file !== startupLnk())) setAutostart(true);
+    else { config.data.autostart = links.length > 0; updateTrayMenu(); }
   }
   if (!app.isPackaged && process.env.AIPET_DEBUG_SCRIPT) {
     try { require(process.env.AIPET_DEBUG_SCRIPT)({ app, petWin: () => petWin, settingsWin: () => settingsWin, setAppearance, refreshAll, sendPet, checkWindows, currentSelection: characterSelection, openSettings, openHandoffPicker, updatePetFullscreenVisibility, setPetVisible, settle, log, ROOT, emit: (ch, payload) => ipcMain.emit(ch, {}, payload), petBox: () => petBox, buildMenuTemplate, openProjectPanel, closePanel, panel: () => panelWin, panelShown: () => panelShown, refreshQuips, shot: async (file, x, y, w, h) => { const { desktopCapturer } = require('electron'); const d = screen.getPrimaryDisplay(); const sf = d.scaleFactor; const srcs = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: Math.round(d.size.width * sf), height: Math.round(d.size.height * sf) } }); const src = srcs.find((s) => String(s.display_id) === String(d.id)) || srcs[0]; const img = src.thumbnail.crop({ x: Math.round(x * sf), y: Math.round(y * sf), width: Math.round(w * sf), height: Math.round(h * sf) }); fs.writeFileSync(path.join(ROOT, file), img.toPNG()); log('shot', file); }, capture: async (win, file) => { const img = await win.webContents.capturePage(); fs.writeFileSync(path.join(ROOT, file), img.toPNG()); log('captured', file, win.getBounds()); } }); } catch (e) { log('debug script failed', e); }
