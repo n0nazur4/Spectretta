@@ -19,12 +19,15 @@ const path = require('node:path');
 
 const IDLE_MS = 15 * 60 * 1000;
 const TAIL_BYTES = 1024 * 1024;
+/** 超长活跃 turn 可能把 task_started 顶出 1MB 尾窗；最多再读到 8MB（与 usage-rate 对齐）。 */
+const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 const PEEK_BYTES = 64 * 1024;
 const META_READ_MAX = 1024 * 1024;
 const MAX_SESSIONS = 6;
 const TICKET_CACHE_MS = 15_000;
 const DESKTOP_ORIGIN = /^(?:Codex Desktop|codex_work_desktop)$/i;
 const ACTIVITY_TYPES = /^(?:task_started|agent_message|agent_reasoning|token_count|exec_command_begin|exec_command_end|patch_apply_begin|patch_apply_end)$/;
+const LIFECYCLE_MARK = /"(?:task_started|task_complete|turn_aborted)"/;
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const CODEX_TICKET_PATH_RE = /^codex_ticket_(\d+)$/i;
 const FALLBACK_TITLE = '子会话';
@@ -185,30 +188,50 @@ function hasRecentEventActivity(file, stat, now, idleMs) {
   return false;
 }
 
-/** 扫描 rollout 尾部，判断是否仍有未结束的 task_started，并更新 cwd。 */
-function turnState(file, stat, seedCwd = '') {
-  const cached = turnCache.get(file);
-  if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs) {
-    return { running: cached.running, cwd: cached.cwd || seedCwd, at: cached.at };
-  }
-  const size = Math.min(stat.size, TAIL_BYTES);
-  const start = stat.size - size;
-  let text = '';
+/** 读 rollout 切片；失败返回空串。 */
+function readSlice(file, start, length) {
+  if (length <= 0) return '';
   let fd;
   try {
     fd = fs.openSync(file, 'r');
-    const buffer = Buffer.alloc(size);
-    const read = fs.readSync(fd, buffer, 0, size, start);
-    text = buffer.toString('utf8', 0, read);
+    const buffer = Buffer.alloc(length);
+    const read = fs.readSync(fd, buffer, 0, length, start);
+    return buffer.toString('utf8', 0, read);
   } catch (_) {
-    return { running: false, cwd: seedCwd, at: 0 };
+    return '';
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch (_) { /* 只读 */ }
     }
   }
+}
+
+/**
+ * 扫描 rollout 尾部，判断是否仍有未结束的 task_started，并更新 cwd。
+ * 默认 1MB；若尾窗内看不到生命周期标记则逐级放大到 MAX_TAIL_BYTES（受限 IO）。
+ */
+function turnState(file, stat, seedCwd = '') {
+  const cached = turnCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs) {
+    return { running: cached.running, cwd: cached.cwd || seedCwd, at: cached.at };
+  }
+
+  const maxBytes = Math.min(stat.size, MAX_TAIL_BYTES);
+  let bytes = Math.min(stat.size, TAIL_BYTES);
+  let start = Math.max(0, stat.size - bytes);
+  let text = readSlice(file, start, bytes);
+  // 长工具输出会把 task_started 顶出首个尾窗；无标记时再扩，避免整文件盲读。
+  while (start > 0 && bytes < maxBytes && !LIFECYCLE_MARK.test(text)) {
+    bytes = Math.min(maxBytes, Math.max(bytes * 2, bytes + TAIL_BYTES));
+    start = Math.max(0, stat.size - bytes);
+    text = readSlice(file, start, bytes);
+  }
+  if (!text && stat.size > 0) {
+    return { running: false, cwd: seedCwd, at: 0 };
+  }
+
   const lines = text.split('\n');
-  if (start > 0 && lines.length) lines.shift(); // 丢弃可能被截断的首段
+  if (start > 0 && lines.length) lines.shift(); // 丢弃可能被截断的首段（含超长行切开）
   let cwd = seedCwd;
   let running = false;
   let at = 0;
@@ -458,6 +481,8 @@ function ticketItems(options = {}) {
 
 module.exports = {
   IDLE_MS,
+  TAIL_BYTES,
+  MAX_TAIL_BYTES,
   MAX_SESSIONS,
   PEEK_BYTES,
   FALLBACK_TITLE,

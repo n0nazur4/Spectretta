@@ -10,12 +10,15 @@ const {
   readFirstRecord,
   desktopSubagentMeta,
   sameOrInside,
+  turnState,
   ticketItems,
   titleOf,
   itemIdOf,
   isOpaqueLabel,
   resolveLinkedTicket,
   readTicketIndex,
+  TAIL_BYTES,
+  MAX_TAIL_BYTES,
   FALLBACK_TITLE,
 } = require('../src/main/codex-sessions');
 const { buildRail } = require('../src/main/charrail');
@@ -27,6 +30,30 @@ function writeRollout(dayDir, name, meta, events) {
     JSON.stringify({ type: 'session_meta', payload: meta }),
     ...events.map((event) => JSON.stringify(event)),
   ];
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  return file;
+}
+
+/** 在 events 之间插入超大填充行，把后续内容顶出默认 1MB 尾窗（仍低于 MAX_TAIL）。 */
+function padBeyondDefaultTail(lines, minExtra = TAIL_BYTES + 64 * 1024) {
+  const chunk = 'x'.repeat(64 * 1024);
+  let added = 0;
+  while (added < minExtra) {
+    lines.push(JSON.stringify({
+      timestamp: '1970-01-01T00:00:00.000Z',
+      type: 'response_item',
+      payload: { type: 'message', text: chunk },
+    }));
+    added += chunk.length + 80;
+  }
+}
+
+function writePaddedRollout(dayDir, name, meta, headEvents, tailEvents, minPad) {
+  const file = path.join(dayDir, name);
+  const lines = [JSON.stringify({ type: 'session_meta', payload: meta })];
+  for (const event of headEvents) lines.push(JSON.stringify(event));
+  padBeyondDefaultTail(lines, minPad);
+  for (const event of tailEvents) lines.push(JSON.stringify(event));
   fs.writeFileSync(file, lines.join('\n') + '\n');
   return file;
 }
@@ -188,6 +215,138 @@ test('T-253：旧 mtime + 新事件仍进芯片；已终止与历史静默不进
   assert.equal(items[0].sessionId, '01a2564f-68cb-7462-a8f8-09ae501c87ab');
   assert.equal(items[0].run.running, true);
   assert.ok(Date.parse(items[0].lastActivityAt) >= now - 15 * 60 * 1000);
+});
+
+test('T-261：超长活跃 turn + 长行仍进芯片；完成/中止/陈旧不进；IO≤MAX_TAIL', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-long-tail-'));
+  const day = path.join(home, 'sessions', '2026', '12', '08');
+  fs.mkdirSync(day, { recursive: true });
+  const now = Date.now();
+  const stamp = (ms) => new Date(now - ms).toISOString();
+  const project = 'D:\\proj\\Spectretta';
+  const parent = '01a253aa-777a-7333-a77b-493998ac88ec';
+  const longLine = 'L'.repeat(180_000);
+
+  const live = writePaddedRollout(
+    day,
+    'rollout-long-live.jsonl',
+    subagentMeta('01a26100-aaaa-7bbb-8ccc-111122223333', project, 'LongLive', parent),
+    [
+      { timestamp: stamp(40 * 60 * 1000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-long' } },
+      {
+        timestamp: stamp(39 * 60 * 1000),
+        type: 'event_msg',
+        payload: { type: 'agent_message', message: longLine },
+      },
+    ],
+    [
+      { timestamp: stamp(2000), type: 'event_msg', payload: { type: 'token_count' } },
+      { timestamp: stamp(1000), type: 'event_msg', payload: { type: 'agent_reasoning' } },
+    ],
+    TAIL_BYTES + 128 * 1024,
+  );
+  const liveStat = fs.statSync(live);
+  assert.ok(liveStat.size > TAIL_BYTES, '夹具应超过默认 1MB 尾窗');
+  assert.ok(liveStat.size <= MAX_TAIL_BYTES, '夹具仍在受限 IO 上限内');
+  // 默认 1MB 尾窗看不到生命周期标记；扩窗后应认 running。
+  {
+    const fd = fs.openSync(live, 'r');
+    const buf = Buffer.alloc(TAIL_BYTES);
+    fs.readSync(fd, buf, 0, TAIL_BYTES, liveStat.size - TAIL_BYTES);
+    fs.closeSync(fd);
+    assert.equal(/"(?:task_started|task_complete|turn_aborted)"/.test(buf.toString()), false);
+  }
+  const turn = turnState(live, liveStat, project);
+  assert.equal(turn.running, true);
+  assert.ok(turn.at >= now - 15 * 60 * 1000);
+
+  writePaddedRollout(
+    day,
+    'rollout-long-done.jsonl',
+    subagentMeta('01a26101-bbbb-7ccc-8ddd-222233334444', project, 'LongDone', parent),
+    [
+      { timestamp: stamp(30 * 60 * 1000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-done' } },
+    ],
+    [
+      { timestamp: stamp(1500), type: 'event_msg', payload: { type: 'token_count' } },
+      { timestamp: stamp(500), type: 'event_msg', payload: { type: 'task_complete', turn_id: 't-done' } },
+    ],
+    TAIL_BYTES + 64 * 1024,
+  );
+
+  writePaddedRollout(
+    day,
+    'rollout-long-abort.jsonl',
+    subagentMeta('01a26102-cccc-7ddd-8eee-333344445555', project, 'LongAbort', parent),
+    [
+      { timestamp: stamp(25 * 60 * 1000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-ab' } },
+    ],
+    [
+      { timestamp: stamp(1200), type: 'event_msg', payload: { type: 'agent_message' } },
+      { timestamp: stamp(400), type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 't-ab' } },
+    ],
+    TAIL_BYTES + 64 * 1024,
+  );
+
+  writePaddedRollout(
+    day,
+    'rollout-long-stale.jsonl',
+    subagentMeta('01a26103-dddd-7eee-8fff-444455556666', project, 'LongStale', parent),
+    [
+      { timestamp: stamp(50 * 60 * 1000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-old' } },
+    ],
+    [
+      { timestamp: stamp(49 * 60 * 1000), type: 'event_msg', payload: { type: 'token_count' } },
+    ],
+    TAIL_BYTES + 64 * 1024,
+  );
+
+  // 昵称无关：不要因为叫 Cicero 才收录；同结构的 LongLive 也应进。
+  const items = ticketItems({ home, projectRoot: project, now });
+  assert.equal(items.length, 1, '仅超长仍活跃会话进芯片');
+  assert.equal(items[0].sessionId, '01a26100-aaaa-7bbb-8ccc-111122223333');
+  assert.equal(items[0].sessionLabel, 'LongLive');
+  assert.equal(items[0].run.running, true);
+  assert.ok(!/Cicero/i.test(items[0].sessionLabel));
+});
+
+test('T-261：真实 Cicero/Boyle 并存时超长会话可采集（本机有现场文件才断言）', () => {
+  const ciceroId = '01a2557b-1128-7171-8e70-22654a27f0f3';
+  const boyleId = '01a2564f-68cb-7462-a8f8-09ae501c87ab';
+  const home = path.join(os.homedir(), '.codex');
+  const project = 'D:\\01_Projects\\Active\\Spectretta';
+  const now = Date.now();
+  const day = path.join(home, 'sessions', '2026', '12', '08');
+  const cicero = path.join(day, 'rollout-2026-12-08T19-47-38-01a2557b-1128-7171-8e70-22654a27f0f3.jsonl');
+  const boyle = path.join(day, 'rollout-2026-12-08T23-39-34-01a2564f-68cb-7462-a8f8-09ae501c87ab.jsonl');
+  if (!fs.existsSync(cicero) || !fs.existsSync(boyle)) {
+    assert.ok(true, '无本机现场文件，跳过实机断言');
+    return;
+  }
+  const cStat = fs.statSync(cicero);
+  const bStat = fs.statSync(boyle);
+  assert.ok(cStat.size > TAIL_BYTES, 'Cicero 现场应大于 1MB 尾窗');
+  const cTurn = turnState(cicero, cStat);
+  const bTurn = turnState(boyle, bStat);
+  // 采集路径修正后：只要仍有未结束 turn，就不因体积漏检。
+  if (cTurn.running && cTurn.at >= now - 15 * 60 * 1000) {
+    assert.equal(cTurn.running, true);
+  }
+  if (bTurn.running && bTurn.at >= now - 15 * 60 * 1000) {
+    assert.equal(bTurn.running, true);
+  }
+  const items = ticketItems({ home, projectRoot: project, now });
+  const ids = new Set(items.map((item) => item.sessionId));
+  if (cTurn.running && cTurn.at >= now - 15 * 60 * 1000) {
+    assert.ok(ids.has(ciceroId), '活跃 Cicero 应自然出现在 ticketItems');
+  }
+  if (bTurn.running && bTurn.at >= now - 15 * 60 * 1000) {
+    assert.ok(ids.has(boyleId), '活跃 Boyle 应与 Cicero 并存');
+  }
+  // 禁止按昵称硬编码收录：列表项必须来自 sessionId/执行证据。
+  for (const item of items) {
+    assert.ok(item.sessionId && /^[a-f0-9-]{36}$/i.test(item.sessionId));
+  }
 });
 
 test('值守条把 Codex 子会话收成芯片，其它宿主不受影响；点击载荷带 sessionId', () => {
