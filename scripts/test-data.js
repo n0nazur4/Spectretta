@@ -17,7 +17,7 @@ const capabilityStubs = (enabled) => ({
   canUseModelApi: () => enabled,
   liveCapabilities: () => ({ handoff: enabled, pm: enabled, modelApi: enabled }),
 });
-const { isRelay, relayMetric } = require('../src/shared/usage');
+const { isRelay, relayMetric, quotaWindows, windowUnavailable, walletIdentity } = require('../src/shared/usage');
 const harnessKind = require('../src/shared/harness-kind');
 
 // T-141：activity.detect 收不到 qoder agent 时会兜底扫真实 ~/.qoder-cn/projects，
@@ -685,7 +685,8 @@ test('Gemini refresh does not keep relay amounts after switching to official aut
     enabledProviders: () => [{ id: 'gemini', type: 'gemini' }],
     providers: { fetchSnapshot: async () => result }, log: () => {},
   });
-  vm.runInContext(source.slice(source.indexOf('async function refreshAll('), source.indexOf('function scheduleRefresh(')), ctx);
+  Object.assign(ctx, { quotaWindows, windowUnavailable, walletIdentity });
+  vm.runInContext(source.slice(source.indexOf('function observeWallets('), source.indexOf('function scheduleRefresh(')), ctx);
   await vm.runInContext('refreshAll()', ctx);
   assert.equal(state.data.snapshots.gemini.ok, false);
   assert.equal(state.data.snapshots.gemini.balance, undefined);
@@ -3291,7 +3292,7 @@ test('a quota route change keeps every enabled source and its in-flight result',
     quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null, errorKind: require('../src/shared/usage').errorKind,
     refreshing: false, lastModelsCheck: Date.now(), lastRssCheck: Date.now(), failRetryTimer: null,
-    effectiveQuotaProviders, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({ claude: { mode: 'matched', id: selected } }),
+    effectiveQuotaProviders, homeDir: () => os.tmpdir(), lockedProjectRoot: () => '', activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({ claude: { mode: 'matched', id: selected } }),
     pruneDisabledState: require('../src/main/quota-route').pruneDisabledState,
     config: { data: { providers: saved, refresh: {}, notify: {} } }, state,
     usageRate: require('../src/main/usage-rate').createUsageRateTracker(),
@@ -3308,7 +3309,8 @@ test('a quota route change keeps every enabled source and its in-flight result',
     log: () => {},
   });
   vm.runInContext(source.slice(source.indexOf('function enabledProviders('), source.indexOf('function focusedQuotaRoute(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('async function refreshAll('), source.indexOf('function scheduleRefresh(')), ctx);
+  Object.assign(ctx, { quotaWindows, windowUnavailable, walletIdentity });
+  vm.runInContext(source.slice(source.indexOf('function observeWallets('), source.indexOf('function scheduleRefresh(')), ctx);
   const first = vm.runInContext('refreshAll()', ctx);
   // 切换当前归属（Claude 从 old 换到 new）只更新 route，不删其它源的快照、不裁刷新集。
   selected = 'new';
@@ -3338,7 +3340,7 @@ test('replacing a quota account under the same ID discards old balances and refr
   let finishOld;
   let applyConfig;
   const ctx = vm.createContext({
-    ...quotaRoute, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    ...quotaRoute, homeDir: () => os.tmpdir(), lockedProjectRoot: () => '', activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
     refreshing: false, lastModelsCheck: Date.now(), lastRssCheck: Date.now(), failRetryTimer: null,
     config: {
@@ -3366,7 +3368,8 @@ test('replacing a quota account under the same ID discards old balances and refr
     updateComponentServices() {}, updateTrayMenu() {}, pruneDisabledNotifications() {},
   });
   vm.runInContext(source.slice(source.indexOf('function enabledProviders('), source.indexOf('function focusedQuotaRoute(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('async function refreshAll('), source.indexOf('function scheduleRefresh(')), ctx);
+  Object.assign(ctx, { quotaWindows, windowUnavailable, walletIdentity });
+  vm.runInContext(source.slice(source.indexOf('function observeWallets('), source.indexOf('function scheduleRefresh(')), ctx);
   vm.runInContext(source.slice(source.indexOf("ipcMain.handle('config:set'"), source.indexOf("ipcMain.handle('provider:test'")), ctx);
   const first = vm.runInContext('refreshAll()', ctx);
   applyConfig(null, { providers: [after, unchanged] });
@@ -3568,6 +3571,7 @@ test('pushData carries the tray-caliber character list and falls back before res
     config: { data: { refresh: {} } },
     enabledProviders: () => [{ id: 'codex', type: 'codex' }, { id: 'relay', type: 'newapi' }],
     usageRate: { rates: (sources) => Object.fromEntries(sources.map(({ id }) => [id, { perHour: 2 }])) },
+    quotaRoutes: {}, quotaWindows, windowUnavailable,
     codexWorking: false,
     lastActivity: null,
     ...capabilityStubs(true),
@@ -3648,6 +3652,7 @@ test('quota rows drop providers whose tool was deleted (quotaProviderIds) while 
     config: cfg,
     enabledProviders: () => [{ id: 'qoder', type: 'qoder', enabled: true }],
     usageRate: { rates: () => ({}) },
+    quotaRoutes: {}, quotaWindows, windowUnavailable,
     codexWorking: false,
     lastActivity: null,
     ...capabilityStubs(true),
@@ -3707,6 +3712,7 @@ test('API-key sources without a local tool are never filtered out of quotaProvid
       { id: 'custom', type: 'newapi', enabled: true },
     ],
     usageRate: { rates: () => ({}) },
+    quotaRoutes: {}, quotaWindows, windowUnavailable,
     codexWorking: false,
     lastActivity: null,
     ...capabilityStubs(true),
@@ -3836,9 +3842,8 @@ test('relay quota card falls back to cumulative usage with the source host, and 
 
   // unlimited 中转站：显示累计已用 + 来源域名 + 该站不提供剩余余额，不能只剩空值。
   let html = card({ ok: true, currency: 'USD', balance: null, usedTotal: 1766.16, extra: { unlimited: true, used: 1766.16 } });
-  assert.match(html, /余额未知/);
-  assert.doesNotMatch(html, /累计已用 \$1766/);
-  assert.match(html, /aria-expanded="false"/);
+  assert.equal((html.match(/累计已用 \$1766/g) || []).length, 1);
+  assert.doesNotMatch(html, /余额未知|aria-expanded/);
   assert.match(html, /chat\.ekti\.cc/);
   // 「该站不提供剩余余额」只在悬停提示里：主行不得出现该串
   assert.doesNotMatch(html.replace(/ title="[^"]*"/g, ''), /该站不提供剩余余额/, '主行不写余额口径');
@@ -3850,10 +3855,9 @@ test('relay quota card falls back to cumulative usage with the source host, and 
   assert.match(html, /余额 \$12\.30/);
   assert.doesNotMatch(html, /累计已用/);
 
-  // 没有 usedTotal：保持中性不可查询，并带上配置提示。
+  // 连累计消耗也读不到时，隐藏该站的空行。
   html = card({ ok: true, currency: 'USD', balance: null });
-  assert.match(html, /余额未知/);
-  assert.match(html, /需配置系统访问令牌/);
+  assert.doesNotMatch(html, /账户余额|余额未知|需配置系统访问令牌|chat\.ekti\.cc/);
 
   // 网络失败：仍走 q-network，不把失败伪装成不可查询。
   html = card({ ok: false, currency: 'USD', balance: null, error: 'fetch failed: ERR_NETWORK timeout' });
@@ -4058,7 +4062,7 @@ test('a stuck claim stored before the advice field existed still shows its way o
   const gclaim = { ...legacy, key: 'stuck:gcli:primary:1799337600', providerId: 'gcli', providerName: 'Gemini CLI', advice: '每日额度用完了，2天后到期。' };
   html = card({ ok: true, source: 'api-key', windows: [{ key: 'primary', label: '每日额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] }, [gclaim], [gprov]);
   assert.ok(claimRow(html), 'API Key 直连源的出路提示行还在');
-  assert.match(html, /额度不可查询/);
+  assert.doesNotMatch(html, /额度不可查询/);
 });
 test('sessions started by a takeover prompt are named by its task label, not the whole command', () => {
   const { sessionName } = require('../src/main/handoff-api');
@@ -4971,6 +4975,7 @@ test('handoff start times out instead of hanging when the target launch never se
   const sent = [];
   const ctx = vm.createContext({
     ...capabilityStubs(true), path, setTimeout, clearTimeout, Date, console, AbortController,
+    config: { data: { providers: [{type:'cursor', dbPath:'fixture.db'}] } },
     state: { data: {}, saveSoon: () => {} }, handoffJob: null, lastHandoffJob: null, handoffSerial: 0,
     MODEL_ID_RE: /^[\w][\w.\/:@+-]{0,120}$/, updateTrayMenu: () => {}, escToCancel: () => {},
     handoffEstimate: require('../src/main/handoff-estimate'), handoffReturn: { find: () => null },
@@ -4994,6 +4999,7 @@ test('handoff target wait reports a missing window bubble instead of holding the
   const sent = [];
   const ctx = vm.createContext({
     ...capabilityStubs(true), path, setTimeout, clearTimeout, Date, console, AbortController,
+    config: { data: { providers: [{type:'cursor', dbPath:'fixture.db'}] } },
     state: { data: {}, saveSoon: () => {} }, handoffJob: null, lastHandoffJob: null, handoffSerial: 0,
     MODEL_ID_RE: /^[\w][\w.\/:@+-]{0,120}$/, updateTrayMenu: () => {}, escToCancel: () => {},
     handoffEstimate: require('../src/main/handoff-estimate'), handoffReturn: { find: () => null },
@@ -5018,6 +5024,7 @@ test('direct handoff surfaces a source-session timeout as a failure bubble', asy
   const sent = [];
   const ctx = vm.createContext({
     ...capabilityStubs(true), path, setTimeout, clearTimeout, Date, console, AbortController,
+    config: { data: { providers: [{type:'cursor', dbPath:'fixture.db'}] } },
     state: { data: {}, saveSoon: () => {} }, handoffJob: null, lastHandoffJob: null, handoffSerial: 0,
     MODEL_ID_RE: /^[\w][\w.\/:@+-]{0,120}$/, updateTrayMenu: () => {}, escToCancel: () => {},
     handoffEstimate: require('../src/main/handoff-estimate'), handoffReturn: { find: () => null },
@@ -5132,7 +5139,7 @@ test('menu opens on the invocation side when space permits and points tool rows 
 test('all tray app windows stay off the taskbar on creation, show and restore', () => {
   const {keepOffTaskbar}=require('../src/main/window-policy');const win=new EventEmitter(),values=[];let destroyed=false;
   win.isDestroyed=()=>destroyed;win.setSkipTaskbar=value=>values.push(value);keepOffTaskbar(win);win.emit('show');win.emit('restore');assert.deepEqual(values,[true,true,true]);destroyed=true;win.emit('show');assert.equal(values.length,3);
-  const main=fs.readFileSync(path.join(__dirname,'../src/main/main.js'),'utf8');assert.match(main,/keepOffTaskbar/);assert.match(main,/ToolPerch · 设置/);assert.match(main,/minHeight: 520, skipTaskbar: false/);
+  const main=fs.readFileSync(path.join(__dirname,'../src/main/main.js'),'utf8');assert.match(main,/keepOffTaskbar/);assert.match(main,/Spectretta · 设置/);assert.match(main,/minHeight: 520, skipTaskbar: false/);
 });
 
 
@@ -6449,9 +6456,9 @@ test('launcher resume path stays optional without handoff-return on disk', () =>
   assert.match(source, /toWslPath/);
 });
 
-test('brand keeps ToolPerch display while preserving legacy userData folder', () => {
+test('brand uses Spectretta display while preserving legacy userData folder', () => {
   const EDITION = require('../src/main/edition');
-  assert.equal(EDITION.name, 'ToolPerch');
+  assert.equal(EDITION.name, 'Spectretta');
   assert.equal(EDITION.oldName, 'AI 桌宠');
   assert.equal(EDITION.id, 'com.akane503.aipet');
   const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
@@ -6533,7 +6540,7 @@ test('watch rail keeps harness, observed model and quota source separate for the
   const now = Date.parse('2026-12-02T10:00:00.000Z');
   const ticket = (id, host) => ({
     id, source: 'pm', host, character: 'deepseek', title: id, lane: 'working',
-    hostLabel: host, lastActivityAt: new Date(now - 60000).toISOString(),
+    hostLabel: host, lastActivityAt: new Date(now - 60000).toISOString(), run: { running: true, idleSec: 60 },
   });
   const radar = {
     generatedAt: new Date(now).toISOString(),
@@ -8286,11 +8293,11 @@ test('T-111 设置页提供 PM CLI 路径输入并说明安装方式', () => {
   const html = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.html'), 'utf8');
   const js = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8');
   assert.match(html, /id="pm-cli-path"/, '设置页有 PM CLI 路径输入框');
-  assert.match(html, /npm i -g project-team-pm/, '设置页写清 npm 全局安装方式');
-  assert.match(html, /bin\/team\.mjs/, '设置页说明也可以填 bin/team.mjs 的路径');
+  assert.match(html, /自定义 Schlenk 路径/);
+  assert.match(html, /id="component-pm">获取 Schlenk/);
   assert.match(js, /cfg\.pmCliPath \|\| ''/, '渲染组件时把配置值回填输入框');
   assert.match(js, /cfg\.pmCliPath = e\.target\.value/, '输入写回配置并点亮保存');
-  assert.match(js, /先安装 project-team-pm/, 'CLI 缺失时提示安装或填写路径');
+  assert.match(js, /未找到 Schlenk。请检查自定义路径或安装 Schlenk/);
 });
 
 test('T-111 defaultConfig 带空的 pmCliPath', () => {
@@ -8478,7 +8485,8 @@ test('T-113 main 侧顺序：先部署内置 PM 再接 cliPath，firstRun 才启
   assert.ok(deployAt >= 0, 'installBundledPm 调用存在');
   const startupSetCliAt = source.indexOf('projectStatus.setCliPath(config.data.pmCliPath)');
   assert.ok(startupSetCliAt >= 0, '启动期 setCliPath(config.data.pmCliPath) 存在');
-  assert.ok(deployAt < startupSetCliAt, 'installBundledPm 调用在启动期 setCliPath 之前');
+  assert.ok(startupSetCliAt < deployAt, '先检查用户的 CLI 配置');
+  assert.ok(source.indexOf('projectStatus.setCliPath(config.data.pmCliPath)', deployAt) > deployAt, '内置部署后重新读取有效入口');
   const whenReadyAt = source.indexOf('app.whenReady().then');
   assert.ok(whenReadyAt >= 0, 'whenReady 存在');
   const refreshAt = source.indexOf('refreshComponentStatus();', whenReadyAt);
@@ -8504,15 +8512,17 @@ test('T-113 构建侧：writePmCliPayload 复制 payload 并写 pm-cli.json，�
   process.env.TEAM_PM_SRC = source;
   for (const dir of ['bin', 'skill/scripts', 'src', 'adapters', 'templates']) fs.mkdirSync(path.join(source, dir), { recursive: true });
   fs.writeFileSync(path.join(source, 'bin', 'team.mjs'), 'bin team');
+  fs.writeFileSync(path.join(source, 'bin', 'schlenk.mjs'), 'bin schlenk');
+  fs.writeFileSync(path.join(source, 'skill', 'pm-rules.json'), '{}');
   fs.writeFileSync(path.join(source, 'skill', 'scripts', 'team.mjs'), 'skill team');
   fs.writeFileSync(path.join(source, 'src', 'board.mjs'), 'src board');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ version: '1.2.3' }));
+  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.4.0' }));
   const version = writePmCliPayload(source, workspace, '9.9.9');
-  assert.equal(version, '1.2.3', '返回 package.json 版本');
+  assert.equal(version, '0.4.0', '返回 package.json 版本');
   assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'bin', 'team.mjs'), 'utf8'), 'bin team');
   assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'skill', 'scripts', 'team.mjs'), 'utf8'), 'skill team');
   const meta = JSON.parse(fs.readFileSync(path.join(workspace, 'pm-cli', 'pm-cli.json'), 'utf8'));
-  assert.deepEqual(meta, { schema: 1, appVersion: '9.9.9', source: 'project-team-pm', version: '1.2.3' });
+  assert.deepEqual(meta, { schema: 1, appVersion: '9.9.9', source: 'schlenk', version: '0.4.0' });
   fs.rmSync(path.join(source, 'src', 'board.mjs'));
   assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /missing src\/board\.mjs/, '源缺关键文件时构建失败');
 });
@@ -9394,6 +9404,7 @@ function idleQuotaSandbox(providers, stateData) {
     config: cfg,
     enabledProviders: () => providers,
     usageRate: { rates: () => ({}) },
+    quotaRoutes: {}, quotaWindows, windowUnavailable,
     codexWorking: false,
     lastActivity: null,
     ...capabilityStubs(true),
@@ -9570,7 +9581,7 @@ test('T-184 隐藏期间不推该源的通知，数值一变就恢复', async ()
   const diffs = [];
   let next = { ok: true, at: old, balance: 12, currency: 'CNY', windows: [] };
   const ctx = vm.createContext({
-    ...quotaRoute, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    ...quotaRoute, homeDir: () => os.tmpdir(), lockedProjectRoot: () => '', activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
     errorKind: require('../src/shared/usage').errorKind,
     refreshing: false, lastModelsCheck: now, lastRssCheck: now, failRetryTimer: null,
@@ -9586,7 +9597,8 @@ test('T-184 隐藏期间不推该源的通知，数值一变就恢复', async ()
     pushData: () => {}, news: { feedsFor: () => [] }, clearTimeout() {}, log: () => {},
   });
   vm.runInContext(source.slice(source.indexOf('function enabledProviders('), source.indexOf('function focusedQuotaRoute(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('async function refreshAll('), source.indexOf('function scheduleRefresh(')), ctx);
+  Object.assign(ctx, { quotaWindows, windowUnavailable, walletIdentity });
+  vm.runInContext(source.slice(source.indexOf('function observeWallets('), source.indexOf('function scheduleRefresh(')), ctx);
   await vm.runInContext('refreshAll()', ctx);
   assert.deepEqual(diffs, [], '隐藏中的源不推通知');
   assert.equal(state.data.lastUsedAt['relay-x'], old, '数值没变就不刷新活跃时间');
@@ -9645,7 +9657,7 @@ test('T-185 隐藏中的源不弹模型/公告提醒，数值一变就恢复', a
   const pushed = [];
   let next = { ok: true, at: old, balance: 12, currency: 'CNY', windows: [], models: ['m1'], announcements: [{ id: 'a1', content: '公告' }] };
   const ctx = vm.createContext({
-    ...quotaRoute, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    ...quotaRoute, homeDir: () => os.tmpdir(), lockedProjectRoot: () => '', activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
     errorKind: require('../src/shared/usage').errorKind,
     refreshing: false, lastModelsCheck: now, lastRssCheck: now, failRetryTimer: null,
@@ -9663,7 +9675,8 @@ test('T-185 隐藏中的源不弹模型/公告提醒，数值一变就恢复', a
     pushNotification: (ev, id) => { pushed.push(ev.kind); return { id: 'n' + pushed.length }; },
   });
   vm.runInContext(source.slice(source.indexOf('function enabledProviders('), source.indexOf('function focusedQuotaRoute(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('async function refreshAll('), source.indexOf('function scheduleRefresh(')), ctx);
+  Object.assign(ctx, { quotaWindows, windowUnavailable, walletIdentity });
+  vm.runInContext(source.slice(source.indexOf('function observeWallets('), source.indexOf('function scheduleRefresh(')), ctx);
   await vm.runInContext('refreshAll()', ctx);
   assert.deepEqual(pushed, [], '隐藏中的源不弹模型/公告提醒');
   next = { ok: true, at: now, balance: 11, currency: 'CNY', windows: [], models: ['m2'], announcements: [{ id: 'a2', content: '公告2' }] };
@@ -9689,7 +9702,7 @@ test('T-185 隐藏中的源不弹赠送提醒，恢复后继续提醒', () => {
   };
   const notices = [];
   const ctx = vm.createContext({
-    state,
+    state, quotaWindows, windowUnavailable,
     config: { data: { providers: [provider], notify: { gifts: true, giftRemindMin: 1, quietHours: '' } } },
     effectiveQuotaProviders: (ps) => (ps || []).filter((p) => p.enabled),
     providerTool: quotaRoute.providerTool,
