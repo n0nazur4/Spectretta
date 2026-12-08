@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { runningHosts } = require('../src/main/host-model');
+const { runningHosts, latest, read, clearCache } = require('../src/main/host-model');
 
 const NOW = 1_800_000_000_000;
 const project = path.resolve('example');
@@ -122,4 +122,48 @@ test('another session can keep the host busy, deleted sessions and unreadable sc
   f.db.exec('update session set time_deleted=null; drop index part_message_sequence_idx');
   assert.deepEqual(f.scan(), []);
   assert.deepEqual(f.scan({ home: path.join(f.home, 'missing') }), []);
+});
+
+test('ZCode 针对同一实体目录识别双向联接、大小写和并发账户，隔离同名工程', async t => {
+  const f = fixture(t);
+  const real = path.join(f.home, 'projects', 'Spectretta');
+  const alias = path.join(f.home, 'projects', 'ai-pet');
+  const other = path.join(f.home, 'unrelated', 'Spectretta');
+  fs.mkdirSync(real, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  fs.symlinkSync(real, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  f.session('one', real);
+  f.session('unrelated', other);
+  f.message({ ...assistant, modelId: 'gemini-3', providerId: 'account-A' }, 'm1', 'one');
+  f.message({ ...assistant, modelId: 'gemini-3', providerId: 'other' }, 'm2', 'unrelated');
+  f.part(start, 1, NOW, 'm1');
+  const route = root => ({ home: f.home, projectRoot: root, now: NOW });
+  // 先记录实体名，经联接查。改成记录联接名再反向查，每次清缓存以验证 SQL 路径。
+  for (const [recorded, requested] of [[real, alias], [alias, real]]) {
+    f.db.prepare("update session set directory=? where id='one'").run(recorded);
+    clearCache();
+    assert.equal(latest(route(requested)).providerId, 'account-A');
+    clearCache();
+    assert.equal((await read(route(requested))).providerId, 'account-A');
+    assert.deepEqual(runningHosts(route(requested)), ['zcode']);
+    assert.deepEqual(runningHosts(route(other)), []);
+    assert.equal(latest(route(other)).providerId, 'other');
+  }
+  if (process.platform === 'win32') {
+    clearCache();
+    assert.equal(latest(route(real.toUpperCase())).providerId, 'account-A');
+    assert.deepEqual(runningHosts(route(alias.toUpperCase())), ['zcode']);
+  }
+  // 新旧名同时记录，同一线路可以使用；两条活跃账号必须保留歧义。
+  f.session('two', real);
+  f.message({ ...assistant, modelId: 'gemini-3', providerId: 'account-A' }, 'm3', 'two');
+  clearCache();
+  assert.equal(latest(route(real)).providerId, 'account-A');
+  f.message({ ...assistant, modelId: 'gemini-3', providerId: 'account-B' }, 'm3', 'two');
+  for (const root of [real, alias]) {
+    clearCache();
+    assert.deepEqual(latest(route(root)), { ambiguous: true });
+    assert.equal(await read(route(root)), null);
+  }
+  clearCache();
 });

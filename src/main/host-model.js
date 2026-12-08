@@ -24,7 +24,6 @@ const CACHE_MS = 30 * 1000;
 const SESSION_LIMIT = 8;
 const DEFAULT_DB = path.join(process.env.USERPROFILE || os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite');
 
-const cache = new Map();
 const latestCache = new Map();
 
 function oneLine(value, max) {
@@ -190,46 +189,73 @@ const LATEST_QUERY = `
   order by m.time_created desc
   limit 1`;
 
-/**
- * 读当前项目最新 assistant 消息的模型。缓存 30 秒；失败/无模型返回 null。
- * @param {{ projectRoot:string, dbPath?:string, now?:number }} options
- */
+// 先沿单个会话的时间索引取最近的行，再解析其中的 JSON。长会话和其他项目不影响读取量。
+const RECENT_MESSAGE_QUERY = `
+  select json_extract(m.data, ?) as modelId, json_extract(m.data, ?) as providerId, m.time_created as at
+  from message m join (
+    select rowid as rid from message where session_id = ? order by time_created desc limit 64
+  ) recent on recent.rid = m.rowid
+  where json_extract(m.data, '$.role') = 'assistant'
+  order by m.time_created desc
+  limit 1`;
+
+function pathKey(value) {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function physicalDirectory(value) {
+  try { return pathKey(fs.realpathSync.native(value)); } catch (_) { return ''; }
+}
+
+// 只认精确路径或仍能解析到同一实体的目录。一次探测内，同一路径不重复碰文件系统。
+function projectMatch(root, physical) {
+  const exact = pathKey(root);
+  const matches = new Map([[exact, true]]);
+  return directory => {
+    if (!directory || !path.isAbsolute(directory)) return false;
+    const key = pathKey(directory);
+    if (!matches.has(key)) matches.set(key, !!physical && physicalDirectory(directory) === physical);
+    return matches.get(key);
+  };
+}
+
+const DIRECTORY_LIMIT = 128;
+
+function projectSessions(db, root, physical) {
+  const limit = SESSION_LIMIT + 1;
+  if (!root) return db.prepare('select id, time_updated from session order by time_updated desc limit ?').all(limit);
+  // 先保留精确项目。旧名可能是指向新实体的 junction，只有库里记录的旧名才能反查到它。
+  const byDirectory = db.prepare('select id, time_updated from session where directory = ? order by time_updated desc limit ?');
+  const sessions = byDirectory.all(root, limit);
+  const matches = projectMatch(root, physical);
+  const directories = db.prepare(`
+    select directory, max(time_updated) as newest from session
+    where directory != ? group by directory order by newest desc limit ?`).all(root, DIRECTORY_LIMIT + 1);
+  let newest = sessions[0]?.time_updated ?? -Infinity;
+  for (const [i, row] of directories.entries()) {
+    if (row.newest < newest - CACHE_MS) break;
+    if (i === DIRECTORY_LIMIT) return null; // 尚未核过的同时间目录可能还有另一条路线。
+    if (!matches(row.directory)) continue;
+    newest = Math.max(newest, row.newest);
+    sessions.push(...byDirectory.all(row.directory, limit));
+  }
+  return sessions.sort((a, b) => b.time_updated - a.time_updated).slice(0, limit);
+}
+
 async function read(options = {}) {
   const root = typeof options.projectRoot === 'string' ? options.projectRoot.trim() : '';
   if (!root) return null;
-  const dbPath = options.dbPath || DEFAULT_DB;
-  const now = Number.isFinite(options.now) ? options.now : Date.now();
-  const key = `${dbPath.toLowerCase()}|${path.resolve(root).toLowerCase()}`;
-  const hit = cache.get(key);
-  if (hit && now - hit.at < CACHE_MS) return hit.value;
-
-  let value = null;
-  const mod = sqlite();
-  if (mod && fs.existsSync(dbPath)) {
-    let db = null;
-    try {
-      db = new mod.DatabaseSync(dbPath, { readOnly: true });
-      const row = db.prepare(MODEL_QUERY).get(path.resolve(root), SESSION_LIMIT);
-      if (row && row.modelId) {
-        const mapping = mapModel(row.modelId, row.providerId);
-        if (mapping) value = { ...mapping, at: Number.isFinite(row.at) ? new Date(row.at).toISOString() : '', source: 'zcode-db' };
-      }
-    } catch (_) {
-      value = null;
-    } finally {
-      if (db) { try { db.close(); } catch (_) { /* 只读句柄关不掉不影响结果 */ } }
-    }
-  }
-  cache.set(key, { at: now, value });
-  return value;
+  const mapping = latest({ ...options, projectRoot: root });
+  return mapping?.character ? mapping : null;
 }
 
-function clearCache() { cache.clear(); latestCache.clear(); }
+function clearCache() { latestCache.clear(); }
 
 /**
- * 读本机最近一轮 ZCode 模型（不限定项目）。额度路由在 10 秒轮询里调用，
+ * 按项目读取最近的 ZCode/OpenCode 模型；未指定项目才查询最近的全局记录。
  * 缓存 30 秒；DB 缺失/打不开/模型不认识都返回 null，由调用方保守处理。
- * @param {{ home?:string, dbPath?:string, now?:number }} options
+ * @param {{ home?:string, dbPath?:string, projectRoot?:string, harness?:string, now?:number }} options
  */
 function latest(options = {}) {
   const home = typeof options.home === 'string' && options.home ? options.home : (process.env.USERPROFILE || os.homedir());
@@ -237,7 +263,8 @@ function latest(options = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const root = options.projectRoot ? path.resolve(options.projectRoot) : '';
   const openCode = options.harness === 'opencode';
-  const key = JSON.stringify([dbPath, root, openCode]);
+  const physical = root ? physicalDirectory(root) : '';
+  const key = JSON.stringify([dbPath, physical || root, openCode]);
   const hit = latestCache.get(key);
   if (hit && now - hit.at < CACHE_MS) return hit.value;
 
@@ -247,23 +274,20 @@ function latest(options = {}) {
     let db = null;
     try {
       db = new mod.DatabaseSync(dbPath, { readOnly: true });
-      const filter = root ? 'where directory = ?' : '';
-      const sessions = db.prepare('select id, time_updated from session ' + filter + ' order by time_updated desc limit ?')
-        .all(...(root ? [root] : []), SESSION_LIMIT + 1);
+      db.exec('pragma busy_timeout=25; begin');
+      const sessions = projectSessions(db, root, physical);
       const routes = new Set();
       const providerPath = openCode ? '$.providerID' : '$.providerId';
       const modelPath = openCode ? '$.modelID' : '$.modelId';
-      const latest = db.prepare(`select json_extract(data, ?) as providerId,
-        json_extract(data, ?) as modelId, time_created as at from message
-        where session_id = ? and json_extract(data, '$.role') = 'assistant' order by time_created desc limit 1`);
+      const messageOf = db.prepare(RECENT_MESSAGE_QUERY);
       let row = null;
-      for (const session of sessions) {
+      for (const session of sessions || []) {
         if (sessions[0].time_updated - session.time_updated > CACHE_MS) break;
-        const message = latest.get(providerPath, modelPath, session.id);
+        const message = messageOf.get(modelPath, providerPath, session.id);
         routes.add(message?.providerId || '');
         if (message && (!row || message.at > row.at)) row = message;
       }
-      if (routes.size > 1 || (sessions.length > SESSION_LIMIT && sessions[0].time_updated - sessions.at(-1).time_updated <= CACHE_MS)) {
+      if (!sessions || routes.size > 1 || (sessions.length > SESSION_LIMIT && sessions[0].time_updated - sessions.at(-1).time_updated <= CACHE_MS)) {
         row = null;
         value = { ambiguous: true };
       }
@@ -299,13 +323,6 @@ function currentPart(part, now) {
   return Number.isFinite(at) && at > 0 && at <= now && now - at <= EXECUTION_FRESH_MS;
 }
 
-function sameProject(directory, root) {
-  if (!root) return true;
-  if (!directory) return false;
-  const candidate = path.resolve(directory);
-  return process.platform === 'win32' ? candidate.toLowerCase() === root.toLowerCase() : candidate === root;
-}
-
 function ownerAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try { process.kill(pid, 0); return true; } catch (_) { return false; }
@@ -330,9 +347,10 @@ function runningHosts({ home = os.homedir(), zcodeDir, projectRoot, now = Date.n
       join session s on s.id = owners.session_id
       where s.time_deleted is null and s.time_archived is null
       order by s.time_updated desc`).all(PRESENCE_LIMIT);
+    const matches = root ? projectMatch(root, physicalDirectory(root)) : () => true;
     const sessions = new Map();
     for (const row of candidates) {
-      if (!sameProject(row.directory, root)) continue;
+      if (!matches(row.directory)) continue;
       if (!sessions.has(row.id)) {
         if (sessions.size >= SESSION_LIMIT) continue;
         sessions.set(row.id, []);
