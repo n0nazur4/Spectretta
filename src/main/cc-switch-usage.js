@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -7,6 +8,12 @@ const ADAPTER = 'ccswitch-usage';
 
 // Match the stored request declaration as data. The extractor is never evaluated.
 const REQUEST = /^\s*\(\s*\{\s*request\s*:\s*\{\s*url\s*:\s*(["'])(https:\/\/[^"'\s]+\/v1\/usage)\1\s*,\s*method\s*:\s*(["'])GET\3\s*,\s*headers\s*:\s*\{\s*["']?Authorization["']?\s*:\s*(["'])Bearer \{\{apiKey\}\}\4\s*,?\s*\}\s*,?\s*\}\s*,\s*extractor\s*:/;
+
+// Reviewed extractor fingerprint, including its explicit RMB fallback. Whitespace
+// within the expression is retained so comments, rewrites and added code cannot
+// inherit its fallback.
+const RMB_EXTRACTOR = 'f7293e5fb1ef93dd1d32f0703cd8e50caa81541b72ea0b61ec980cf18077e926';
+const DIRECT_EXTRACTOR = /^\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\(\s*\{\s*isValid\s*:\s*\1\.isValid\s*,\s*remaining\s*:\s*\1\.remaining\s*,\s*unit\s*:\s*\1\.unit\s*,?\s*\}\s*\)\s*,?\s*\}\s*\)\s*;?$/;
 
 function httpsUrl(value) {
   try {
@@ -78,17 +85,21 @@ function parseRow(row) {
     const auth = readCredentials(row.app_type, JSON.parse(row.settings_config));
     if (!auth || typeof auth.baseUrl !== 'string' || typeof auth.apiKey !== 'string' || !auth.apiKey.trim()) return null;
     const source = { baseUrl: auth.baseUrl.trim(), apiKey: auth.apiKey.trim(), from: 'CC Switch (' + row.app_type + ')' };
-    const meta = JSON.parse(row.meta || '{}');
+    let meta;
+    try { meta = JSON.parse(row.meta || '{}'); } catch (_) { return { ...source, manualOnly: true }; }
     const usage = meta?.usage_script;
     if (!usage?.enabled) return source;
-    if (usage.language !== 'javascript' || typeof usage.code !== 'string') return null;
+    const manual = { ...source, manualOnly: true };
+    if (usage.language !== 'javascript' || typeof usage.code !== 'string') return manual;
     // A separate query credential/identity is outside this contract.
-    if (usage.apiKey || usage.accessToken || usage.userId || usage.baseUrl) return null;
+    if (usage.apiKey || usage.accessToken || usage.userId || usage.baseUrl) return manual;
     const match = REQUEST.exec(usage.code);
-    if (!match || !validEndpoint(source.baseUrl, match[2])) return null;
-    const extractor = usage.code.slice(match[0].length);
-    if (!/\bremaining\b/.test(extractor) || !/\bisValid\b/.test(extractor) || !/\bunit\b/.test(extractor)) return null;
-    return { ...source, type: 'custom', adapter: ADAPTER, usageUrl: new URL(match[2]).href };
+    if (!match || !validEndpoint(source.baseUrl, match[2])) return manual;
+    const extractor = usage.code.slice(match[0].length).trim().replace(/\r\n/g, '\n');
+    const fingerprint = crypto.createHash('sha256').update(extractor).digest('hex');
+    const usageCurrency = fingerprint === RMB_EXTRACTOR ? 'CNY' : null;
+    if (!usageCurrency && !DIRECT_EXTRACTOR.test(extractor)) return manual;
+    return { ...source, type: 'custom', adapter: ADAPTER, usageUrl: new URL(match[2]).href, usageCurrency };
   } catch (_) {
     return null;
   }

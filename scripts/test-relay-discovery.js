@@ -77,15 +77,15 @@ test('import upgrades an existing matching relay in place and preserves another 
 
 test('only known same-origin read-only query declarations are discoverable', () => {
   assert.ok(ccUsage.parseRow(row()));
-  assert.equal(ccUsage.parseRow(row({ url: 'https://elsewhere.example.invalid/v1/usage' })), null);
-  assert.equal(ccUsage.parseRow(row({ url: 'https://relay.example.invalid/other/v1/usage' })), null);
-  assert.equal(ccUsage.parseRow(row({ method: 'POST' })), null);
-  assert.equal(ccUsage.parseRow(row({ override: 'other-identity' })), null);
+  assert.equal(ccUsage.parseRow(row({ url: 'https://elsewhere.example.invalid/v1/usage' })).manualOnly, true);
+  assert.equal(ccUsage.parseRow(row({ url: 'https://relay.example.invalid/other/v1/usage' })).manualOnly, true);
+  assert.equal(ccUsage.parseRow(row({ method: 'POST' })).manualOnly, true);
+  assert.equal(ccUsage.parseRow(row({ override: 'other-identity' })).manualOnly, true);
   const unknown = row();
   const meta = JSON.parse(unknown.meta);
   meta.usage_script.code = 'throw new Error("configuration is only data")';
   unknown.meta = JSON.stringify(meta);
-  assert.equal(ccUsage.parseRow(unknown), null);
+  assert.equal(ccUsage.parseRow(unknown).manualOnly, true);
 });
 
 test('the balance adapter sends the validated GET without redirects, and preserves zero balance', async () => {
@@ -120,4 +120,28 @@ test('startup import preserves tombstones and keeps rotated credentials as a new
   const rotated = ccUsage.parseRow(row({ key: 'rotated-fixture-key' }));
   assert.equal(imports.importConfiguredUsage(config, { relays: [rotated] }).added.length, 1);
   assert.equal(config.providers[0].apiKey, 'rotated-fixture-key');
+});
+
+test('unsupported scripted accounts stay available only to manual generic import', () => {
+  const candidate = row();
+  const meta = JSON.parse(candidate.meta);
+  meta.usage_script.code = meta.usage_script.code.replace('data.unit', 'data.unit ?? "RMB"');
+  candidate.meta = JSON.stringify(meta);
+  const discovered = ccUsage.parseRow(candidate);
+  assert.equal(discovered.adapter, undefined);
+  assert.equal(discovered.usageCurrency, undefined);
+  const config = { providers: [] };
+  const options = { config, scan: { relays: [{ ...discovered, type: 'newapi' }] }, presets: [] };
+  const [item] = imports.buildPlan(config, options);
+  assert.equal(item.type, 'newapi');
+  assert.equal(imports.buildPlan(config, { ...options, automatic: true }).some((p) => p.id === item.id), false);
+  assert.equal(imports.applyPlan([item.id], options).added.length, 1);
+  assert.equal(config.providers[0].usageUrl, undefined);
+});
+
+test('balance currency uses response unit or a reviewed explicit fallback, and unknown units remain unlabeled', () => {
+  assert.deepEqual(relay.parse({ remaining: 1 }), { balance: 1, currency: null });
+  assert.deepEqual(relay.parse({ remaining: 1, unit: 'points' }), { balance: 1, currency: null });
+  assert.deepEqual(relay.parse({ remaining: 1 }, 'CNY'), { balance: 1, currency: 'CNY' });
+  assert.deepEqual(relay.parse({ remaining: 1, unit: 'USD' }, 'CNY'), { balance: 1, currency: 'USD' });
 });

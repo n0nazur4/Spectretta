@@ -3,14 +3,14 @@
 const { base, fmtMoney } = require('./util');
 const { validEndpoint } = require('../cc-switch-usage');
 
-function parse(data) {
+function parse(data, usageCurrency = null) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
   if (data.isValid === false || data.is_active === false || data.success === false) return null;
   const balance = data.quota?.remaining ?? data.remaining ?? data.balance;
   if (!Number.isFinite(balance)) return null;
-  const unit = data.quota?.unit ?? data.unit ?? 'RMB';
-  if (typeof unit !== 'string' || !/^(RMB|CNY|USD|EUR|JPY|HKD)$/i.test(unit)) return null;
-  return { balance, currency: unit.toUpperCase() === 'RMB' ? 'CNY' : unit.toUpperCase() };
+  const unit = data.quota?.unit ?? data.unit ?? usageCurrency;
+  const currency = typeof unit === 'string' && /^(RMB|CNY|USD|EUR|JPY|HKD)$/i.test(unit) ? unit.toUpperCase() : null;
+  return { balance, currency: currency === 'RMB' ? 'CNY' : currency };
 }
 
 async function fetchSnapshot(p, request = require('../http').request) {
@@ -31,7 +31,7 @@ async function fetchSnapshot(p, request = require('../http').request) {
       s.error = '余额查询失败（HTTP ' + result.status + '）';
       return s;
     }
-    const parsed = parse(result.data);
+    const parsed = parse(result.data, p.usageCurrency);
     if (!parsed) {
       s.error = '接口未返回可用余额';
       return s;
