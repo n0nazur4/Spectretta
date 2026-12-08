@@ -112,6 +112,24 @@ test('hosts summary joins the quota verdict and keeps label, provider, parallel 
   assert.deepEqual(buildHosts({ hosts: [] }, quota), []);
 });
 
+test('Antigravity 值守卡显示仍可用的模型池', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const live = {
+    host: 'antigravity', providerId: 'desktop-quota', providerType: 'antigravity', quotaMode: 'matched',
+    snapshot: { ok: true, windows: [
+      { pool: 'gemini', period: 'weekly', usedPercent: 99 },
+      { pool: 'gemini', period: '5h', usedPercent: 10 },
+      { pool: 'claude-gpt', period: 'weekly', usedPercent: 40 },
+      { pool: 'claude-gpt', period: '5h', usedPercent: 5 },
+    ] },
+  };
+  const [card] = buildRail({ runningHosts: [live.host], live }).entries;
+  assert.equal(card.quota.state, 'ok');
+  assert.match(card.quota.amountLabel, /Claude.*GPT/);
+  assert.equal(card.quota.percent, null);
+  assert.equal(card.quota.source, live.providerId);
+});
+
 test('reroutes expose task id, target host label, status and start / return times', () => {
   const hosts = { hosts: { codex: { label: 'Codex' }, dsh: { label: 'DSH（DeepSeek）' } } };
   const reroutes = buildReroutes(
