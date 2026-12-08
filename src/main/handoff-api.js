@@ -867,7 +867,8 @@ function recentTranscripts(kind, dirs, n) {
 // 交接后盯目标工具的对话记录：新追加的内容里出现接手指令，就是用户发出去了；只读新增部分，大文件也不重读
 // 目标 AI 常把路径改写（/mnt/d/... ↔ D:\...、转义反斜杠、折行），所以按「去掉标点的纯文本」比对，
 // 并保留上一段的尾巴，避免路径被两次追加切开时永远匹配不到。
-const { BUILTIN_TAKEOVER } = require('./handoff');
+// The base app reads this wire prefix even when the separate Relay component is absent.
+const BUILTIN_TAKEOVER = '接手本机会话。只读指定来源。';
 const squash = (s) => String(s).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]/g, '');
 function watchSent(kind, dirs, needle, { listMs = 8000 } = {}) {
   if (!needle || !squash(needle)) return () => false;

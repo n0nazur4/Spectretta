@@ -89,6 +89,31 @@ test('base main process never requires a file excluded from the base package', (
   assert.deepEqual(leaked, [], 'main.js must load component files from componentRoots: ' + leaked.join(', '));
 });
 
+test('base can read a takeover prompt emitted by a separately installed Relay', t => {
+  const { COMPONENT_FILES } = require('../src/main/components');
+  const { componentCatalog, extensionOnlyFiles } = require('./build-components');
+  const root = path.resolve(__dirname, '..');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-base-relay-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const excluded = new Set(extensionOnlyFiles(componentCatalog(root, require('../package.json').version, COMPONENT_FILES)));
+  const base = path.join(dir, 'base');
+  fs.cpSync(path.join(root, 'src'), path.join(base, 'src'), {
+    recursive: true, filter: src => !excluded.has(path.relative(root, src).split(path.sep).join('/'))
+  });
+  const relay = path.join(dir, 'relay');
+  for (const file of COMPONENT_FILES.handoff) {
+    const target = path.join(relay, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(root, file), target);
+  }
+  assert.ok(!fs.existsSync(path.join(base, 'src/main/handoff.js')));
+  const { sessionName } = require(path.join(base, 'src/main/handoff-api.js'));
+  const { takeoverPrompt } = require(path.join(relay, 'src/main/handoff.js'));
+  const prompt = takeoverPrompt(null, { from: 'fixture.jsonl', reader: 'session-reader.js' });
+  assert.equal(sessionName(prompt), '');
+  assert.equal(sessionName('修复设置页'), '修复设置页');
+});
+
 test('handoff component ships every local module its files require', () => {
   const { COMPONENT_FILES } = require('../src/main/components');
   const shipped = new Set(COMPONENT_FILES.handoff);
