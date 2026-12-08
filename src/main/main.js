@@ -6,7 +6,7 @@ const os = require('os');
 const { randomUUID } = require('node:crypto');
 const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = require('./config');
 const providers = require('./providers');
-const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
+const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
 const { errorKind, windowUnavailable, quotaWindows, walletIdentity } = require('../shared/usage');
 const portraitState = require('../shared/portrait-state');
@@ -238,6 +238,8 @@ let externalHandoffMemory = {};  // engageKey → { phase, file, at }；外包�
 let foreground = { character: null, at: 0 };           // 当前前台窗口对应的 agent
 let knownAgentWins = null;                              // 上次看到的 agent 窗口 hwnd -> 角色
 function charOf(key) {
+  // Antigravity borrows the Gemini portrait through its preset; keep its own tool ID.
+  if (key === 'antigravity' && agents().some(a => a.id === key)) return key;
   const p = enabledProviders().find((x) => x.type === key || (key === 'zcode' && x.type === 'zhipu'));
   if (p && p.character) return p.character;
   const c = allCharacters().find((x) => x.keys.includes(key) || x.id === key);
@@ -390,7 +392,7 @@ function toolBoundProviderAlive(p) {
 const IDLE_HIDE_MS = 7 * 24 * 3600 * 1000;
 // 只有本机工具型源才有「工具用过没有」这个信号；中转站/纯 API 源被 providerTool 映射成 claude，
 // 那是路由归类不是工具 id，所以它们只按数据变化判定。
-const NATIVE_TOOL_BY_TYPE = { 'claude-oauth': 'claude', codex: 'codex', gemini: 'gemini', 'zhipu': 'zcode', qoder: 'qoder' };
+const NATIVE_TOOL_BY_TYPE = { 'claude-oauth': 'claude', codex: 'codex', gemini: 'gemini', 'zhipu': 'zcode', qoder: 'qoder', antigravity: 'antigravity' };
 // gemini 类型同时覆盖官方 OAuth 与中转站/api-key 直连：官方 OAuth 的额度记在本机 Gemini CLI 账号上，
 // 中转/api-key 的额度记在中转站或 Key 上——本机 CLI 停用不代表它没在用，所以后者不看工具信号。
 // 判据：快照的 source 说明这次读到的是哪条路（oauth=官方，relay/api-key=别的）；读不出来时看配置的 auth。
@@ -662,6 +664,7 @@ function activeProviderIds() {
   // 当前宿主：额度卡优先（ZCode·Kimi K3 的 quotaTool 仍是 zcode），其次前台工具。
   const currentHost = focused?.tool || (foreground && foreground.tool) || cur;
   addForHost(currentHost, focused, cur);
+  if (currentHost === 'antigravity') return out;
   for (const [tool] of det) {
     // 额度排序要的是模型角色，不能跟着立绘闸门走成 harness 角色。
     addForHost(tool, quotaRoutes[tool], modelMascotOf(tool));
@@ -1254,7 +1257,8 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     const list = enabledProviders();
     const requestedSources = list.map((p) => JSON.stringify(p));
     const credentialRevisions = list.map(claudeCredentialRevision);
-    const results = await Promise.all(list.map((p) => providers.fetchSnapshot(p, { wantModels })));
+    const results = await Promise.all(list.map((p) => providers.fetchSnapshot(p, p.type === 'antigravity'
+      ? { wantModels, previousSnapshot: state.data.snapshots[p.id] } : { wantModels })));
     syncQuotaRoutes();
     const active = enabledProviders();
     const activeById = new Map(active.map((provider) => [provider.id, provider]));
@@ -1269,7 +1273,9 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     let failedCount = 0;
     const networkFailures = new Set();
     for (const { provider: p, snapshot: s, index: i, sameDefinition } of samples) {
-      const prev = state.data.snapshots[p.id];
+      const saved = state.data.snapshots[p.id];
+      const prev = p.type === 'antigravity' ? previousQuotaSnapshot(p, s, saved) : saved;
+      if (saved && !prev) usageRate.sample(p, null);
       const wallet = walletIdentity(p, s.ok ? s : prev);
       if (!wallet) usageRate.sample(p, s, config.data.refresh.intervalSec);
       else if (!wallets.get(wallet)?.winner) usageRate.sample(p, null);
@@ -1713,7 +1719,7 @@ function rosterCharacters() {
 
 const HOST_TOOL = Object.freeze({
   codex: 'codex', cursor: 'cursor', zcode: 'zcode', dsh: 'deepseek', deepseek: 'deepseek',
-  claude: 'claude', gemini: 'gemini', kimi: 'kimi', qwen: 'qwen', grok: 'cursor',
+  claude: 'claude', gemini: 'gemini', antigravity: 'antigravity', kimi: 'kimi', qwen: 'qwen', grok: 'cursor',
   mimo: 'mimo', hy: 'hy', minimax: 'minimax', seed: 'seed',
 });
 function toolForHost(host, character) {
@@ -4533,6 +4539,10 @@ ipcMain.handle('config:set', (e, next) => {
   const beforeEnabled = new Map((config.data.providers || []).map((p) => [p.id, !!p.enabled]));
   const appearance = next.appearance;
   const rest = { ...next }; delete rest.appearance;
+  if (next.providers && (config.data.providers || []).some(p => p.type === 'antigravity')
+    && !next.providers.some(p => p.type === 'antigravity')) {
+    rest.providersSeen = [...new Set([...(config.data.providersSeen || []), ...(rest.providersSeen || []), 'antigravity'])];
+  }
   delete rest.providersOff; // 墓碑只认主进程这一份，渲染端整份回写不覆盖
   config.data = deepMerge(config.data, rest);
   applyProviderEnabled(beforeEnabled);
@@ -4594,17 +4604,18 @@ ipcMain.handle('providers:toggle', (e, payload) => {
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
   return config.data;
 });
-ipcMain.handle('importers:scan', async () => importers.scan());
+ipcMain.handle('importers:scan', async () => importers.scan(importPlanOptions()));
 // 导入计划与摘要：工具预设要拿 launcher 的本机探测结果（启动时已经 discover 过，这里不强制重扫）。
 function importPlanOptions() {
   return {
-    isInstalled: (preset) => launcher.agentSpec(preset).kind === 'app' || !!(preset.dir && fs.existsSync(preset.dir)),
+    isInstalled: (preset) => launcher.agentSpec(preset)?.kind === 'app' || !!(preset.dir && fs.existsSync(preset.dir))
+      || !!(preset.id === 'antigravity' && preset.sessionDb && fs.existsSync(preset.sessionDb)),
   };
 }
 let importSummaryCache = null;
 function syncConfiguredUsage() {
   const previous = enabledProviders().map(p => ({ ...p }));
-  const changed = importers.importConfiguredUsage(config.data);
+  const changed = importers.importConfiguredUsage(config.data, importPlanOptions());
   if (!changed.added.length && !changed.updated.length) return;
   resetChangedQuotaSources(previous);
   config.save();
@@ -4864,7 +4875,8 @@ app.whenReady().then(() => {
       let changed = false;
       for (const preset of AGENT_PRESETS) {
         const tombstoned = seen.includes(preset.id);
-        const dirReady = !!(preset.dir && fs.existsSync(preset.dir));
+        const dirReady = !!(preset.dir && fs.existsSync(preset.dir))
+          || !!(preset.id === 'antigravity' && preset.sessionDb && fs.existsSync(preset.sessionDb));
         if (!dirReady) {
           if (!preset.process) continue;
           const spec = launcher.agentSpec(preset);
@@ -4892,7 +4904,8 @@ app.whenReady().then(() => {
       if (changed) { config.save(); updateTrayMenu(); pushData(); }
       return;
     }
-    config.data.agents = AGENT_PRESETS.filter((a) => launcher.agentSpec(a).kind === 'app' || (a.dir && fs.existsSync(a.dir)));
+    config.data.agents = AGENT_PRESETS.filter((a) => launcher.agentSpec(a).kind === 'app' || (a.dir && fs.existsSync(a.dir))
+      || (a.id === 'antigravity' && a.sessionDb && fs.existsSync(a.sessionDb)));
     config.data.agentsSeen = config.data.agents.map((a) => a.id);
     config.save(); updateTrayMenu(); pushData();
   });
