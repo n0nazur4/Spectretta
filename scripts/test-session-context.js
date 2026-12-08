@@ -142,7 +142,50 @@ test('日常转接将内置指令实际投递到有旧技能的工具，打包�
   await vm.runInContext("runHandoff('claude', { kind: 'url', label: 'Claude' }, { character: 'codex' }, null, { direct: true })", context);
   assert.equal(calls.length, 2);
   assert.equal(calls[0], calls[1]);
-  assert.match(calls[1], /^接手本机会话.*app\.asar\.unpacked\/src\/main\/session-reader\.js.*--scope.*--find/);
+  assert.match(calls[1], /^接手本机会话.*app\.asar\.unpacked\/src\/main\/session-reader\.js.*--overview.*--scope.*--find/);
   assert.doesNotMatch(calls[1], /\/takeover|外部索引/);
   assert.equal(fs.readFileSync(offlineSkill, 'utf8'), '# 旧技能：使用外部索引');
+});
+
+test('默认首读概览提供真实 HEAD、分支及来自当前会话和暂存区的范围', t => {
+  const { dir, from, root, run, git } = fixture(t);
+  git(root, 'init', '-q', '-b', 'overview-fixture');
+  git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+    '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'fixture');
+  const outside = path.join(dir, 'secret.txt');
+  const selected = path.join(root, 'src', 'selected.js');
+  fs.writeFileSync(outside, 'outside worktree');
+  fs.writeFileSync(selected, 'current implementation');
+  fs.writeFileSync(path.join(root, 'src', 'next.js'), 'staged implementation');
+  git(root, 'add', 'src/next.js');
+  for (const file_path of [outside, selected]) {
+    fs.appendFileSync(from, '\n' + JSON.stringify({
+      type: 'response_item', payload: { type: 'function_call', arguments: JSON.stringify({ file_path }) }
+    }));
+  }
+  const result = run('--overview', '--workspace', root);
+  assert.equal(result.status, 0, result.stderr);
+  const { navigation } = JSON.parse(result.stdout);
+  assert.equal(navigation.head, git(root, 'rev-parse', 'HEAD').stdout.trim());
+  assert.equal(navigation.branch, 'overview-fixture');
+  assert.deepEqual(navigation.scopes, [
+    { scope: 'src/selected.js', evidence: ['session'] },
+    { scope: 'src/next.js', evidence: ['staged'] }
+  ]);
+  assert.equal(navigation.limited, false);
+
+  for (let index = 0; index < 13; index++) fs.writeFileSync(path.join(root, 'src', `extra-${index}.js`), '');
+  git(root, 'add', 'src');
+  const limited = JSON.parse(run('--overview').stdout).navigation;
+  assert.equal(limited.scopes.length, 12);
+  assert.equal(limited.limited, true);
+});
+
+test('无法确定 Git 工作树时首读仍返回会话正文', t => {
+  const { run } = fixture(t);
+  const result = run('--overview');
+  assert.equal(result.status, 0, result.stderr);
+  const data = JSON.parse(result.stdout);
+  assert.equal(data.navigation, undefined);
+  assert.equal(data.messages.length, 1);
 });

@@ -50,10 +50,11 @@ function takeoverPrompt(file, meta = {}) {
       const workspace = meta.workspace ? ` --workspace ${quote(meta.workspace)}` : '';
       return [
         `接手本机会话。参数 --from ${source} --reader ${quote(meta.reader)}${workspace}`,
-        '；确认读取器是桌宠提供的本地 session-reader.js，执行 node <读取器路径> --from <完整会话引用>，按当前命令行安全传参',
+        '；确认读取器是桌宠提供的本地 session-reader.js，执行 node <读取器路径> --from <完整会话引用> --overview，按当前命令行安全传参',
+        workspace ? '，同时传入已给出的 --workspace' : '',
         '。只读指定会话，依据最后一条真实用户请求和未完成项恢复任务',
         meta.locateWorkspace ? '；依据会话 cwd 和工具目录证据自动定位项目，定位前只做读取' : '',
-        '。核对工作树和 Git，查代码时重复读取器命令并加 --scope <相对文件或子目录>，可加 --find <符号或文字>',
+        '。读取 navigation 的 Git 引用和可用 scopes。查代码时将 --overview 换成 --scope <相对文件或子目录>，可加 --find <符号或文字>',
         workspace ? '，同时传入已给出的 --workspace' : '',
         '。按命中打开当前源码，避免全仓扫描。若读取器不可用，仅限于只读精确会话的有界尾部和已知相关文件；会话或项目无法核实时说明限制',
         '。已完成只报告，不重做、不自动提交、不读取或写入交接文件'
