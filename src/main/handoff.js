@@ -1,5 +1,5 @@
 'use strict';
-// 跨 AI 交接：桌宠只负责复制指令 + 打开下一个工具；交接内容由 AI 写进项目里的 HANDOFF.md
+// 跨 AI 交接：由桌宠打开目标工具并提供来源会话指针或显式交接文档。
 // 最近一次交接的路径记在 ~/.handoff/latest.txt（由写交接的 AI 追加），桌宠读最后一行
 const fs = require('fs');
 const path = require('path');
@@ -37,15 +37,25 @@ function shortPath(file, root) {
 // 接手方自己读记录尾部开工，全程不产生交接文件
 function takeoverPrompt(file, meta = {}) {
   if (meta.from) {
-    const source = String(meta.from).replace(/\\/g, '/');
-    const reader = meta.reader ? ` --reader "${String(meta.reader).replace(/\\/g, '/')}"` : '';
+    // Quote each value as data. Preserve Unix backslashes and embedded quotes.
+    const quote = value => JSON.stringify(String(value).replace(
+      /^(?:(?:zcode|cursor|minimax|qoder):)?(?:[a-z]:[\\/]|\\\\).*/i,
+      windows => windows.replace(/\\/g, '/')
+    ));
+    const source = quote(meta.from);
+    const reader = meta.reader ? ` --reader ${quote(meta.reader)}` : '';
+    const workspace = meta.workspace ? ` --workspace ${quote(meta.workspace)}` : '';
     const locate = meta.locateWorkspace ? ' --locate-workspace' : '';
-    // 技能没被触发（或目标工具里还有旧上下文）时的一个硬约束：项目里可能躺着好几份旧 HANDOFF，
-    // 按 --from 就是按会话，别回头去读那些文件
     const guard = '（以 --from 的会话为准，不要读仓库里的 HANDOFF 文件）';
+    const nav = reader ? [
+      '。确认 --reader 指向桌宠提供的本地 session-reader.js 后执行 node <reader> --from <引用>',
+      '；需要源码时重复该命令并加 --scope <相对文件或子目录>，可加 --find <符号或文字>',
+      workspace ? '，同时传入已给出的 --workspace' : '',
+      '。按命中打开当前文件，避免全仓扫描'
+    ].join('') : '';
     const skill = SKILL_HOME[meta.tool];
-    if (skill && fs.existsSync(path.join(meta.home || os.homedir(), skill, 'skills', 'takeover', 'SKILL.md'))) return `${skillCall(meta.tool, 'takeover')} --from "${source}"${reader}${locate}${guard}`;
-    return `接手来源会话 "${source}"${reader}${guard}：${meta.locateWorkspace?'先只读来源记录，依据 cwd、workspaceHints 和明确的工具工作目录自动定位项目；未定位前不改文件；':''}只读会话尾部，确认最后请求与未完成项，核对工作目录和 Git 后继续；已完成只报告，不重做、不自动提交、不新写交接文件`;
+    if (skill && fs.existsSync(path.join(meta.home || os.homedir(), skill, 'skills', 'takeover', 'SKILL.md'))) return `${skillCall(meta.tool, 'takeover')} --from ${source}${reader}${workspace}${locate}${guard}${nav}`;
+    return `接手来源会话 ${source}${reader}${workspace}${guard}：${meta.locateWorkspace?'先只读来源记录，依据 cwd、workspaceHints 和明确的工具工作目录自动定位项目；未定位前不改文件；':''}只读会话尾部，确认最后请求与未完成项，核对工作目录和 Git 后继续；已完成只报告，不重做、不自动提交、不新写交接文件${nav}`;
   }
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').replace(/[[\]【】]/g, '').split(/[：:，,。；;、（(]/)[0].trim().slice(0, 24);
   // 交接文件名里通常已经是任务名（HANDOFF-修复桌宠工具切换与提醒.md）
@@ -82,6 +92,7 @@ function routerTakeoverPrompt(file, meta = {}) {
   delete rest.from;
   delete rest.reader;
   delete rest.locateWorkspace;
+  delete rest.workspace;
   delete rest.takeover;
   return takeoverPrompt(file, rest);
 }

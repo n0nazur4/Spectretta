@@ -5,7 +5,7 @@ description: 用 Git 现场和简短 HANDOFF.md 交接当前任务，保留原�
 
 # 轻量交接
 
-Git 管代码事实，HANDOFF.md 只补当前意图、约束和下一步。普通任务不创建 state/、快照、租约或额外日志，不为交接自动 commit、push、stash 或清理工作区。
+桌宠日常跨工具转接使用本机会话指针和按需工作树导航。用户明确选择文档交接时运行本技能。Git 管代码事实，HANDOFF.md 只补当前意图、约束和下一步。普通任务不创建 state/、快照、租约或额外日志，不为交接自动 commit、push、stash 或清理工作区。
 
 1. 确认当前工作目录和项目根目录。读取 `git rev-parse HEAD`、`git status --short` 和必要的 `git diff --stat`；没有 Git 就记录相关文件及核验依据。未提交和未跟踪文件也是现场，不能只看提交历史。
 2. 优先更新本任务已明确使用的交接文件；没有就默认写到 `~/.handoff/cache/HANDOFF-<任务名>.md`（桌宠和 takeover 技能都通过 `~/.handoff/latest.txt` 找到它，不污染仓库根目录）。用户明确要求放项目里时才用项目根目录 `HANDOFF.md`。共享项目中不要覆盖其他任务：有明确会话名时可用 `HANDOFF-<任务名>.md`。旧文件先查看开头和相关段落，不默认通读；覆盖前备份到 `~/.handoff/backups/`，并在新文件保留备份路径。
