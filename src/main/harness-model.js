@@ -85,11 +85,11 @@ function sessionDirName(projectRoot) {
   return '--' + out + '--';
 }
 
-function readTail(file, bytes = TAIL_BYTES) {
+function readTail(file, bytes = TAIL_BYTES, maxFileSize = MAX_FILE) {
   let fd;
   try {
     const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > MAX_FILE) return '';
+    if (!stat.isFile() || stat.size > maxFileSize) return '';
     const length = Math.min(stat.size, bytes);
     const buffer = Buffer.alloc(length);
     fd = fs.openSync(file, 'r');
@@ -294,32 +294,78 @@ function codexCandidates(home, now, sessionsDir) {
       const file = path.join(dir, name);
       try {
         const stat = fs.statSync(file);
-        if (stat.isFile() && stat.size <= MAX_FILE && now - stat.mtimeMs <= ACTIVE_MS) out.push({ file, at: stat.mtimeMs });
+        if (stat.isFile() && now - stat.mtimeMs <= ACTIVE_MS) out.push({ file, at: stat.mtimeMs, size: stat.size, ino: stat.ino, birth: stat.birthtimeMs });
       } catch (_) { /* 正在写 */ }
     }
   }
-  return out.sort((a, b) => b.at - a.at).slice(0, MAX_CANDIDATES);
+  return out.sort((a, b) => b.at - a.at);
+}
+
+// Session metadata is immutable when a rollout is appended. Cache only the two routing
+// fields, never the instruction text, message contents or authentication material.
+const codexHeaders = new Map();
+const MAX_HEADER_BYTES = 512 * 1024;
+
+function codexHeader(candidate) {
+  const { file, size, ino, birth, at } = candidate;
+  const cached = codexHeaders.get(file);
+  if (cached && cached.ino === ino && cached.birth === birth &&
+      ((size === cached.size && at === cached.at) || (cached.value && size > cached.size))) return cached.value;
+  let fd, value = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const chunks = [];
+    let offset = 0;
+    while (offset < size && offset < MAX_HEADER_BYTES) {
+      const chunk = Buffer.allocUnsafe(Math.min(16384, size - offset, MAX_HEADER_BYTES - offset));
+      const count = fs.readSync(fd, chunk, 0, chunk.length, offset);
+      if (!count) break;
+      const end = chunk.subarray(0, count).indexOf(10);
+      chunks.push(chunk.subarray(0, end >= 0 ? end : count));
+      offset += count;
+      if (end >= 0 || offset === size) {
+        const row = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (row.type === 'session_meta') value = {
+          cwd: typeof row.payload?.cwd === 'string' ? row.payload.cwd : '',
+          provider: typeof row.payload?.model_provider === 'string' ? row.payload.model_provider : '',
+        };
+        break;
+      }
+    }
+  } catch { /* An unreadable or incomplete header cannot identify an account. */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+  if (!codexHeaders.has(file) && codexHeaders.size >= 128) codexHeaders.delete(codexHeaders.keys().next().value);
+  codexHeaders.set(file, { size, ino, birth, at, value });
+  return value;
+}
+
+function projectPath(directory) {
+  if (typeof directory !== 'string' || !path.isAbsolute(directory)) return '';
+  let absolute;
+  try { absolute = fs.realpathSync.native(directory); } catch { absolute = path.resolve(directory); }
+  return process.platform === 'win32' ? path.toNamespacedPath(absolute).toLowerCase() : absolute;
 }
 
 function codexSessionProvider(home, dir, projectRoot) {
+  const candidates = codexCandidates(home, Date.now(), path.join(dir, 'sessions'));
+  const root = projectRoot ? projectPath(projectRoot) : '';
   let latestAt = 0;
   const ids = new Set();
-  for (const { file, at } of codexCandidates(home, Date.now(), path.join(dir, 'sessions'))) {
-    if (latestAt && latestAt - at > 30000) break;
-    let fd;
-    try {
-      fd = fs.openSync(file, 'r');
-      const head = Buffer.alloc(16384);
-      const n = fs.readSync(fd, head, 0, head.length, 0);
-      const header = JSON.parse(head.toString('utf8', 0, n).split('\n')[0]);
-      if (header.type !== 'session_meta') return null;
-      if (projectRoot && path.resolve(header.payload.cwd) !== path.resolve(projectRoot)) continue;
-      ids.add(header.payload.model_provider || '');
-      latestAt ||= at;
-    } catch (_) { return null; }
-    finally { if (fd !== undefined) fs.closeSync(fd); }
+  for (const [i, candidate] of candidates.entries()) {
+    if (latestAt && latestAt - candidate.at > 30000) break;
+    if (i === MAX_CANDIDATES) return null;
+    const header = codexHeader(candidate);
+    if (!header) return null;
+    if (projectRoot) {
+      const sessionRoot = projectPath(header.cwd);
+      if (!root || !sessionRoot) return null;
+      if (sessionRoot !== root) continue;
+    }
+    if (!header.provider) return null;
+    ids.add(header.provider);
+    if (ids.size > 1) return null;
+    latestAt ||= candidate.at;
   }
-  if (ids.size > 1 || ids.has('')) return null;
   return [...ids][0];
 }
 
@@ -351,17 +397,17 @@ function readCodex({ projectRoot, home, dirs, now }) {
         const file = path.join(dirs.codexSessionsDir, name);
         try {
           const stat = fs.statSync(file);
-          if (stat.isFile() && stat.size <= MAX_FILE && now - stat.mtimeMs <= ACTIVE_MS) out.push({ file, at: stat.mtimeMs });
+          if (stat.isFile() && now - stat.mtimeMs <= ACTIVE_MS) out.push({ file, at: stat.mtimeMs, size: stat.size, ino: stat.ino, birth: stat.birthtimeMs });
         } catch (_) { /* 正在写 */ }
       }
       return out.sort((a, b) => b.at - a.at).slice(0, MAX_CANDIDATES);
     })()
-    : codexCandidates(home, now);
+    : codexCandidates(home, now).slice(0, MAX_CANDIDATES);
   for (const candidate of candidates) {
-    const events = parseLines(readTail(candidate.file, TAIL_BYTES));
+    const events = parseLines(readTail(candidate.file, TAIL_BYTES, Infinity));
     const found = modelOfCodex(events);
     if (!found.model) continue;
-    if (found.cwd && path.resolve(String(found.cwd)).toLowerCase() !== path.resolve(projectRoot).toLowerCase()) continue;
+    if (projectPath(found.cwd || codexHeader(candidate)?.cwd) !== projectPath(projectRoot)) continue;
     return info('codex', { model: found.model, source: 'codex-rollout', at: candidate.at });
   }
   return null;
@@ -426,7 +472,7 @@ function applyHosts(hosts, observations) {
   });
 }
 
-function clearCache() { cache.clear(); }
+function clearCache() { cache.clear(); codexHeaders.clear(); }
 
 module.exports = {
   codexSessionProvider,
