@@ -257,7 +257,7 @@ function collect(cfg, opts = {}) {
     keySeeds.push({ type: 'deepseek', baseUrl: '', apiKey: d.key, auth: '', source: d.from || '本机' });
   }
   const configuredUsage = (scanned.relays || []).filter((r) => r.adapter === ccUsage.ADAPTER
-    && ccUsage.validEndpoint(r.baseUrl, r.usageUrl));
+    && ccUsage.validEndpoint(r.baseUrl, r.usageUrl)).sort((a, b) => Number(!!b.usageCurrency) - Number(!!a.usageCurrency));
   const usageAccountIds = new Set();
   for (const seed of configuredUsage) {
     const id = planId('key', ccUsage.ADAPTER, new URL(seed.usageUrl).href, seed.apiKey);
@@ -268,16 +268,16 @@ function collect(cfg, opts = {}) {
     if (!match && (removed(stableId) || off.has(stableId))) continue;
     // Preserve an existing route URL when adding a query to that same account.
     const baseUrl = match?.baseUrl || seed.baseUrl;
-    const apply = { type: 'custom', adapter: ccUsage.ADAPTER, baseUrl, apiKey: seed.apiKey, usageUrl: seed.usageUrl };
+    const apply = { type: 'custom', adapter: ccUsage.ADAPTER, baseUrl, apiKey: seed.apiKey, usageUrl: seed.usageUrl, usageCurrency: seed.usageCurrency || null };
     const state = match && (!match.enabled || off.has(match.id)) ? 'off'
-      : (match && match.adapter === apply.adapter && match.usageUrl === apply.usageUrl ? 'imported' : 'importable');
+      : (match && match.adapter === apply.adapter && match.usageUrl === apply.usageUrl && match.usageCurrency === apply.usageCurrency ? 'imported' : 'importable');
     usageAccountIds.add(target);
     push({ id, kind: 'key', type: 'custom', name: '中转站余额 · ' + new URL(baseUrl).hostname,
       source: 'CC Switch', state, providerId: target, note: stateNote(state) }, apply);
   }
 
   for (const r of scanned.relays || []) {
-    if (r.adapter || configuredUsage.some((seed) => ccUsage.sameAccount(seed, r))) continue;
+    if (r.adapter || (opts.automatic && r.manualOnly) || configuredUsage.some((seed) => ccUsage.sameAccount(seed, r))) continue;
     const type = r.type === 'official' ? 'newapi' : r.type;
     keySeeds.push({ type, baseUrl: r.baseUrl || '', apiKey: r.apiKey || '', auth: r.auth || '', source: r.from || '本机' });
   }
