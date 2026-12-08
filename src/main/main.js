@@ -43,6 +43,7 @@ const components = require('./components');
 const { createUpdater, scheduleUpdateChecks } = require('./updater');
 const projectStatus = require('./project-status');
 const claudeSessions = require('./claude-sessions');
+const codexSessions = require('./codex-sessions');
 let handoff, handoffReturn, handoffExternal, desktopDraft, skills, quipsGen, handoffModel;
 // 交接启动前的「目标是否已开着」也走带超时的窗口枚举：枚举卡住时当作没开着继续启动，
 // 由用户看到目标窗口/错误气泡，而不是把主进程 Node 线程停住。
@@ -2344,8 +2345,21 @@ async function refreshCharRail(options = {}) {
     const currentHost = currentHostName();
     const railMode = charRailModeValue();
     const lockRoot = lockedProjectRoot();
+    // Codex GPT 子 Agent：有执行证据才挂芯片；按当前项目 cwd 过滤，不串其它宿主。
+    let sessionTickets = [];
+    try {
+      if (root) {
+        sessionTickets = codexSessions.ticketItems({
+          home: codexHome(), projectRoot: root, now,
+        });
+      }
+    } catch (error) {
+      log('codex sessions', error.message);
+      sessionTickets = [];
+    }
     const model = charrail.buildRail({
       radar, rates: charRailRates(radar), now, currentHost, activityByHost, runningHosts: runningRailHosts,
+      sessionTickets,
       knownCharacters: rosterCharacters(),
       // 悬停卡需要区分「已锁定」与「跟随最近输入」，不能只显示项目名。
       projectMode: lockRoot ? 'locked' : 'auto',
@@ -4188,8 +4202,25 @@ ipcMain.on('charrail:open', (e, target) => {
     }
   } else if (target.kind === 'acceptance') {
     openAcceptancePanel({ root: target.project, id: target.id, source: target.source });
-  } else if (target.kind === 'item' && charRailPrevRoot) {
-    openProjectPanel({ root: charRailPrevRoot, id: target.id, source: target.source, lane: target.lane });
+  } else if (target.kind === 'item') {
+    // Codex GPT 工单/子会话：优先打开对应线程，失败再回退到项目面板。
+    const sessionId = typeof target.sessionId === 'string' ? target.sessionId : '';
+    if (target.host === 'codex' && sessionId) {
+      launcher.openManagerSession({ host: 'codex', sessionId }).then((opened) => {
+        if (opened) return;
+        if (charRailPrevRoot) {
+          openProjectPanel({ root: charRailPrevRoot, id: target.id, source: target.source, lane: target.lane });
+        }
+      }).catch(() => {
+        if (charRailPrevRoot) {
+          openProjectPanel({ root: charRailPrevRoot, id: target.id, source: target.source, lane: target.lane });
+        }
+      });
+      return;
+    }
+    if (charRailPrevRoot) {
+      openProjectPanel({ root: charRailPrevRoot, id: target.id, source: target.source, lane: target.lane });
+    }
   }
 });
 ipcMain.on('charrail:focus', (e, target) => {
