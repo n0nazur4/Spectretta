@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { base, fmtMoney } = require('./util');
 const { validEndpoint } = require('../cc-switch-usage');
 
@@ -37,6 +38,10 @@ async function fetchSnapshot(p, request = require('../http').request) {
       return s;
     }
     Object.assign(s, parsed, { ok: true });
+    const wallet = result.data.wallet_id ?? result.data.walletId ?? result.data.quota?.wallet_id;
+    if ((typeof wallet === 'string' && wallet.trim()) || Number.isSafeInteger(wallet)) {
+      s.extra.walletId = createHash('sha256').update(String(wallet)).digest('hex');
+    }
     s.lines = [p.name + ' 余额 ' + fmtMoney(s.balance, s.currency)];
     return s;
   } catch (_) {

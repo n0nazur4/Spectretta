@@ -1,5 +1,6 @@
 'use strict';
 // 事件引擎：对比上一次快照与本次快照，产出通知（重置 / 赠送 / 上新 / 余额低 / 公告）
+const { windowUnavailable, quotaWindows } = require('../shared/usage');
 const { fmtMoney, fmtCountdown } = require('./providers/util');
 
 // 窗口类赠送的“待领取”登记信息：桌宠会反复提醒直到用户点击已领取
@@ -38,7 +39,7 @@ function updateLedger(ledger, balance, currency) {
 
 function diffSnapshots(prev, next, provider, notifyCfg) {
   const ev = [];
-  if (!next || !next.ok) return ev;
+  if (!next || !next.ok || next.stale) return ev;
   const name = provider.name;
   // 余额类
   if (next.balance !== null && next.balance !== undefined) {
@@ -61,7 +62,7 @@ function diffSnapshots(prev, next, provider, notifyCfg) {
   // 窗口类
   if (Array.isArray(next.windows) && next.windows.length && prev && prev.ok && Array.isArray(prev.windows)) {
     const now = Date.now() / 1000;
-    for (const w of next.windows) {
+    for (const w of quotaWindows(provider, next)) {
       // 第三个兜底：同一窗口换了标签（如体验期标注从「每日」改成「免费体验」）不算新窗口
       const pw = prev.windows.find((x) => x.key === w.key) || prev.windows.find((x) => x.label === w.label)
         || prev.windows.find((x) => x.unit !== undefined && x.unit === w.unit && x.total === w.total && Math.abs((x.resetsAt || 0) - (w.resetsAt || 0)) < 120);
@@ -92,9 +93,11 @@ function diffSnapshots(prev, next, provider, notifyCfg) {
         ev.push({ kind: 'gift', eventKey: `limit:${w.key}:${pw.total}:${w.total}:${next.at}`, title: `🎁 ${name} ${w.label}增加了`, body: `+${w.total - pw.total} ${unit}，总量 ${pw.total} → ${w.total}${giftExpirySuffix(w, now)}`, claim: giftClaim(provider, w, w.total - pw.total) });
       }
       const warn = Number(provider.warnPercent) || 90;
-      if (notifyCfg.lowBalance && w.usedPercent >= warn && pw.usedPercent < warn) {
+      const blocked = windowUnavailable(w);
+      const newlyBlocked = blocked && !windowUnavailable(pw);
+      if (notifyCfg.lowBalance && (newlyBlocked || (!blocked && w.usedPercent >= warn && pw.usedPercent < warn))) {
         const left = w.resetsAt ? Math.max(0, Math.round((w.resetsAt - Date.now() / 1000) / 60)) : null;
-        ev.push({ kind: 'low', title: `⚠️ ${name} ${w.label}额度快用完了`, body: `已用 ${Math.round(w.usedPercent)}%` + (left !== null ? `，约 ${left >= 60 ? Math.floor(left / 60) + '小时' + (left % 60) + '分' : left + '分'}后重置` : '') });
+        ev.push({ kind: 'low', title: `⚠️ ${name} ${w.label}${blocked ? '不可用' : '额度快用完了'}`, body: `已用 ${Math.round(w.usedPercent)}%` + (left !== null ? `，约 ${left >= 60 ? Math.floor(left / 60) + '小时' + (left % 60) + '分' : left + '分'}后${w.resetsAtLabel || '重置'}` : '') });
       }
     }
   }

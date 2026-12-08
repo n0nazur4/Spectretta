@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8">
+<head><meta charset="utf-8"><title>Spectretta · 额度</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="tooltip.css">
@@ -16,6 +16,14 @@ html, body { margin: 0; background: transparent; font-family: var(--font-sans); 
 .info { display: grid; gap: 1px; margin: 0 0 var(--space-3); padding: var(--space-1); border: 1px solid var(--panel-line); border-radius: var(--radius-lg); background: linear-gradient(180deg, var(--panel-tint), color-mix(in srgb, var(--panel-tint) 55%, var(--color-surface))); overflow: hidden; }
 .info .row { position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; column-gap: 6px; row-gap: 1px; min-width: 0; margin: 0; padding: 4px 6px 4px 16px; border-radius: var(--radius-sm); }
 .info .row::before { content: ''; position: absolute; left: 5px; top: 8px; width: 6px; height: 6px; border-radius: 50%; background: var(--panel-ink-faint); }
+.info .row[data-detail] { cursor: pointer; }
+.info .row[data-detail] > .k::after { content: ' ›'; color: var(--panel-ink-soft); }
+.info .row[data-detail][aria-expanded="true"] > .k::after { content: ' ⌄'; }
+.info .row[role="button"]:focus-visible { outline: 2px solid var(--line); outline-offset: -2px; }
+.info .row.q-empty::before { background: var(--color-danger); }
+.info .row.q-empty .v, .info .v.exhausted { color: var(--panel-danger-ink); }
+.info .row.q-detail::before { display: none; }
+.info .row.q-detail > .k { white-space: normal; overflow-wrap: anywhere; }
 .info .row.q-ok::before { background: var(--color-ok); }
 .info .row.q-hot::before, .info .row.q-rate::before { background: var(--color-warn); }
 .info .row.q-stale::before { background: transparent; border: 1px dashed var(--panel-ink-faint); }

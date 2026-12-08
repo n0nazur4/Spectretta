@@ -3,7 +3,7 @@
   // 中转站计费口径：new-api 类数据源，或 Gemini CLI 走中转站时（快照里带 relay 标记）
   const isRelay = (p, s) => !!(p && (p.type === 'newapi' || p.type === 'openai'
     || p.adapter === 'ccswitch-usage' || (s && s.relay === true)
-    || (p.type === 'gemini' && (p.auth === 'relay' || !!p.baseUrl))));
+    || (p.type === 'gemini' && s?.source !== 'api-key' && !s?.windows?.length && (p.auth === 'relay' || !!p.baseUrl))));
   // 数据源域名：卡片/气泡都要说清「累计已用」是哪个站给的，避免把中转站当成官方账户。
   function providerHostname(provider) {
     try {
@@ -12,13 +12,57 @@
     } catch (_) { return ''; }
   }
   function relayMetric(snapshot, ledger, now = new Date()) {
-    const s = snapshot || {}, currency = s.currency || 'USD';
+    const s = snapshot || {}, currency = s.currency === null ? null : (s.currency || 'USD');
     if (Number.isFinite(s.balance)) return { kind: 'balance', label: '余额', value: s.balance, currency, hint: s.extra && s.extra.mode === 'token' ? '令牌剩余额度' : '账户余额' };
     // 不限额中转站只给累计消耗，没有剩余余额；显示 usedTotal 比「不可查询」更接近真相。
     if (Number.isFinite(s.usedTotal)) return { kind: 'used', label: '累计已用', value: s.usedTotal, currency, hint: '该站不提供剩余余额' };
     // 本地 ledger 只覆盖桌宠运行时的余额/累计差额，不能代表完整自然日。
     // billing usage 还可能忽略日期参数；禁止拿观测值或累计值冒充今日用量。
     return { kind: 'unknown', label: '账户余额', value: null, currency, hint: '需配置系统访问令牌＋用户 ID；API Key 无法查询账户余额' };
+  }
+  function remainingPercent(w) {
+    if (Number.isFinite(w?.remaining) && Number.isFinite(w.total) && w.total > 0) {
+      return Math.min(100, Math.max(0, 100 * w.remaining / w.total));
+    }
+    return Number.isFinite(w?.usedPercent) ? Math.min(100, Math.max(0, 100 - w.usedPercent)) : null;
+  }
+  function windowUnavailable(w) {
+    const left = remainingPercent(w);
+    return w?.exhausted === true || (Number.isFinite(w?.remaining) && w.remaining <= 0) || (left !== null && left <= 1);
+  }
+  function quotaWindows(provider, snapshot) {
+    const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
+    const result = windows.filter(w => w && !(provider?.type === 'kimi' && ['context', 'work'].includes(w.key)));
+    if (provider?.type === 'qoder' && snapshot?.extra?.isQuotaExceeded === true) {
+      return result.map(w => w.key === 'primary' ? { ...w, exhausted: true } : w);
+    }
+    return result;
+  }
+  function relayOrigin(provider) {
+    try {
+      const url = new URL(provider?.baseUrl);
+      return ['http:', 'https:'].includes(url.protocol) ? url.origin : '';
+    } catch { return ''; }
+  }
+  function walletIdentity(provider, snapshot) {
+    if (!isRelay(provider, snapshot) || !Number.isFinite(snapshot?.balance)) return '';
+    const origin = relayOrigin(provider);
+    const currency = snapshot.currency;
+    if (!origin || !currency) return '';
+    const group = typeof provider.walletGroup === 'string' && provider.walletGroup.trim();
+    if (group) return JSON.stringify([origin, currency, 'group', group]);
+    if (snapshot.extra?.walletId) return JSON.stringify([origin, currency, 'wallet', snapshot.extra.walletId]);
+    if (snapshot.extra?.mode === 'user' && provider.userId) {
+      return JSON.stringify([origin, currency, 'user', String(provider.userId)]);
+    }
+    return '';
+  }
+  function recordTime(snapshot) {
+    const date = new Date(snapshot?.at);
+    if (!snapshot?.at || !Number.isFinite(date.getTime())) return '上次记录';
+    const day = (date.getMonth() + 1) + '月' + date.getDate() + '日';
+    const year = date.getFullYear() === new Date().getFullYear() ? '' : date.getFullYear() + '年';
+    return year + day + ' ' + snapshotClock(snapshot.at) + ' 记录';
   }
   // 五态分类：有效零走正常展示（红色已用百分比），其余四态从错误文本归类，气泡与面板共用一套口径。
   function errorKind(error) {
@@ -47,7 +91,7 @@
       ? `额度快照截至 ${clock}，${name} 下次取数后自动更新`
       : `${name} 额度是最近一次快照，下次取数后自动更新`;
   }
-  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote, snapshotClock };
+  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote, snapshotClock, remainingPercent, windowUnavailable, quotaWindows, relayOrigin, walletIdentity, recordTime };
   if (typeof module === 'object' && module.exports) module.exports = usage;
   else root.PetUsage = usage;
 })(typeof globalThis === 'object' ? globalThis : this);

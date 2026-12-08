@@ -172,3 +172,24 @@ test('same-station query accounts get stable display numbers while preserving ch
   imports.importConfiguredUsage(single, { relays: [relays[0]] });
   assert.equal(single.providers[0].name, '中转站余额 · relay.example.invalid');
 });
+
+test('wallet identity requires the same site, currency and confirmed billing identity', async () => {
+  const { walletIdentity, windowUnavailable } = require('../src/shared/usage');
+  const provider = { ...ccUsage.parseRow(row()), id: 'a', name: 'Fixture' };
+  const fetch = fields => relay.fetchSnapshot(provider, async () => ({ ok: true,
+    data: { balance: 42, unit: 'RMB', ...fields } }));
+  const unverified = await fetch({ userId: 'may-own-several-wallets' });
+  assert.equal(walletIdentity(provider, unverified), '');
+  const snapshot = await fetch({ wallet_id: 'fixture-wallet' });
+  const id = walletIdentity(provider, snapshot);
+  assert.ok(id);
+  assert.doesNotMatch(id, /fixture-wallet|fixture-relay-credential/);
+  assert.equal(walletIdentity({ ...provider, id: 'b', apiKey: 'different-key' }, snapshot), id);
+  assert.notEqual(walletIdentity({ ...provider, baseUrl: 'https://other.invalid' }, snapshot), id);
+  assert.notEqual(walletIdentity(provider, { ...snapshot, currency: 'USD' }), id);
+  assert.equal(windowUnavailable({ usedPercent: 99 }), true);
+  assert.equal(windowUnavailable({ usedPercent: 98.99 }), false);
+  assert.equal(windowUnavailable({ remaining: 102, total: 10000, usedPercent: 99 }), false);
+  assert.equal(windowUnavailable({ remaining: 0 }), true);
+  assert.equal(windowUnavailable({}), false);
+});

@@ -250,7 +250,7 @@ test('T-146 a stale but valid snapshot shows its clock time, not a refresh failu
   };
   run.emit('data', next);
   const text = infoText(run.document.querySelector('#info'));
-  assert.match(text, /额度快照截至 13:16，Qoder 下次取数后自动更新/);
+  assert.match(text, /12月7日 13:16 记录/);
   assert.doesNotMatch(text, /刷新失败/);
 });
 
@@ -263,7 +263,10 @@ test('T-146 a failed refresh keeps the failure wording in the panel', () => {
     windows: [{ key: 'primary', label: '套餐积分', usedPercent: 25, remaining: 500 }],
   };
   run.emit('data', next);
-  assert.match(infoText(run.document.querySelector('#info')), /刷新失败（限流），沿用最近值/);
+  const info = run.document.querySelector('#info');
+  assert.equal(info.children.length, 3);
+  assert.match(infoText(info), /记录/);
+  assert.match(info.children.at(-1).getAttribute('title'), /刷新失败（限流），沿用最近值/);
 });
 
 test('rows are added and removed one node at a time', () => {
@@ -294,7 +297,7 @@ test('the character select is not rebuilt when neither the option list nor the v
   const run = boot();
   run.emit('data', data());
   const select = run.document.querySelector('[data-cfg=character]');
-  assert.match(select.innerHTML, /<option value="auto">自动（跟随 agent）<\/option>/);
+  assert.match(select.innerHTML, /<option value="auto">自动（跟随工具）<\/option>/);
   assert.match(select.innerHTML, /Grok 娘 · xAI/);
   assert.equal(select.value, 'grok');
   const optionsBefore = select.innerHTML;
@@ -648,4 +651,62 @@ test('T-085 claim rows are keyboard reachable and fire gift:claim on Enter/Space
 
   run.document.dispatch('keydown', { key: ' ', target: { closest: () => fake }, preventDefault() {} });
   assert.equal(run.sends.filter((s) => s.ch === 'gift:claim').length, 2, 'Space 也触发 gift:claim');
+});
+
+function toggleQuota(run, row, viaKeyboard = false) {
+  const detail = row.getAttribute('data-detail');
+  assert.ok(detail, 'row has a disclosure action');
+  const target = { dataset: { detail }, closest: selector => selector === '[data-detail]' ? target : null };
+  run.document.dispatch(viaKeyboard ? 'keydown' : 'click', { target, key: 'Enter', preventDefault() {} });
+}
+
+test('shared time windows show the limiting cycle and expand from the keyboard', () => {
+  const run = boot(), next = data();
+  next.snapshots.codex.windows.push({ key: 'secondary', label: '7天', usedPercent: 99 });
+  run.emit('data', next);
+  const info = run.document.querySelector('#info'), weekly = info.children[1];
+  assert.match(infoText(info), /7天 不可用/);
+  assert.doesNotMatch(infoText(info), /5 小时/);
+  toggleQuota(run, weekly, true);
+  assert.match(infoText(info), /5 小时 已用 42%/);
+  assert.equal(weekly.getAttribute('aria-expanded'), 'true');
+  toggleQuota(run, weekly);
+  assert.equal(weekly.getAttribute('aria-expanded'), 'false');
+  assert.equal(info.children.length, 2);
+});
+
+test('relay lines share a site row, only confirmed wallets share a balance', () => {
+  const run = boot(), next = data(), first = next.config.providers[0];
+  const second = { ...first, id: 'relay-b', name: 'Gemini 中转' };
+  next.config.providers = [first, second];
+  next.snapshots[second.id] = { ...next.snapshots[first.id] };
+  next.quotaRoutes = { zcode: { mode: 'matched', id: second.id }, claude: { mode: 'matched', id: first.id } };
+  run.emit('data', next);
+  const info = run.document.querySelector('#info');
+  assert.equal(info.children.length, 1);
+  assert.match(infoText(info), /2 条线路/);
+  assert.doesNotMatch(infoText(info), /12\.30|24\.60/);
+  toggleQuota(run, info.children[0]);
+  assert.match(infoText(info), /claude 余额 \$12\.30/);
+  assert.match(infoText(info), /zcode 余额 \$12\.30/);
+  first.walletGroup = second.walletGroup = 'shared account';
+  run.emit('data', next);
+  assert.deepEqual(infoText(info).match(/余额 \$12\.30/g), ['余额 $12.30']);
+  assert.match(infoText(info), /claude、zcode/);
+  toggleQuota(run, info.children[0], true);
+  assert.equal(info.children.length, 1);
+  assert.match(infoText(info), /余额 \$12\.30/);
+});
+
+test('a cumulative-only station exposes usage on demand, and historical Kimi observations occupy no quota row', () => {
+  const run = boot(), next = data();
+  next.config.providers.push({ type: 'kimi', id: 'work', name: 'Kimi Work', enabled: true });
+  next.snapshots.work = { ok: true, windows: [{ key: 'context', usedPercent: 15 }, { key: 'work', usedPercent: 100 }] };
+  next.snapshots.relay = { ok: true, balance: null, usedTotal: 43.68, currency: 'USD' };
+  run.emit('data', next);
+  const info = run.document.querySelector('#info');
+  assert.match(infoText(info), /余额未知/);
+  assert.doesNotMatch(infoText(info), /Kimi|累计已用/);
+  toggleQuota(run, info.children[0]);
+  assert.match(infoText(info), /累计已用 \$43\.68/);
 });
