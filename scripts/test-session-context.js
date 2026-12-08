@@ -14,7 +14,7 @@ function fixture(t) {
   fs.mkdirSync(path.join(root, 'src'), { recursive: true });
   const reader = path.join(dir, 'session-reader.js');
   fs.copyFileSync(require.resolve('../src/main/session-reader'), reader);
-  const from = path.join(dir, 'source log.jsonl');
+  const from = path.join(dir, "source ' $(test) log.jsonl");
   fs.writeFileSync(from, [
     { type: 'session_meta', payload: { cwd: root } },
     { type: 'user', message: { role: 'user', content: '继续 Widget 功能' } }
@@ -81,13 +81,25 @@ test('非 Git 目录允许明确文件并报告输出截断', t => {
   assert.equal(run('--scope', 'src').status, 1);
 });
 
-test('无技能的接手指令包含导航和原始引用，不把 Unix 特殊字符转成路径分隔符', () => {
-  const from = '/mnt/d/local session/with"quote\\.jsonl';
-  const text = takeoverPrompt(null, { from, reader: '/opt/Spectretta/session-reader.js',
-    workspace: '/mnt/d/repo with spaces', tool: 'custom' });
-  assert.ok(text.includes(JSON.stringify(from)));
-  assert.match(text, /--workspace "\/mnt\/d\/repo with spaces"/);
-  assert.match(text, /--scope.*--find/);
+function promptArgs(text) {
+  assert.doesNotMatch(text, /[\r\n\u2028\u2029]/);
+  const split = text.indexOf('：[');
+  assert.ok(split > 0 && split < 120, '单行指令前言不超过 120 字');
+  return JSON.parse(text.slice(split + 1));
+}
+
+test('无技能时以完整 Node 参数传递指定来源和目录', () => {
+  const reader = '/opt/Spectretta/session-reader.js';
+  const workspace = "/mnt/d/repo with 'quotes' $(test)";
+  for (const from of ['/mnt/d/with"quote\\.jsonl', 'cursor:C:\\cache\\db#A_#B\\id',
+    'zcode:/some db#A\nB\u2028C\u2029', '\\\\server\\share\\source log.jsonl']) {
+    const prompt = takeoverPrompt(null, { from, reader, workspace, tool: 'custom' });
+    assert.deepEqual(promptArgs(prompt), [reader, '--from', from, '--overview', '--workspace', workspace]);
+    assert.match(prompt, /只读指定来源.*已完成只报告.*未经授权不提交/);
+  }
+  const unlocated = takeoverPrompt(null, { reader, from: '/a/log', locateWorkspace: true });
+  assert.deepEqual(promptArgs(unlocated), [reader, '--from', '/a/log', '--overview']);
+  assert.match(unlocated, /据会话自动定位项目/);
 });
 
 test('同版本升级后，旧版和新版技能都使用同一条内置接手指令，旧入口不受影响', t => {
@@ -101,7 +113,7 @@ test('同版本升级后，旧版和新版技能都使用同一条内置接手�
   fs.writeFileSync(file, stale);
   const upgrade = takeoverPrompt(null, definition);
   assert.equal(upgrade, initial);
-  assert.match(upgrade, /^接手本机会话.*--from.*--reader.*--workspace.*--scope.*--find/);
+  assert.deepEqual(promptArgs(upgrade), [definition.reader, '--from', from, '--overview', '--workspace', root]);
   assert.doesNotMatch(upgrade, /(?:[$/]takeover|takeover 技能)/i);
   assert.equal(fs.readFileSync(file, 'utf8'), stale);
   fs.writeFileSync(file, fs.readFileSync(path.join(__dirname, '../skills/takeover/SKILL.md'), 'utf8'));
@@ -115,8 +127,12 @@ test('同版本升级后，旧版和新版技能都使用同一条内置接手�
   assert.equal(routerTakeoverPrompt(oldDoc, definition), '$takeover 示例');
 });
 
-test('日常转接将内置指令实际投递到有旧技能的工具，打包路径指向 unpacked 读取器', async t => {
-  const { dir, from, root } = fixture(t);
+test('日常转接入口为旧技能目标和剪贴板生成相同参数，能运行打包路径下的读取器', async t => {
+  const { dir, from, root, git } = fixture(t);
+  git(root, 'init', '-q');
+  const reader = path.join(dir, 'app.asar.unpacked', 'src', 'main', 'session-reader.js');
+  fs.mkdirSync(path.dirname(reader), { recursive: true });
+  fs.copyFileSync(require.resolve('../src/main/session-reader'), reader);
   const vm = require('node:vm');
   const offlineSkill = path.join(dir, '.claude', 'skills', 'takeover', 'SKILL.md');
   fs.mkdirSync(path.dirname(offlineSkill), { recursive: true });
@@ -142,7 +158,13 @@ test('日常转接将内置指令实际投递到有旧技能的工具，打包�
   await vm.runInContext("runHandoff('claude', { kind: 'url', label: 'Claude' }, { character: 'codex' }, null, { direct: true })", context);
   assert.equal(calls.length, 2);
   assert.equal(calls[0], calls[1]);
-  assert.match(calls[1], /^接手本机会话.*app\.asar\.unpacked\/src\/main\/session-reader\.js.*--overview.*--scope.*--find/);
+  const args = promptArgs(calls[1]);
+  assert.deepEqual(args, [reader, '--from', from, '--overview', '--workspace', root]);
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const { messages, navigation } = JSON.parse(result.stdout);
+  assert.match(JSON.stringify(messages), /继续 Widget 功能/);
+  assert.ok(Array.isArray(navigation.scopes));
   assert.doesNotMatch(calls[1], /\/takeover|外部索引/);
   assert.equal(fs.readFileSync(offlineSkill, 'utf8'), '# 旧技能：使用外部索引');
 });

@@ -17,7 +17,7 @@ const skillCall = (tool, name) => (tool === 'gemini' || tool === 'cursor') ? `�
 function writePrompt(tool, home = os.homedir()) {
   const dir = SKILL_HOME[tool];
   if (dir && fs.existsSync(path.join(home, dir, 'skills', 'handoff', 'SKILL.md'))) return skillCall(tool, 'handoff');
-  return `请用 handoff 技能交接当前任务。没有该技能就在 ~/.handoff/cache/ 写简短 HANDOFF.md（目录不存在就新建，不要写进仓库）（通常40–80行）：当前目标与关键约束、相关改动及未提交工作、验证状态、1–3个下一步；进度以Git和文件为准。保留原始对话路径/会话ID（无法获取就注明）、检索关键词及已有材料链接，接手默认读摘要，有需要再局部查上下文，不复制全部原话或历史。不初始化state或自动提交推送；覆盖前备份旧稿并保留路径。最后把交接文件的Windows绝对路径追加一行到 ${LATEST}（WSL下为 ${latestWsl()}，用wslpath -w转换；目录不存在就新建）。`;
+  return `在 ~/.handoff/cache/ 新建 HANDOFF-任务名.md，重名另取。简记项目目录、目标与约束、未提交改动、验证和下一步，附已知会话引用。仅写摘要并将其 Windows 绝对路径另起一行追加到 ${LATEST}。WSL 用 wslpath -w 转换文档路径，清单写到 ${latestWsl()}。`;
 }
 
 // 文件在目标工具打开的那个目录里就只写相对路径（回原会话的指令还带着文件名）
@@ -35,34 +35,25 @@ function shortPath(file, root) {
 // （顺序见 skills/takeover/SKILL.md），所以指令里不塞路径；目标工具没装技能时才退回带路径的一句
 // meta.from 走「指针接手」：不指向文件，指向来源工具的本地会话（路径或 zcode:/cursor: 引用），
 // 接手方自己读记录尾部开工，全程不产生交接文件
+const BUILTIN_TAKEOVER = '接手本机会话。只读指定来源。';
 function takeoverPrompt(file, meta = {}) {
   if (meta.from) {
-    // Quote each value as data. Preserve Unix backslashes and embedded quotes.
-    const quote = value => JSON.stringify(String(value).replace(
-      /^(?:(?:zcode|cursor|minimax|qoder):)?(?:[a-z]:[\\/]|\\\\).*/i,
-      windows => windows.replace(/\\/g, '/')
-    ));
-    const source = quote(meta.from);
-    const locate = meta.locateWorkspace ? ' --locate-workspace' : '';
-    const guard = '（以 --from 的会话为准，不要读仓库里的 HANDOFF 文件）';
+    // A literal argv also preserves database IDs and paths with shell metacharacters.
+    const singleLineJson = value => JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    const locateHint = !meta.workspace && meta.locateWorkspace ? '先据会话自动定位项目，未定位前不改文件。' : '';
     if (meta.reader) {
-      // The built-in protocol must work with any previously installed or customized skill.
-      const workspace = meta.workspace ? ` --workspace ${quote(meta.workspace)}` : '';
-      return [
-        `接手本机会话。参数 --from ${source} --reader ${quote(meta.reader)}${workspace}`,
-        '；确认读取器是桌宠提供的本地 session-reader.js，执行 node <读取器路径> --from <完整会话引用> --overview，按当前命令行安全传参',
-        workspace ? '，同时传入已给出的 --workspace' : '',
-        '。只读指定会话，依据最后一条真实用户请求和未完成项恢复任务',
-        meta.locateWorkspace ? '；依据会话 cwd 和工具目录证据自动定位项目，定位前只做读取' : '',
-        '。读取 navigation 的 Git 引用和可用 scopes。查代码时将 --overview 换成 --scope <相对文件或子目录>，可加 --find <符号或文字>',
-        workspace ? '，同时传入已给出的 --workspace' : '',
-        '。按命中打开当前源码，避免全仓扫描。若读取器不可用，仅限于只读精确会话的有界尾部和已知相关文件；会话或项目无法核实时说明限制',
-        '。已完成只报告，不重做、不自动提交、不读取或写入交接文件'
-      ].join('');
+      const args = [String(meta.reader), '--from', String(meta.from), '--overview'];
+      if (meta.workspace) args.push('--workspace', String(meta.workspace));
+      return BUILTIN_TAKEOVER + locateHint + '按最后的用户请求续做，已完成只报告，未经授权不提交。用 Node 逐项传入这组 JSON 参数：' + singleLineJson(args);
     }
+    const ref = String(meta.from);
+    const source = singleLineJson(/^(?:[a-z]:[\\/]|\\\\)/i.test(ref) ? ref.replace(/\\/g, '/') : ref);
+    const location = meta.workspace ? ` --workspace ${singleLineJson(String(meta.workspace))}` : locateHint ? ' --locate-workspace' : '';
+    const guard = '（以 --from 的会话为准，不要读仓库里的 HANDOFF 文件）';
     const skill = SKILL_HOME[meta.tool];
-    if (skill && fs.existsSync(path.join(meta.home || os.homedir(), skill, 'skills', 'takeover', 'SKILL.md'))) return `${skillCall(meta.tool, 'takeover')} --from ${source}${locate}${guard}`;
-    return `接手来源会话 ${source}${guard}：${meta.locateWorkspace?'先只读来源记录，依据 cwd、workspaceHints 和明确的工具工作目录自动定位项目；未定位前不改文件；':''}只读会话尾部，确认最后请求与未完成项，核对工作目录和 Git 后继续；已完成只报告，不重做、不自动提交、不新写交接文件`;
+    if (skill && fs.existsSync(path.join(meta.home || os.homedir(), skill, 'skills', 'takeover', 'SKILL.md'))) return `${skillCall(meta.tool, 'takeover')} --from ${source}${location}${guard}`;
+    const workspace = meta.workspace ? `工作目录 ${singleLineJson(String(meta.workspace))}。` : locateHint;
+    return `接手来源会话 ${source}。只读该会话尾部。${workspace}按最后的用户请求续做，已完成只报告，未经授权不提交。`;
   }
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').replace(/[[\]【】]/g, '').split(/[：:，,。；;、（(]/)[0].trim().slice(0, 24);
   // 交接文件名里通常已经是任务名（HANDOFF-修复桌宠工具切换与提醒.md）
@@ -74,7 +65,7 @@ function takeoverPrompt(file, meta = {}) {
     label = (project && goal.toLowerCase().startsWith(project.toLowerCase()) ? goal.slice(project.length) : goal).trim() || clean(meta.session);
   }
   const skill = SKILL_HOME[meta.tool];
-  if (!skill || !fs.existsSync(path.join(meta.home || os.homedir(), skill, 'skills', 'takeover', 'SKILL.md'))) return meta.incremental ? `Take over changes: ${file}` : `接手交接文件：${file}`;
+  if (!skill || !fs.existsSync(path.join(meta.home || os.homedir(), skill, 'skills', 'takeover', 'SKILL.md'))) return meta.incremental ? `接手文件中的新增进展：${file}` : `接手交接文件：${file}`;
   return [skillCall(meta.tool, 'takeover'), meta.incremental ? '--incremental' : '', label].filter(Boolean).join(' ');
 }
 
@@ -167,4 +158,4 @@ function placeInWorkspace(file, root) {
   }
   throw new Error('交接文件重名过多，请选择其他项目目录');
 }
-module.exports = { LATEST, writePrompt, takeoverPrompt, routerTakeoverPrompt, shortPath, goalOf, latest, toWslPath, workspaceOf, placeInWorkspace };
+module.exports = { LATEST, BUILTIN_TAKEOVER, writePrompt, takeoverPrompt, routerTakeoverPrompt, shortPath, goalOf, latest, toWslPath, workspaceOf, placeInWorkspace };

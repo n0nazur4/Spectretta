@@ -752,10 +752,9 @@ function cursorMtime(dbPath) {
     try { const s = fs.statSync(f); return `${s.mtimeMs}:${s.size}`; } catch (_) { return '-'; }
   }).join('|');
 }
-function watchCursorSent(dbPath, want) {
+function watchCursorSent(dbPath, matches) {
   let seen = null, stamp = '';
   const poll = () => {
-    if (!want) return false;
     const nextStamp = cursorMtime(dbPath);
     if (seen && stamp === nextStamp) return false;
     let q = null;
@@ -794,7 +793,7 @@ function watchCursorSent(dbPath, want) {
       }
       for (const m of pending) seen.add(m.key);
       stamp = nextStamp;
-      return pending.some(m => !CURSOR_NOISE.test(m.text) && squash(m.text).includes(want));
+      return pending.some(m => !CURSOR_NOISE.test(m.text) && matches(m.text));
     } catch (_) { return false; }
     finally { if (q) { try { q.close(); } catch (_) { /* */ } } }
   };
@@ -809,11 +808,10 @@ function watchCursorSent(dbPath, want) {
 const ZCODE_TAKEOVER_CMD = /^\s*(?:[$/]takeover\b|use\s+takeover\s+skill\b|用\s*takeover\s*技能)/i;
 // 重写后 role=user 里大量是隐藏的 system_reminder / background_notification，不是人打的字。
 const ZCODE_HUMAN = "json_valid(m.data) and json_extract(m.data, '$.role') = 'user' and coalesce(json_extract(m.data, '$.synthetic'), 0) = 0 and (json_extract(m.data, '$.semantics.uiVisibility') is null or json_extract(m.data, '$.semantics.uiVisibility') = 'visible') and (json_extract(m.data, '$.semantics.kind') is null or json_extract(m.data, '$.semantics.kind') = 'user_prompt')";
-function watchZcodeSent(dirs, want) {
+function watchZcodeSent(dirs, matches, allowSkillCommand) {
   const { DatabaseSync } = require('node:sqlite');
   let baseline = null;
   const poll = () => {
-    if (!want) return false;
     for (const d of dirs || []) {
       const dbFile = zcodeDb(d); if (!dbFile) continue;
       let sqlite; try { sqlite = new DatabaseSync(dbFile, { readOnly: true }); } catch (_) { continue; }
@@ -827,7 +825,7 @@ function watchZcodeSent(dirs, want) {
           let o; try { o = JSON.parse(r.d); } catch (_) { continue; }
           if (!o || o.type !== 'text') continue;
           const t = String(o.text || '');
-          if (squash(t).includes(want) || ZCODE_TAKEOVER_CMD.test(t)) return true;
+          if (matches(t) || (allowSkillCommand && ZCODE_TAKEOVER_CMD.test(t))) return true;
         }
       } catch (_) { /* 老版本没有这些表 */ }
       finally { sqlite.close(); }
@@ -869,13 +867,20 @@ function recentTranscripts(kind, dirs, n) {
 // 交接后盯目标工具的对话记录：新追加的内容里出现接手指令，就是用户发出去了；只读新增部分，大文件也不重读
 // 目标 AI 常把路径改写（/mnt/d/... ↔ D:\...、转义反斜杠、折行），所以按「去掉标点的纯文本」比对，
 // 并保留上一段的尾巴，避免路径被两次追加切开时永远匹配不到。
+const { BUILTIN_TAKEOVER } = require('./handoff');
 const squash = (s) => String(s).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]/g, '');
 function watchSent(kind, dirs, needle, { listMs = 8000 } = {}) {
+  if (!needle || !squash(needle)) return () => false;
+  const builtin = needle.startsWith(BUILTIN_TAKEOVER);
   const want = squash(needle);
+  // Session references are case- and punctuation-sensitive in the decoded message.
+  const matches = builtin
+    ? text => text.includes(needle)
+    : text => squash(text).includes(want);
   // Cursor 没有可 stat 的 jsonl：盯 state.vscdb 里最近几个 composer 的用户消息
-  if (kind === 'cursor') return watchCursorSent(cursorDb(dirs), want);
+  if (kind === 'cursor') return watchCursorSent(cursorDb(dirs), matches);
   // ZCode 的会话也是 sqlite：同样按「新用户消息」判断
-  if (kind === 'zcode') return watchZcodeSent(dirs, want);
+  if (kind === 'zcode') return watchZcodeSent(dirs, matches, !builtin);
   const initial = recentTranscripts(kind, dirs, 20);
   const seen = new Map(initial.map((f) => [f.p, f.size]));
   const tails = new Map();
@@ -892,9 +897,15 @@ function watchSent(kind, dirs, needle, { listMs = 8000 } = {}) {
       let size; try { size = fs.statSync(qoderPath(f.p)).size; } catch (_) { return false; }
       const from = seen.get(f.p) || 0; if (size <= from) return false;
       seen.set(f.p, size);
-      const buf = (tails.get(f.p) || '') + readTranscript(f.p, from);
-      tails.set(f.p, buf.slice(-4096));
-      return squash(buf).includes(want);
+      const file = builtin ? qoderPath(f.p) : f.p;
+      const buf = (tails.get(f.p) || '') + readTranscript(file, from);
+      const received = builtin ? parseTranscript(buf, kind === 'qoder' ? 'claude' : kind).user.some(matches) : matches(buf);
+      if (received) {
+        tails.delete(f.p);
+        return true;
+      }
+      tails.set(f.p, buf.slice(-Math.max(4096, needle.length * 2)));
+      return false;
     });
   };
 }
@@ -917,6 +928,7 @@ function startedAt(file) {
 // 接手出来的会话，标题/首条消息就是接手指令本身：只留里面的任务名（旧版是「项目_会话」标签），否则文件名会变成整句指令
 function sessionName(name) {
   const s = String(name || '').replace(/\s+/g, ' ').trim();
+  if (s.startsWith(BUILTIN_TAKEOVER) || s.startsWith('接手本机会话。参数 --from ') || /^(?:接手来源会话 "|接手交接文件：|接手文件中的新增进展：|Take over changes: )/.test(s)) return '';
   if (!/takeover/i.test(s)) return s;
   const tag = /^[/$]takeover \[([^\]]*)\]/i.exec(s) || /^【?([^】]*)】/.exec(s);
   if (tag) return tag[1].trim();

@@ -851,8 +851,8 @@ test('direct handoff: pointer resolves the newest transcript; takeover prompt ca
   assert.equal(takeoverPrompt(null, { tool: 'claude', home, from: 'C:\\x\\s1.jsonl' }), '/takeover --from "C:/x/s1.jsonl"（以 --from 的会话为准，不要读仓库里的 HANDOFF 文件）');
   assert.equal(takeoverPrompt(null, { tool: 'zcode', home, from: 'C:\\x\\s1.jsonl' }), '$takeover --from "C:/x/s1.jsonl"（以 --from 的会话为准，不要读仓库里的 HANDOFF 文件）');
   assert.ok(takeoverPrompt(null, { tool: "cursor", home, from: "cursor:C:/db#id1" }).includes('"cursor:C:/db#id1"'));
-  assert.equal(takeoverPrompt(null, { tool: 'claude', home: path.join(dir, 'nohome'), from: 'C:\\x\\s1.jsonl' }), '接手来源会话 "C:/x/s1.jsonl"（以 --from 的会话为准，不要读仓库里的 HANDOFF 文件）：只读会话尾部，确认最后请求与未完成项，核对工作目录和 Git 后继续；已完成只报告，不重做、不自动提交、不新写交接文件');
-  assert.match(takeoverPrompt(null, { tool: 'claude', home: path.join(dir, 'nohome'), from: 'C:\\x\\s1.jsonl', locateWorkspace: true }), /先只读来源记录.*只读会话尾部，确认最后请求与未完成项/);
+  assert.equal(takeoverPrompt(null, { tool: 'claude', home: path.join(dir, 'nohome'), from: 'C:\\x\\s1.jsonl' }), '接手来源会话 "C:/x/s1.jsonl"。只读该会话尾部。按最后的用户请求续做，已完成只报告，未经授权不提交。');
+  assert.match(takeoverPrompt(null, { tool: 'claude', home: path.join(dir, 'nohome'), from: 'C:\\x\\s1.jsonl', locateWorkspace: true }), /只读该会话尾部.*据会话自动定位项目.*按最后的用户请求续做/);
 });
 
 test('switching launch kind does not inherit a different entry and empty CLI commands never launch', async () => {
@@ -1366,6 +1366,35 @@ test('API handoff notices the takeover prompt only in newly appended transcript 
   assert.equal(check(), true);
 });
 
+test('直转接手只识别所选会话的新指令，指令不作为会话标题', t => {
+  const { takeoverPrompt } = require('../src/main/handoff');
+  const { watchSent, sessionName } = require('../src/main/handoff-api');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-received-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const proj = path.join(dir, 'projects', 'fixture');
+  fs.mkdirSync(proj, { recursive: true });
+  const file = path.join(proj, 'chat.jsonl');
+  const make = id => takeoverPrompt(null, { from: 'cursor:C:\\some db#' + id, reader: 'C:\\Apps\\session-reader.js' });
+  const needle = make('A_b\\C');
+  const row = text => JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n';
+  fs.writeFileSync(file, row(needle));
+  const check = watchSent('claude', [dir], needle);
+  assert.equal(check(), false);
+  fs.appendFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: needle }] } }) + '\n');
+  assert.equal(check(), false);
+  fs.appendFileSync(file, row(make('a-b\\C')));
+  assert.equal(check(), false);
+  fs.appendFileSync(file, row(needle));
+  assert.equal(check(), true);
+  fs.appendFileSync(file, row('继续'));
+  assert.equal(check(), false);
+  assert.equal(sessionName(needle), '');
+  assert.equal(sessionName('接手本机会话。参数 --from "old" --reader "reader"'), '');
+  assert.equal(sessionName('Take over changes: HANDOFF.md'), '');
+  assert.equal(sessionName('接手文件中的新增进展：HANDOFF.md'), '');
+  assert.equal(sessionName('接手本机会话之后的问题'), '接手本机会话之后的问题');
+});
+
 test('API handoff still recognizes the sent prompt when the target rewrites the path or splits it', () => {
   const h = require('../src/main/handoff-api');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'watch2-')), proj = path.join(dir, 'projects', 'p');
@@ -1529,7 +1558,7 @@ test('return routes persist per project, revalidate original session and refuse 
     assert.equal(h.sessionOf('claude',file,{kind:'cli',command:'claude'}).id,id);
     assert.equal(h.sessionOf('claude',file,{kind:'wsl-cli',command:'claude',distro:'Ubuntu'}),null);
     assert.equal(h.sessionOf('claude',file,{kind:'cli',command:'claude && other'}),null);
-    assert.equal(h.prompt('HANDOFF.md'),'Take over changes: HANDOFF.md');assert.equal(h.prompt('HANDOFF.md').includes('\n'),false);
+    assert.equal(h.prompt('HANDOFF.md'),'接手文件中的新增进展：HANDOFF.md');assert.equal(h.prompt('HANDOFF.md').includes('\n'),false);
   } finally {fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -1585,7 +1614,7 @@ test('takeover prompt is just the skill call plus a task label, never a path', (
   assert.equal(returning.prompt('D:\\p\\HANDOFF-修复工具切换.md', { tool: 'codex', home }), '$takeover --incremental 修复工具切换');
   assert.equal(returning.prompt('D:\\p\\HANDOFF-修复工具切换.md', { tool: 'claude', home }), '/takeover --incremental 修复工具切换');
   assert.equal(returning.prompt('D:\\p\\HANDOFF-修复工具切换.md', { tool: 'zcode', home }), '$takeover --incremental 修复工具切换');
-  assert.equal(returning.prompt('D:\\p\\HANDOFF.md', { tool: 'custom-agent', home }), 'Take over changes: D:\\p\\HANDOFF.md');
+  assert.equal(returning.prompt('D:\\p\\HANDOFF.md', { tool: 'custom-agent', home }), '接手文件中的新增进展：D:\\p\\HANDOFF.md');
   assert.equal(require('../src/main/handoff-api').sessionName('$takeover --incremental 修复工具切换'), '修复工具切换');
   const skill = fs.readFileSync(path.join(__dirname, '../skills/takeover/SKILL.md'), 'utf8');
   assert.match(skill, /只吸收.*新增/);
@@ -1647,11 +1676,13 @@ test('write prompt is just the skill command when the source tool has the handof
   assert.equal(writePrompt('claude', home), '/handoff');
   assert.equal(writePrompt('codex', home), '$handoff');
   // 没装技能（DSH 这里没建）或不认识的工具：发完整说明
-  assert.match(writePrompt('deepseek', home), /^请用 handoff 技能.*latest\.txt/);
+  const fallback = writePrompt('deepseek', home);
+  assert.match(fallback, /~\/\.handoff\/cache\/.*Windows 绝对路径.*latest\.txt.*wslpath -w.*latest\.txt/);
+  assert.doesNotMatch(fallback, /[\r\n]/);
   assert.equal(writePrompt('zcode', home), '$handoff');
   assert.equal(writePrompt('workbuddy', home), '/handoff');
-  assert.match(writePrompt('gemini', home), /^请用 handoff 技能/);
-  assert.match(writePrompt('kimi', home), /^请用 handoff 技能/);
+  assert.equal(writePrompt('gemini', home), fallback);
+  assert.equal(writePrompt('kimi', home), fallback);
 });
 
 test('handoff distinguishes a scratch session directory from repeated explicit command workdirs', () => {
