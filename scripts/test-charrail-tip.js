@@ -633,6 +633,90 @@ test('T-078 没工单 / 没项目时不给假入口：纯文本、不可点、�
   assert.equal(h.tip().querySelector('.tip-where'), null);
 });
 
+test('T-258 无票管理会话：蓝行/aria 均为「打开管理会话」，灰行保留项目·昵称·时间', () => {
+  const sessionId = '01a2557b-1128-7171-8e70-22654a27f0f3';
+  const h = railHarness();
+  h.push(payload([fullEntry({
+    host: 'codex',
+    label: 'Codex',
+    harness: 'codex',
+    harnessLabel: 'Codex',
+    character: 'codex',
+    project: 'Spectretta',
+    session: 'Cicero',
+    sessionLabel: 'Cicero',
+    sessionId,
+    chip: { id: 'Cicero', source: 'codex', title: '' },
+    tickets: [{
+      id: 'Cicero', source: 'codex', title: '', lane: 'working', laneLabel: '进行中',
+      host: 'codex', character: 'codex', project: 'Spectretta',
+      session: 'Cicero', sessionLabel: 'Cicero', sessionId,
+    }],
+    count: 1, extra: 0, workingCount: 1, pendingCount: 0, confirmCount: 0,
+    recentActivityLabel: '1 分钟前',
+  })]));
+  h.hover('codex');
+  const where = h.tip().querySelector('.tip-where');
+  const work = h.tip().querySelector('.tip-work');
+  const task = work.querySelector('.tip-task');
+  assert.equal(task.textContent, '打开管理会话');
+  assert.equal(work.getAttribute('aria-label'), '打开管理会话');
+  assert.equal(countOf(task.textContent + '\0' + work.getAttribute('aria-label'), 'Cicero'), 0);
+  assert.equal(countOf(task.textContent + '\0' + work.getAttribute('aria-label'), '工单'), 0);
+  assert.equal(countOf(task.textContent + '\0' + work.getAttribute('aria-label'), sessionId), 0);
+  assert.match(where.textContent, /Spectretta/);
+  assert.match(where.textContent, /Cicero/);
+  assert.match(where.textContent, /最近活动 1 分钟前/);
+  work.emit('click');
+  assert.deepEqual(plain(h.sent.open.at(-1)), {
+    kind: 'item', id: 'Cicero', source: 'codex', host: 'codex', character: 'codex',
+    lane: 'working', project: 'Spectretta', sessionId, parentSession: '',
+  });
+});
+
+test('T-258 有票 T-248：蓝行真实票名且票号仅一次，点击载荷保留 sessionId', () => {
+  const sessionId = '01a2564f-68cb-7462-a8f8-09ae501c87ab';
+  const title = '实票验证 Codex GPT 子会话的可见证据';
+  const h = railHarness();
+  h.push(payload([fullEntry({
+    host: 'codex',
+    label: 'Codex',
+    harness: 'codex',
+    harnessLabel: 'Codex',
+    character: 'codex',
+    project: 'Spectretta',
+    session: 'Boyle',
+    sessionLabel: 'Boyle',
+    sessionId,
+    chip: { id: 'T-248', source: 'codex', title },
+    tickets: [{
+      id: 'T-248', source: 'codex', title, lane: 'working', laneLabel: '进行中',
+      host: 'codex', character: 'codex', project: 'Spectretta',
+      session: 'Boyle', sessionLabel: 'Boyle', sessionId,
+    }],
+    count: 1, extra: 0, workingCount: 1, pendingCount: 0, confirmCount: 0,
+    recentActivityLabel: '2 分钟前',
+  })]));
+  h.hover('codex');
+  const where = h.tip().querySelector('.tip-where');
+  const work = h.tip().querySelector('.tip-work');
+  const task = work.querySelector('.tip-task');
+  assert.equal(task.textContent, 'T-248 · ' + title);
+  assert.equal(countOf(task.textContent, 'T-248'), 1);
+  assert.equal(work.getAttribute('aria-label'), '打开工单 T-248 · ' + title);
+  assert.equal(countOf(work.getAttribute('aria-label'), 'T-248'), 1);
+  assert.ok(!task.textContent.includes(sessionId));
+  assert.ok(!work.getAttribute('aria-label').includes('Boyle'));
+  assert.match(where.textContent, /Spectretta/);
+  assert.match(where.textContent, /Boyle/);
+  assert.match(where.textContent, /最近活动 2 分钟前/);
+  work.emit('click');
+  assert.deepEqual(plain(h.sent.open.at(-1)), {
+    kind: 'item', id: 'T-248', source: 'codex', host: 'codex', character: 'codex',
+    lane: 'working', project: 'Spectretta', sessionId, parentSession: '',
+  });
+});
+
 test('T-078 头像点击语义不变：召唤态仍发 api.focus 切工具', () => {
   const entry = fullEntry();
   const h = railHarness();

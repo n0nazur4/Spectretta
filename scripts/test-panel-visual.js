@@ -1575,7 +1575,9 @@ test('main, preload and renderers wire card visibility to main-bubble yielding',
   assert.match(charRailJs, /modelLine\(harness, entry\.harnessKind,[\s\S]*?source, entry\.quotaSourceKind\)/);
   assert.match(charRailJs, /badgeNode\(harnessKindValue === 'exclusive' \? 'official'/);
   assert.match(charRailJs, /badgeNode\(sourceKind\)/);
-  assert.match(charRailJs, /tipPart\('div', 'tip-task', \[entry\.chip\.id, entry\.chip\.title\]/);
+  // T-258：有票拼票号+标题；无票管理会话蓝行固定「打开管理会话」。
+  assert.match(charRailJs, /tipPart\('div', 'tip-task', \[ticket\.id, ticket\.title\]/);
+  assert.match(charRailJs, /tipPart\('div', 'tip-task', '打开管理会话'\)/);
 });
 
 test('rail entries carry harness kind and quota source badge kind', () => {
@@ -1934,7 +1936,9 @@ test('main, preload and renderers wire card visibility to main-bubble yielding',
   assert.match(charRailJs, /modelLine\(harness, entry\.harnessKind,[\s\S]*?source, entry\.quotaSourceKind\)/);
   assert.match(charRailJs, /badgeNode\(harnessKindValue === 'exclusive' \? 'official'/);
   assert.match(charRailJs, /badgeNode\(sourceKind\)/);
-  assert.match(charRailJs, /tipPart\('div', 'tip-task', \[entry\.chip\.id, entry\.chip\.title\]/);
+  // T-258：有票拼票号+标题；无票管理会话蓝行固定「打开管理会话」。
+  assert.match(charRailJs, /tipPart\('div', 'tip-task', \[ticket\.id, ticket\.title\]/);
+  assert.match(charRailJs, /tipPart\('div', 'tip-task', '打开管理会话'\)/);
 });
 
 test('rail entries carry harness kind and quota source badge kind', () => {
