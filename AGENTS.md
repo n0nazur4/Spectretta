@@ -29,20 +29,23 @@ node .team/tools/team.mjs accept --id T-001
 派子会话时：`subagent` 的 `cwd` 用任务工作树，prompt 用 `.team/local/sessions/T-001.md` 的全文。
 在任务工作树里执行时，用会话简报里的**控制面绝对路径**调用 CLI；工作树里的 `.team/tools/team.mjs` 可能落后于控制面。
 
-控制面独立仓：D:/01_Projects/Active/project-team-pm（见 .team/CONTROL_PLANE.md）。刷新 CLI 从该仓 skill/scripts/team.mjs 复制到 .team/tools/。
+控制面独立仓：D:/01_Projects/Active/schlenk（见 .team/CONTROL_PLANE.md / docs/control-plane.md）。刷新 CLI 用官方适配部署或从该仓 skill/scripts/team.mjs 复制到 .team/tools/。
 <!-- project-team:end -->
 
 <!-- project-team-pm:cursor:begin -->
 ## project-team-pm（Cursor 适配）
 
-- 控制面：`.team/` + `node .team/tools/team.mjs`（源仓 `D:/01_Projects/Active/project-team-pm`）
+- 控制面：`.team/` + `node .team/tools/team.mjs`（源仓 `D:/01_Projects/Active/schlenk`）
 - **分会话**：Manager（根）/ Executor（任务 worktree）/ 可选 Integration — 见 `.team/CURSOR_SESSIONS.md` 与 `adapters/cursor/SESSIONS.md`
-- Manager：顶层 Agent；执行：新 Agent，cwd = worktree，prompt = `.team/local/sessions/T-00x.md`
+- Manager 是 Router。回复不要粘贴整份 `status --json`；看 `.team/sponsor-handoff.json` 的 `seq` 和 `.team/handoff/SPONSOR-*.md`。
+- 执行：新 Agent 的首条消息是短工作包 `.team/dsh-open/<worker>.md`（与 Codex、Zcode、DSH、Claude 同一份）。不要读 UNIVERSAL.md 或 SKILL.md。不要 fork，不要复制父会话转录。不要把 `.team/local/sessions/T-00x.md` 全文贴进 prompt。本适配只开已有的 Cursor 窗口（`cursor -n` 工作区），不另造 spawn API。
+- **Router 任期：** 能丢掉本会话历史时运行 `team router handoff --host cursor`，只保留 `.team/router-remainder.md`（章程、未完成一行卡、sponsor-handoff 的 seq）。不要再引用更早的 status JSON、report 和 Worker 聊天。不调用摘要模型。若另开新会话，首条消息是 `.team/dsh-open/router-next.md`，旧 Router 停止。
 - 决策：`.team/DECISIONS.md`；可选 `node .team/tools/managerd.mjs start --once`
-- 规则：`.cursor/rules/project-team.mdc`；技能：`~/.cursor/skills/project-team` → PM skill
+- 规则：`.cursor/rules/project-team.mdc`；技能：`~/.cursor/skills/pm`（`/pm`）→ 仓内 `skill/`
 - 开场模板：`.team/cursor-prompts/`（manager / executor / integration）
-- 安装：`node <pm>/adapters/_install.mjs --host cursor --repo <仓> [--skill]`
+- 安装：`node <pm>/adapters/_install.mjs --host cursor --repo <仓> [--skill pm]`；全宿主：`npm run install:pm`
 <!-- project-team-pm:cursor:end -->
+
 
 <!-- project-team-pm:generic:begin -->
 ## project-team-pm（通用 CLI 适配）
@@ -51,14 +54,18 @@ node .team/tools/team.mjs accept --id T-001
 - Manager：`.team/MANAGER.md` → `status` / `doctor` / `dispatch`
 - 执行者：claim → 写集 → submit；决策进 `DECISIONS.md`
 - 安装说明块：`node <pm>/adapters/_install.mjs --host generic --repo <仓>`
-- 源仓：`D:/01_Projects/Active/project-team-pm`
+- 源仓：`D:/01_Projects/Active/schlenk`
 <!-- project-team-pm:generic:end -->
+
 
 <!-- project-team-pm:dsh:begin -->
 ## project-team-pm（DSH 适配）
 
-- 部署技能：`node <pm>/adapters/_install.mjs --host dsh --skill`
-  → `%USERPROFILE%\.dsh\skills\project-team`（junction 到独立仓 skill）
-- Manager：`subagent` 扇出；cwd = 任务 worktree；`link --session <id>`
+- 部署技能：`node <pm>/adapters/_install.mjs --host dsh --skill pm`
+  → `%USERPROFILE%\.dsh\skills\pm`（junction 到独立仓 skill；slash：`/pm`）
+- Worker 新会话只使用短工作包 `.team/dsh-open/<worker>.md`（与 `~/.dsh/sessions/.../PROMPT.md` 同一份）。不要读 UNIVERSAL.md 或 SKILL.md。不要 fork，不要复制父会话转录。本机没有「子会话继承父转录」的命令；不要另造 spawn API。
+- Router 回复不要粘贴整份 `status --json`。看 `.team/sponsor-handoff.json` 的 `seq` 和 `.team/handoff/SPONSOR-*.md`。
+- **Router 任期：** 能丢掉本会话历史时运行 `team router handoff --host dsh`，只保留 `.team/router-remainder.md`。不要再引用更早的 status JSON、report 和 Worker 聊天。不调用摘要模型。若另开新会话，首条消息是 `.team/dsh-open/router-next.md`，旧 Router 停止。不另造 spawn API。
 - 勿再用 `dsh/lab/skills/project-team` 当真相源（见 `docs/dual-source.md`）
 <!-- project-team-pm:dsh:end -->
+

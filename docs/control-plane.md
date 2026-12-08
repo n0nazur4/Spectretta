@@ -1,29 +1,34 @@
-# 控制面指针（ai-pet）
+# 控制面指针（Spectretta）
 
-本仓是桌宠产品。跨工具项目管理的控制面在独立仓 `project-team-pm`，不在 `src/` 里。本页只指路：仓在哪、`team.mjs` 怎么调。协议与状态以 [`.team/CONTROL_PLANE.md`](../.team/CONTROL_PLANE.md)、[`.team/PROTOCOL.md`](../.team/PROTOCOL.md)、[`.team/BULLETIN.md`](../.team/BULLETIN.md) 为准。
+本仓是桌宠产品。跨工具项目管理的控制面在独立仓 `schlenk`（曾用名 project-team-pm），不在 `src/` 里。本页只指路：仓在哪、CLI 怎么调。协议与状态以 [`.team/CONTROL_PLANE.md`](../.team/CONTROL_PLANE.md)、[`.team/PROTOCOL.md`](../.team/PROTOCOL.md)、[`.team/BULLETIN.md`](../.team/BULLETIN.md) 为准。
 
 ## 路径
 
 | 项 | 路径 |
 |---|---|
-| 控制面仓 | `D:/01_Projects/Active/project-team-pm` |
-| 技能包 | `D:/01_Projects/Active/project-team-pm/skill` |
-| CLI（源） | `D:/01_Projects/Active/project-team-pm/bin/team.mjs` |
+| 控制面仓 | `D:/01_Projects/Active/schlenk` |
+| 技能包 | `D:/01_Projects/Active/schlenk/skill` |
+| CLI（源） | `D:/01_Projects/Active/schlenk/bin/schlenk.mjs`（兼容 `bin/team.mjs`） |
 | 本仓运行时 CLI | `node .team/tools/team.mjs`（从技能 `scripts/team.mjs` 复制） |
-| 任务工作树里调用 | `node D:\01_Projects\Active\ai-pet\.team\tools\team.mjs` |
-| Manager 守护（源） | `D:/01_Projects/Active/project-team-pm/services/manager-daemon.mjs` |
+| 任务工作树里调用 | `node D:\01_Projects\Active\schlenk\bin\team.mjs` |
+| Manager 守护（源） | `D:/01_Projects/Active/schlenk/services/manager-daemon.mjs` |
 | Manager 守护（本仓） | `node .team/tools/managerd.mjs` |
-| 宿主适配 | `D:/01_Projects/Active/project-team-pm/adapters/` |
+| 宿主适配 | `D:/01_Projects/Active/schlenk/adapters/` |
 
-工作树里的 `.team/tools/team.mjs` 是派单时的基线副本，可能过期。执行会话一律用上表的控制面绝对路径。`node D:/01_Projects/Active/project-team-pm/bin/team.mjs` 在本仓任意子目录会向上找到 `.team/`。
+工作树里的 `.team/tools/team.mjs` 是派单时的基线副本，可能过期。执行会话一律用上表的控制面绝对路径。`node D:/01_Projects/Active/schlenk/bin/team.mjs` 在本仓任意子目录会向上找到 `.team/`。
 
-历史副本 `D:/01_Projects/Active/dsh/lab/skills/project-team` 不再当真相源。
+历史副本 `D:/01_Projects/Active/dsh/lab/skills/project-team` 与旧仓名 `project-team-pm` 目录不再当真相源；本机若仍有旧全局包，Spectretta 会优先改走 `schlenk`。
 
-刷新本仓 CLI 与模板（不改业务代码）：在仓库根运行 `node .team/tools/team.mjs init --tools-only`。
+刷新本仓 CLI 与模板（不改业务代码）：在仓库根运行官方部署，例如：
+
+```text
+node D:/01_Projects/Active/schlenk/adapters/_install.mjs --host cursor --repo .
+node .team/tools/team.mjs init --tools-only
+```
 
 ## 命令
 
-用法：`node .team/tools/team.mjs <命令> [参数]`。部分命令支持 `--json`。退出码：`0` 成功，`2` 用法或状态，`3` 冲突或越权，`4` 门禁或合并失败。
+用法：`node .team/tools/team.mjs <命令> [参数]`，或 `node D:/01_Projects/Active/schlenk/bin/schlenk.mjs <命令>`。部分命令支持 `--json`。退出码：`0` 成功，`2` 用法或状态，`3` 冲突或越权，`4` 门禁或合并失败。
 
 | 分组 | 命令 |
 |---|---|

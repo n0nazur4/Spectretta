@@ -1,11 +1,11 @@
 'use strict';
 /**
  * Detect handoff files written outside the pet's own runHandoff job
- * (e.g. project-team-pm adapters/aipet/handoff.mjs --live → ~/.handoff/latest.txt).
+ * (e.g. schlenk adapters/aipet/handoff.mjs --live → ~/.handoff/latest.txt).
  *
  * Boundary: announce + copy takeover + write return receipt (HANDOFF-RETURN / RETURNED.md).
  * Do NOT write engagements.json / board / ticket state — pm consumes the receipt.
- * Progress truth stays in project-team-pm (`team status --json`).
+ * Progress truth stays in Schlenk (`team status --json`).
  *
  * Announce only sponsor moments, from the ai-pet-handoff marker kind:
  *   sponsor-gate — confirm a plan, or answer ask-sponsor
@@ -60,7 +60,7 @@ function repoRootFromBrief(briefPath) {
 }
 
 /**
- * Read host / engageId / takeover from HANDOFF meta written by project-team-pm.
+ * Read host / engageId / takeover from HANDOFF meta written by Schlenk.
  * Falls back to blockquote `host=` then 'cursor' for legacy files.
  */
 function metaFromHandoff(file) {
@@ -104,7 +104,7 @@ function metaFromHandoff(file) {
 
 /**
  * Write return receipt only (IPC + optional repo RETURNED.md).
- * Never mutates engagements.json — project-team-pm consumes the marker.
+ * Never mutates engagements.json — Schlenk consumes the marker.
  *
  * @param {{ engageId: string, repoRoot?: string, host?: string }} opts
  * @returns {{ handoffFile: string, latestPath: string, returnedMarker: string|null, engageId: string, nextSteps: string[] }}

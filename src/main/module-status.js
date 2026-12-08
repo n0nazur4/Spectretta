@@ -11,7 +11,7 @@ const exec = promisify(execFile);
 
 const { locateProject, samePath, cliPath, readLegacyProject } = require('./project-status');
 
-/** 宿主 → 桌宠角色（与 project-team-pm 的 HOST_CHARACTER 同口径；Cursor 不给固定角色）。 */
+/** 宿主 → 桌宠角色（与 Schlenk 的 HOST_CHARACTER 同口径；Cursor 不给固定角色）。 */
 const HOST_CHARACTER = Object.freeze({
   codex: 'codex',
   zcode: 'zcode',

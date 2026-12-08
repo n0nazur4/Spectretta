@@ -329,8 +329,16 @@ function pmFixture() {
   const userData = path.join(dir, 'userData');
   const payload = path.join(resources, 'pm-cli');
   fs.mkdirSync(path.join(payload, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(payload, 'skill', 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(payload, 'src'), { recursive: true });
   fs.writeFileSync(path.join(payload, 'bin', 'team.mjs'), '#!/usr/bin/env node\nconsole.log("pm cli 0.4.0");\n');
-  fs.writeFileSync(path.join(payload, 'pm-cli.json'), JSON.stringify({ schema: 1, version: '0.4.0' }));
+  fs.writeFileSync(path.join(payload, 'bin', 'schlenk.mjs'), '#!/usr/bin/env node\nconsole.log("schlenk 0.4.0");\n');
+  fs.writeFileSync(path.join(payload, 'skill', 'pm-rules.json'), '{}');
+  fs.writeFileSync(path.join(payload, 'skill', 'scripts', 'team.mjs'), '// skill\n');
+  fs.writeFileSync(path.join(payload, 'src', 'board.mjs'), '// board\n');
+  fs.writeFileSync(path.join(payload, 'pm-cli.json'), JSON.stringify({
+    schema: 1, appVersion: '2.0.41', source: 'schlenk', version: '0.4.0'
+  }));
   return { dir, resources, userData, payload };
 }
 
@@ -339,8 +347,9 @@ test('bundled PM CLI redeploys on version change and is kept when equal', (t) =>
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const first = installBundledPm({ resources, userData });
   assert.equal(first.version, '0.4.0', '首次部署返回内置版本');
+  assert.equal(first.cli, path.join(userData, 'pm-cli', 'bin', 'schlenk.mjs'));
   const target = path.join(userData, 'pm-cli');
-  const targetCli = path.join(target, 'bin', 'team.mjs');
+  const targetCli = path.join(target, 'bin', 'schlenk.mjs');
 
   // 同版本：已有目标（含用户改动）不重写。
   fs.writeFileSync(targetCli, 'keep this custom content');
@@ -349,11 +358,13 @@ test('bundled PM CLI redeploys on version change and is kept when equal', (t) =>
   assert.equal(fs.readFileSync(targetCli, 'utf8'), 'keep this custom content', '同版本沿用已有目录');
 
   // 内置版本升级：覆盖重装到新版本。
-  fs.writeFileSync(path.join(payload, 'pm-cli.json'), JSON.stringify({ schema: 1, version: '0.5.0' }));
-  fs.writeFileSync(path.join(payload, 'bin', 'team.mjs'), '#!/usr/bin/env node\nconsole.log("pm cli 0.5.0");\n');
+  fs.writeFileSync(path.join(payload, 'pm-cli.json'), JSON.stringify({
+    schema: 1, appVersion: '2.0.41', source: 'schlenk', version: '0.5.0'
+  }));
+  fs.writeFileSync(path.join(payload, 'bin', 'schlenk.mjs'), '#!/usr/bin/env node\nconsole.log("schlenk 0.5.0");\n');
   const upgraded = installBundledPm({ resources, userData });
   assert.equal(upgraded.version, '0.5.0', '版本变化后覆盖为内置版本');
-  assert.equal(fs.readFileSync(targetCli, 'utf8'), '#!/usr/bin/env node\nconsole.log("pm cli 0.5.0");\n');
+  assert.equal(fs.readFileSync(targetCli, 'utf8'), '#!/usr/bin/env node\nconsole.log("schlenk 0.5.0");\n');
   assert.deepEqual(fs.readdirSync(userData).sort(), ['pm-cli'], '无 pm-cli.tmp-* 临时残留');
 });
 
