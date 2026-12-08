@@ -19,6 +19,7 @@ const HOST_CHARACTER = Object.freeze({
   deepseek: 'deepseek',
   claude: 'claude',
   gemini: 'gemini',
+  antigravity: 'gemini',
   kimi: 'kimi',
 });
 
@@ -30,7 +31,22 @@ const HOST_LABELS = Object.freeze({
   deepseek: 'DeepSeek',
   claude: 'Claude Code',
   gemini: 'Gemini',
+  antigravity: 'Antigravity',
   kimi: 'Kimi',
+});
+
+const PHASE_LABELS = Object.freeze({
+  starting: '启动中',
+  thinking: '思考推理中',
+  editing: '正在改代码',
+  running_cmd: '正在跑命令',
+  killed: '进程被中断',
+});
+
+const INTERRUPT_LABELS = Object.freeze({
+  'plan-confirm': '计划待确认',
+  'decision-escalation': '过线决策待批',
+  'accept-gap': '验收缺口待拍板',
 });
 
 const STAGE_LABELS = Object.freeze({
@@ -108,21 +124,25 @@ function ago(seconds) {
   return Math.round(hours / 24) + ' 天';
 }
 
-/** 心跳只给一句人话：活跃、空闲多久、可能卡住或已经停了。 */
+/** 心跳只给一句人话：活跃（含 Schlenk 实时动作阶段）、空闲多久、可能卡住或已经停了。 */
 function heartbeatOf(stage, run) {
   if (stage === 'for-review' || stage === 'review' || stage === 'ready') return { tone: 'review', text: '等待验收' };
   if (stage === 'blocked') return { tone: 'stuck', text: '卡住了' };
   if (stage === 'failed') return { tone: 'stuck', text: '执行失败' };
   if (stage === 'waiting') return { tone: 'idle', text: '暂等中' };
   if (!run) return { tone: 'off', text: '还没有运行记录' };
-  if (!run.running) return { tone: 'off', text: '已经停了' };
+  if (!run.running) {
+    if (run.phase === 'killed') return { tone: 'stuck', text: '后台进程被中断' };
+    return { tone: 'off', text: '已经停了' };
+  }
   if (run.stale || (run.idleSec !== null && run.idleSec > 300)) {
     return { tone: 'stuck', text: '可能卡住 · ' + ago(run.idleSec) + '没动静' };
   }
   if (run.idleSec !== null && run.idleSec > 60) {
     return { tone: 'idle', text: '空闲 ' + ago(run.idleSec) };
   }
-  return { tone: 'active', text: '活跃 · 刚刚有进展' };
+  const phaseText = run.phase && PHASE_LABELS[run.phase];
+  return { tone: 'active', text: phaseText ? '活跃 · ' + phaseText : '活跃 · 刚刚有进展' };
 }
 
 function sanitizeRun(raw) {
@@ -131,6 +151,8 @@ function sanitizeRun(raw) {
     log: typeof raw.log === 'string' ? raw.log : '',
     cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
     running: !!raw.running,
+    phase: typeof raw.phase === 'string' ? oneLine(raw.phase, 24) : '',
+    lastAction: typeof raw.lastAction === 'string' ? oneLine(raw.lastAction, 120) : '',
     idleSec: Number.isFinite(raw.idleSec) ? raw.idleSec : null,
     stale: !!raw.stale,
     changedFiles: Number.isFinite(raw.changedFiles) ? raw.changedFiles : null,
@@ -152,7 +174,7 @@ function workerView(raw, hostConfig, labels, cursorInfo) {
       character: item === 'cursor' ? (cursor ? cursor.character : '') : hostCharacter(item),
       label: hostLabel(item, hostConfig, labels),
     }));
-  const progress = preferChinese(raw.conclusion, raw.reason, run && run.lastLine, raw.gap)
+  const progress = preferChinese(raw.conclusion, run && run.lastAction, raw.reason, run && run.lastLine, raw.gap)
     || '还没有新的进展回写。';
   return {
     title: oneLine(raw.title, 80) || '未命名工单',
@@ -211,6 +233,54 @@ function hostView(raw, hostConfig, costs, cursorInfo) {
   };
 }
 
+function stripTicketIds(text) {
+  return String(text ?? '')
+    .replace(/\[?[TD]-\d+\]?\s*[·:：-]?\s*/gi, '')
+    .trim();
+}
+
+/**
+ * 提取 Schlenk 置顶审批屏障卡片（status.inbox.barrier 或 personQueue 待赞助人事项）。
+ * 隐藏内部 T-xxx / D-xxx 编号，只给人类可直接阅读的置顶审批与缓冲计数。
+ */
+function buildBarrierView(source) {
+  const rawBarrier = source && source.inbox && source.inbox.barrier;
+  let pinned = Array.isArray(rawBarrier && rawBarrier.pinned) ? rawBarrier.pinned : [];
+  if (!pinned.length && Array.isArray(source && source.personQueue)) {
+    pinned = source.personQueue
+      .filter((item) => item && item.waitingOn === 'sponsor')
+      .map((item) => ({
+        interrupt: item.interrupt || item.kind || 'decision-escalation',
+        title: item.title || item.from || '',
+        question: item.question || item.summary || '',
+      }));
+  }
+  if (!pinned.length) return null;
+  const bufferedCount = Number.isFinite(Number(rawBarrier && rawBarrier.bufferedCount))
+    ? Math.max(0, Number(rawBarrier.bufferedCount))
+    : 0;
+  const items = pinned.slice(0, 5).map((item) => {
+    const kindLabel = INTERRUPT_LABELS[item.interrupt] || '待拍板事项';
+    const cleanTitle = oneLine(stripTicketIds(item.title), 80) || kindLabel;
+    const cleanQuestion = oneLine(stripTicketIds(item.question), 140);
+    return {
+      kindLabel,
+      title: cleanTitle,
+      question: cleanQuestion && cleanQuestion !== cleanTitle ? cleanQuestion : '',
+    };
+  });
+  const headline = bufferedCount > 0
+    ? '待你拍板 ' + pinned.length + ' 项 · 已静默缓冲 ' + bufferedCount + ' 条子 Agent 回调'
+    : '待你拍板 ' + pinned.length + ' 项 · 审批屏障生效中';
+  return {
+    active: true,
+    pinnedCount: pinned.length,
+    bufferedCount,
+    headline,
+    items,
+  };
+}
+
 function compareWorkers(a, b) {
   const order = (TONE_ORDER[a.heartbeat.tone] ?? 9) - (TONE_ORDER[b.heartbeat.tone] ?? 9);
   return order || a.title.localeCompare(b.title, 'zh-CN');
@@ -251,6 +321,7 @@ function buildTeamboard(status, options = {}) {
   const hosts = rawHosts
     .filter((host) => host && typeof host === 'object')
     .map((host) => hostView(host, hostConfig, costs, cursorInfo));
+  const barrier = buildBarrierView(source);
   return {
     goal: tree.goal,
     progress: {
@@ -261,6 +332,7 @@ function buildTeamboard(status, options = {}) {
       estimatedMinutes,
       percent: total ? Math.round(done / total * 100) : 0,
     },
+    ...(barrier ? { barrier } : {}),
     workers,
     hosts,
     generatedAt: typeof source.generatedAt === 'string' ? source.generatedAt : '',

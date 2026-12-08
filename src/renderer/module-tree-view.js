@@ -251,6 +251,33 @@
     return card;
   }
 
+  function barrierSection(doc, barrier) {
+    const section = el(doc, 'section', 'tb-barrier');
+    section.setAttribute('data-k', 'barrier');
+    section.setAttribute('role', 'region');
+    section.setAttribute('aria-label', '置顶待拍板审批屏障');
+    const head = el(doc, 'div', 'tb-barrier-head');
+    head.setAttribute('data-k', 'head');
+    head.append(el(doc, 'b', 'tb-barrier-title', barrier.headline || '待你拍板'));
+    if (barrier.bufferedCount > 0) {
+      head.append(el(doc, 'span', 'tb-barrier-badge', '防冲刷缓冲 ' + barrier.bufferedCount));
+    }
+    section.append(head);
+    const list = el(doc, 'ul', 'tb-barrier-list');
+    list.setAttribute('data-k', 'list');
+    const items = Array.isArray(barrier.items) ? barrier.items : [];
+    items.forEach((item, index) => {
+      const row = el(doc, 'li', 'tb-barrier-item');
+      row.setAttribute('data-k', 'ask:' + index + ':' + item.title);
+      row.append(el(doc, 'span', 'tb-barrier-kind', item.kindLabel || '待拍板'));
+      const text = item.question ? item.title + ' — ' + item.question : item.title;
+      row.append(el(doc, 'span', 'tb-barrier-text', text));
+      list.append(row);
+    });
+    section.append(list);
+    return section;
+  }
+
   function workerSection(doc, title, workers, options, key) {
     const section = el(doc, 'section', 'tb-section');
     section.setAttribute('data-k', key || 'section:' + title);
@@ -333,6 +360,9 @@
       return wrap;
     }
     wrap.append(hero(doc, board));
+    if (board.barrier && board.barrier.active) {
+      wrap.append(barrierSection(doc, board.barrier));
+    }
     const workers = Array.isArray(board.workers) ? board.workers : [];
     const working = workers.filter((worker) => ['active', 'idle', 'stuck'].includes(worker.heartbeat.tone));
     const waiting = workers.filter((worker) => worker.heartbeat.tone === 'review');
@@ -510,7 +540,7 @@
   // 入签名——漏掉一个画出来的字段会渲染过期内容，多签一个只是少跳过一次。
   function runInput(run) {
     if (!run || typeof run !== 'object') return run;
-    const { running, idleSec, stale, lastLine, tokensUsed, ...rest } = run;
+    const { running, idleSec, stale, lastLine, tokensUsed, phase, lastAction, ...rest } = run;
     return rest;
   }
 

@@ -61,6 +61,8 @@ function cliPath() {
   const configured = process.env.TEAM_PM_CLI;
   if (configured && path.isAbsolute(configured)) return configured;
   if (process.platform === 'win32' && process.env.APPDATA) {
+    const schlenkCli = path.join(process.env.APPDATA, 'npm', 'node_modules', 'schlenk', 'bin', 'schlenk.mjs');
+    if (fsSync.existsSync(schlenkCli)) return schlenkCli;
     return path.join(process.env.APPDATA, 'npm', 'node_modules', 'project-team-pm', 'bin', 'team.mjs');
   }
   return '';

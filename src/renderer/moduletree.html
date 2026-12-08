@@ -82,6 +82,14 @@ main { flex: 1; overflow: auto; padding: var(--space-4); scrollbar-width: thin; 
 .tb-meta { margin: 0; font-size: var(--font-size-sm); color: color-mix(in srgb, var(--color-surface) 88%, transparent); }
 .tb-bar { height: 5px; margin-top: 10px; border-radius: var(--radius-pill); background: var(--panel-track); overflow: hidden; }
 .tb-bar-fill { display: block; height: 100%; width: var(--tb-fill, 0%); border-radius: inherit; background: var(--panel-fill); transition: width var(--dur-slow) var(--ease-out-soft); }
+.tb-barrier { padding: 10px 12px; border: 1px solid var(--color-warn); border-left: 4px solid var(--color-warn); border-radius: var(--radius-lg); background: var(--panel-warn-soft); color: var(--panel-warn-ink); box-shadow: var(--panel-shadow); }
+.tb-barrier-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.tb-barrier-title { font-size: var(--font-size-sm); color: var(--panel-ink); }
+.tb-barrier-badge { padding: 1px 8px; border-radius: var(--radius-pill); background: var(--color-surface); color: var(--panel-warn-ink); font-size: var(--font-size-xs); font-weight: 600; }
+.tb-barrier-list { list-style: none; margin: 7px 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.tb-barrier-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 5px 8px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--color-surface) 82%, transparent); font-size: var(--font-size-sm); }
+.tb-barrier-kind { flex: none; padding: 0 6px; border-radius: var(--radius-sm); background: var(--panel-warn-soft); color: var(--panel-warn-ink); font-size: var(--font-size-2xs); font-weight: 700; }
+.tb-barrier-text { flex: 1 1 200px; min-width: 0; color: var(--panel-ink); overflow-wrap: anywhere; }
 .tb-h2 { margin: 0 0 var(--space-2); font-size: var(--font-size-sm); font-weight: 700; color: var(--panel-ink-soft); }
 .tb-list { display: flex; flex-direction: column; gap: var(--space-2); }
 .tb-card { border: 1px solid var(--panel-line); border-left: 3px solid var(--panel-idle-ink); border-radius: var(--radius-lg); background: var(--color-surface); box-shadow: var(--panel-shadow); transition: border-color var(--dur-panel), box-shadow var(--dur-panel), background-color var(--dur-panel); }

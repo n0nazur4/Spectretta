@@ -1582,3 +1582,84 @@ test('T-088 页面契约：没有 role="button" 容器、没有强调类按钮�
   assert.match(html, /<input id="root"[^>]*aria-label="项目目录的完整路径"/, '#root 有可访问的名字');
   assert.match(html, /<button id="auto">自动识别当前项目<\/button>/, '自动识别入口的文案');
 });
+
+test('Schlenk v0.4 面板对接：置顶审批屏障卡、防冲刷缓冲计数、Antigravity 角色与实时动作阶段心跳', async () => {
+  const board = buildTeamboard({
+    charter: { goal: 'Schlenk 实时面板联动' },
+    modules: [
+      { id: 'm-1', title: '控制核心', status: 'in-progress' },
+    ],
+    inbox: {
+      barrier: {
+        active: true,
+        pinnedCount: 1,
+        bufferedCount: 3,
+        pinned: [
+          {
+            id: 'D-002',
+            ticketId: 'T-008',
+            interrupt: 'decision-escalation',
+            title: 'T-008 控制核心架构变更',
+            question: '[D-002] 是否允许引入增量式 PID 接口？',
+          },
+        ],
+      },
+    },
+    workers: [
+      {
+        ticketId: 'T-008',
+        title: '控制核心实现',
+        stage: 'in-progress',
+        host: 'antigravity',
+        hostHistory: ['antigravity'],
+        conclusion: '',
+        gap: '',
+        run: {
+          running: true,
+          phase: 'running_cmd',
+          lastAction: '运行 node --test 单测套件',
+          idleSec: 4,
+          stale: false,
+          changedFiles: 2,
+          lastLine: 'npm test',
+        },
+      },
+    ],
+    hosts: [
+      { host: 'antigravity', label: 'Antigravity', state: 'ok', headroom: 0.85, note: '配额充足', free: false, model: 'gemini-pro' },
+    ],
+  });
+
+  assert.ok(board.barrier && board.barrier.active, '置顶审批屏障激活');
+  assert.equal(board.barrier.bufferedCount, 3);
+  assert.match(board.barrier.headline, /已静默缓冲 3 条子 Agent 回调/);
+  assert.equal(board.barrier.items[0].kindLabel, '过线决策待批');
+  assert.equal(board.workers[0].character, 'gemini', 'Antigravity 映射 Gemini 角色立绘');
+  assert.equal(board.workers[0].heartbeat.text, '活跃 · 正在跑命令');
+  assert.equal(board.workers[0].progress, '运行 node --test 单测套件', '实时动作优先进入进度气泡');
+
+  const serialized = JSON.stringify(board);
+  assert.ok(!serialized.includes('T-008') && !serialized.includes('D-002'), '面板数据严禁泄漏内部工单/决策 ID');
+
+  // 验证 DOM 置顶渲染与增量同步（不变时 skipped，解除屏障时 patched 移除 .tb-barrier）
+  const viewWithBarrier = { name: 'Demo', goal: board.goal, moduleTree: { title: board.goal, total: 1, completed: 0, children: [] }, teamboard: board };
+  const viewCleared = {
+    ...viewWithBarrier,
+    teamboard: buildTeamboard({
+      charter: { goal: 'Schlenk 实时面板联动' },
+      modules: [{ id: 'm-1', title: '控制核心', status: 'in-progress' }],
+      workers: [],
+      hosts: [],
+    }),
+  };
+  const harness = t072Harness([viewWithBarrier, viewWithBarrier, viewCleared]);
+  await t072Tick();
+  const barrierNode = t072Find(harness.host, (node) => t072HasClass(node, 'tb-barrier'));
+  assert.ok(barrierNode, '首屏渲染置顶 .tb-barrier 区域');
+  const badgeNode = t072Find(barrierNode, (node) => t072HasClass(node, 'tb-barrier-badge'));
+  assert.equal(badgeNode.textContent, '防冲刷缓冲 3');
+
+  assert.equal(harness.context.syncTeamBoard(harness.host, viewWithBarrier, harness.document), 'skipped', '数据未变零重绘');
+  assert.equal(harness.context.syncTeamBoard(harness.host, viewCleared, harness.document), 'patched', '审批解除原地增量移除屏障');
+  assert.equal(Boolean(t072Find(harness.host, (node) => t072HasClass(node, 'tb-barrier'))), false, '屏障解除后卡片消失');
+});

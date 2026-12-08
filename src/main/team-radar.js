@@ -69,12 +69,12 @@ const STAGE_LABELS = Object.freeze({
 
 const HOST_CHARACTER = Object.freeze({
   codex: 'codex', zcode: 'zcode', dsh: 'deepseek', deepseek: 'deepseek',
-  claude: 'claude', gemini: 'gemini', kimi: 'kimi',
+  claude: 'claude', gemini: 'gemini', antigravity: 'gemini', kimi: 'kimi',
 });
 
 const HOST_LABELS = Object.freeze({
   codex: 'Codex', cursor: 'Cursor', zcode: 'Zcode', dsh: 'DSH（DeepSeek）', deepseek: 'DeepSeek',
-  claude: 'Claude Code', gemini: 'Gemini', kimi: 'Kimi',
+  claude: 'Claude Code', gemini: 'Gemini', antigravity: 'Antigravity', kimi: 'Kimi',
 });
 
 /** 额度状态四态，未知不冒充充足。 */
@@ -223,6 +223,8 @@ function sanitizeRun(raw) {
     log: typeof source.log === 'string' ? source.log : '',
     cwd: typeof source.cwd === 'string' ? source.cwd : '',
     lastLine: oneLine(source.lastLine, 160),
+    phase: typeof source.phase === 'string' ? oneLine(source.phase, 24) : '',
+    lastAction: typeof source.lastAction === 'string' ? oneLine(source.lastAction, 160) : '',
     tokensUsed: Number.isFinite(source.tokensUsed) ? source.tokensUsed : null,
     changedFiles: Number.isFinite(source.changedFiles) ? source.changedFiles : null,
   };

@@ -17,7 +17,10 @@ const PM_CLI_DIRS = Object.freeze(['bin', 'skill', 'src', 'adapters', 'templates
 const PM_CLI_REQUIRED = Object.freeze(['bin/team.mjs', 'skill/scripts/team.mjs', 'src/board.mjs']);
 
 function pmSourceDir(root) {
-  return process.env.TEAM_PM_SRC || path.resolve(root, '..', 'project-team-pm');
+  if (process.env.TEAM_PM_SRC) return process.env.TEAM_PM_SRC;
+  const schlenkDir = path.resolve(root, '..', 'schlenk');
+  if (fs.existsSync(schlenkDir)) return schlenkDir;
+  return path.resolve(root, '..', 'project-team-pm');
 }
 
 function sha256(file) {
