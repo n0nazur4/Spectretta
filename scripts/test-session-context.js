@@ -5,7 +5,7 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { takeoverPrompt } = require('../src/main/handoff');
+const { routerTakeoverPrompt, takeoverPrompt } = require('../src/main/handoff');
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'toolperch context '));
@@ -90,12 +90,59 @@ test('无技能的接手指令包含导航和原始引用，不把 Unix 特殊�
   assert.match(text, /--scope.*--find/);
 });
 
-test('安装 skill 时也提供导航，显式旧文档依然可独立接手', t => {
-  const { dir, from } = fixture(t);
+test('同版本升级后，旧版和新版技能都使用同一条内置接手指令，旧入口不受影响', t => {
+  const { dir, from, root, run } = fixture(t);
+  const definition = { home: dir, tool: 'codex', from, reader: path.join(dir, 'session-reader.js'), workspace: root };
+  const initial = takeoverPrompt(null, definition);
   const skill = path.join(dir, '.codex', 'skills', 'takeover');
   fs.mkdirSync(skill, { recursive: true });
-  fs.writeFileSync(path.join(skill, 'SKILL.md'), '# takeover');
-  assert.match(takeoverPrompt(null, { home: dir, tool: 'codex', from, reader: '/local/reader.js' }),
-    /^\$takeover --from .*--reader .*--scope.*--find/);
-  assert.equal(takeoverPrompt(path.join(dir, 'HANDOFF-示例.md'), { home: dir, tool: 'codex' }), '$takeover 示例');
+  const file = path.join(skill, 'SKILL.md');
+  const stale = '# takeover\n使用外部索引读取代码\n';
+  fs.writeFileSync(file, stale);
+  const upgrade = takeoverPrompt(null, definition);
+  assert.equal(upgrade, initial);
+  assert.match(upgrade, /^接手本机会话.*--from.*--reader.*--workspace.*--scope.*--find/);
+  assert.doesNotMatch(upgrade, /(?:[$/]takeover|takeover 技能)/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), stale);
+  fs.writeFileSync(file, fs.readFileSync(path.join(__dirname, '../skills/takeover/SKILL.md'), 'utf8'));
+  assert.equal(takeoverPrompt(null, definition), initial);
+  assert.equal(run().status, 0, '原生读取器可单独恢复来源会话');
+
+  const oldDoc = path.join(dir, 'HANDOFF-示例.md');
+  assert.equal(takeoverPrompt(oldDoc, { home: dir, tool: 'codex' }), '$takeover 示例');
+  assert.equal(takeoverPrompt(oldDoc, { home: dir, tool: 'codex', incremental: true }), '$takeover --incremental 示例');
+  assert.match(takeoverPrompt(null, { home: dir, tool: 'codex', from }), /^\$takeover --from /);
+  assert.equal(routerTakeoverPrompt(oldDoc, definition), '$takeover 示例');
+});
+
+test('日常转接将内置指令实际投递到有旧技能的工具，打包路径指向 unpacked 读取器', async t => {
+  const { dir, from, root } = fixture(t);
+  const vm = require('node:vm');
+  const offlineSkill = path.join(dir, '.claude', 'skills', 'takeover', 'SKILL.md');
+  fs.mkdirSync(path.dirname(offlineSkill), { recursive: true });
+  fs.writeFileSync(offlineSkill, '# 旧技能：使用外部索引');
+  const calls = [];
+  const context = vm.createContext({
+    path, fs, process: { resourcesPath: dir },
+    __dirname: path.join(__dirname, '../src/main'),
+    canUseHandoff: () => true, handoffJob: null, handoffSerial: 0,
+    MODEL_ID_RE: /^[a-z]+$/, handoffSourceKey: source => source.character,
+    pushHandoff() {}, updateTrayMenu() {}, escToCancel() {}, launchTargets: () => [],
+    transcriptDirs: () => [], handoffApi: { KINDS: { codex: 'codex' }, sessionPointer: () => ({ project: root, ref: from }) },
+    handoffReturn: { find: () => null }, state: { data: {}, saveSoon() {} },
+    launcher: { supportsWorkspace: () => true }, app: { isPackaged: true },
+    handoff: { takeoverPrompt: (file, meta) => takeoverPrompt(file, { ...meta, home: dir }) },
+    clipboard: { writeText: prompt => calls.push(prompt) },
+    launchFor: async (_id, _spec, opts) => { calls.push(opts.prompt); return { ok: false }; },
+    jobStep: (job, index, status) => { if (index !== null && status) job.steps[index].s = status; },
+    finishJob() {}, log() {}
+  });
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  vm.runInContext(main.slice(main.indexOf('async function runHandoff('), main.indexOf('function launchCurrent()')), context);
+  await vm.runInContext("runHandoff('claude', { kind: 'url', label: 'Claude' }, { character: 'codex' }, null, { direct: true })", context);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0], calls[1]);
+  assert.match(calls[1], /^接手本机会话.*app\.asar\.unpacked\/src\/main\/session-reader\.js.*--scope.*--find/);
+  assert.doesNotMatch(calls[1], /\/takeover|外部索引/);
+  assert.equal(fs.readFileSync(offlineSkill, 'utf8'), '# 旧技能：使用外部索引');
 });
