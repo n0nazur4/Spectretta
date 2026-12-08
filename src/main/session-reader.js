@@ -340,6 +340,52 @@ function safeEntry(root, relative) {
   } catch (_) { return null; }
 }
 
+function overview(session, workspace) {
+  let location;
+  try { location = navigationRoot(session, workspace); }
+  catch (_) { return undefined; }
+  if (!location.git) return undefined;
+  const { root } = location;
+  const head = gitAt(root, ['rev-parse', '--verify', 'HEAD']);
+  const branch = gitAt(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const staged = gitAt(root, ['diff', '--cached', '--no-ext-diff', '--no-renames', '--name-only', '-z', '--diff-filter=ACMRT', '--']);
+  const paths = new Map();
+  let limited = session.truncated || staged.status !== 0 || Boolean(staged.error);
+  function add(candidate, reason) {
+    if (!path.isAbsolute(candidate) || !within(root, candidate)) return;
+    const relative = path.relative(root, candidate);
+    if (!relative || /[\x00-\x1f:]/.test(relative) || relative.split(path.sep).some(part => part.toLowerCase() === '.git')) return;
+    const name = relative.split(path.sep).join('/');
+    if (paths.has(name)) {
+      const evidence = paths.get(name);
+      if (!evidence.includes(reason)) evidence.push(reason);
+      return;
+    }
+    if (paths.size >= 12) { limited = true; return; }
+    const entry = safeEntry(root, relative);
+    if (!entry?.stat.isFile()) return;
+    for (let parent = path.dirname(entry.real); parent !== root; parent = path.dirname(parent)) {
+      if (fs.existsSync(path.join(parent, '.git'))) return;
+    }
+    paths.set(name, [reason]);
+  }
+  for (const hint of [...session.workspaceHints].reverse()) {
+    if (hint.file_path) add(localPath(hint.file_path), 'session');
+  }
+  if (!staged.error && staged.status === 0) {
+    for (const name of staged.stdout.split('\0').filter(Boolean)) {
+      add(path.join(root, name), 'staged');
+    }
+  }
+  return {
+    root,
+    ...(head.status === 0 ? { head: head.stdout.trim() } : {}),
+    ...(branch.status === 0 ? { branch: branch.stdout.trim() } : {}),
+    scopes: [...paths].map(([scope, evidence]) => ({ scope, evidence })),
+    limited
+  };
+}
+
 const NAV_MAX_FILES = 160;
 const NAV_MAX_BYTES = 1024 * 1024;
 const NAV_FILE_BYTES = 32 * 1024;
@@ -405,13 +451,17 @@ if (require.main === module) {
     const { values } = require('node:util').parseArgs({
       options: {
         from: { type: 'string' }, workspace: { type: 'string' }, scope: { type: 'string' },
-        find: { type: 'string' }, limit: { type: 'string' }, bytes: { type: 'string' }
+        find: { type: 'string' }, overview: { type: 'boolean' }, limit: { type: 'string' }, bytes: { type: 'string' }
       }
     });
-    if (!values.from) throw new Error('用法：node session-reader.js --from <会话引用> [--scope <相对路径> [--find <文字>]]');
-    if (values.scope === '' || (values.scope === undefined && (values.find !== undefined || values.workspace !== undefined))) throw new Error('--find 和 --workspace 需要同时指定 --scope');
+    if (!values.from) throw new Error('用法：node session-reader.js --from <会话引用> [--overview | --scope <相对路径> [--find <文字>]]');
+    if (values.scope === '' || (values.scope === undefined && values.find !== undefined)) throw new Error('--find 需要同时指定 --scope');
+    if (values.scope && values.overview) throw new Error('--overview 与 --scope 请分别使用');
+    if (values.workspace !== undefined && !values.scope && !values.overview) throw new Error('--workspace 需要配合 --overview 或 --scope');
     const session = readSession(values.from, { limit: values.limit, maxBytes: values.bytes });
-    console.log(JSON.stringify(values.scope ? navigate(session, values) : session, null, 2));
+    const result = values.scope ? navigate(session, values) : session;
+    if (values.overview) result.navigation = overview(session, values.workspace);
+    console.log(JSON.stringify(result, null, 2));
   } catch (e) { console.error(e.message); process.exitCode = 1; }
 }
 module.exports = { parseRef, readSession, normalizeWorkspace, referenceKey, navigate };
