@@ -18,6 +18,7 @@
   const HARNESS = {
     codex: { kind: 'exclusive', label: 'Codex', officialType: 'codex', note: '官方订阅，仅 OpenAI' },
     kimi: { kind: 'exclusive', label: 'Kimi Work', officialType: 'kimi', note: '官方桌面版，仅 Kimi' },
+    antigravity: { kind: 'exclusive', label: 'Antigravity', officialType: 'antigravity' },
     cursor: { kind: 'exclusive', label: 'Cursor', officialType: 'cursor', note: '订阅制，模型由 Cursor 路由' },
     zcode: { kind: 'open', label: 'ZCode' },
     claude: { kind: 'open', label: 'Claude Code' },

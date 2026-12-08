@@ -22,7 +22,7 @@ const TOOLS = [
   { id:'kimi',name:'Kimi',activityKey:'kimiDir' },
   { id:'grok',name:'Grok Bot',data:()=>path.join(APPDATA,'Grok Bot') },
   ...AGENT_PRESETS.map(a=>({id:a.id,name:a.name,preset:a,home:'.'+a.id,transcript:['cursor','workbuddy','qoder'].includes(a.id)?a.id:(a.id==='minimax-code'?'minimax':null),
-    data:a.id==='cursor'?()=>path.join(APPDATA,'Cursor','User','globalStorage','state.vscdb'):a.id==='workbuddy'?()=>path.join(HOME,'.workbuddy','workbuddy.db'):a.id==='minimax-code'?()=>a.sessionDb:null})),
+    data:a.id==='cursor'?()=>path.join(APPDATA,'Cursor','User','globalStorage','state.vscdb'):a.id==='workbuddy'?()=>path.join(HOME,'.workbuddy','workbuddy.db'):['minimax-code','antigravity'].includes(a.id)?()=>a.sessionDb:null})),
 ];
 function exists(p) { try { return !!p && fs.existsSync(p); } catch (_) { return false; } }
 function definitions(config) {
@@ -45,7 +45,7 @@ function inspect(config, specs, { available = () => false, modelInfo = () => nul
     const all = config.providers || [];
     const native = all.filter(p => p.type === nativeType && !(t.id === 'gemini' && (p.auth === 'relay' || p.baseUrl)));
     const associated = route?.mode === 'matched' ? all.filter(p => p.id === route.id)
-      : (!route || route.mode === 'official' || route.mode === 'manual') && native.length === 1 ? native : [];
+      : (!route || route.mode === 'official' || route.mode === 'manual' || (t.id === 'antigravity' && !native[0]?.enabled)) && native.length === 1 ? native : [];
     const providers = associated.map(p => ({ id: p.id, name: p.name || p.id, enabled: !!p.enabled }));
     return {id:t.id,name:t.name,configured:!!(t.agent || config.launch?.[t.id]),installed,dataPath,dataFound,
       entry:spec?(spec.command||spec.target||''):'',launchKind:spec?.kind||'',launchLabel:spec?.label||'',

@@ -507,6 +507,10 @@
       const s = data && data.snapshots && data.snapshots[p.id];
       out.removeAttribute('title');
       if (!p.enabled) { out.textContent = '已停用'; return; }
+      if (p.type === 'antigravity' && (!s || (!s.ok && !s.stale))) {
+        out.textContent = s?.error || '打开 Antigravity 设置中的 Models & Usage 后刷新。';
+        return;
+      }
       if (!s) { out.textContent = ''; return; }
       const usage = window.PetUsage;
       if (s.error) out.title = s.error;
@@ -536,7 +540,7 @@
       const note = window.PetUsage.staleNote(s, p);
       if (!parts.length && !note) { out.textContent = ''; return; }
       const source = ['local', 'session-log'].includes(s.source) ? '本地记录' : s.source === 'relay' ? '中转站' : '';
-      const time = s.at && Number.isFinite(new Date(s.at).getTime()) ? usage.recordTime(s) : '';
+      const time = !(p.type === 'antigravity' && s.stale) && s.at && Number.isFinite(new Date(s.at).getTime()) ? usage.recordTime(s) : '';
       const tool = data.quotaRoute?.mode === 'matched' && data.quotaRoute.id === p.id && data.quotaRoute.tool;
       out.textContent = [...parts, note || source, time, tool && '当前工具 ' + tool].filter(Boolean).join(' · ');
     });
@@ -598,6 +602,16 @@
   });
   $('#add-provider').addEventListener('click', () => {
     const type = $('#add-type').value; const m = meta.types[type];
+    if (type === 'antigravity') {
+      const index = cfg.providers.findIndex(p => p.type === type);
+      if (index >= 0) {
+        const card = document.querySelector('.prov[data-i="' + index + '"]');
+        const folded = card?.closest('details.prov-disabled');
+        if (folded) folded.open = true;
+        card?.scrollIntoView({ block: 'center' });
+        return;
+      }
+    }
     const p = { id: type + '-' + Date.now().toString(36), type, name: m.label, enabled: true, character: m.defaultCharacter };
     if (type === 'zhipu') p.baseUrl = 'https://api.z.ai';
     if (m.kind === 'balance') p.lowBalance = 1; else p.warnPercent = 90;
@@ -622,6 +636,7 @@
     codex: '自动：读本机 Codex CLI 的登录状态，不用填 Key。',
     newapi: '自动：用 Claude 或 cc-switch 配过中转站就能找到；否则填地址和 Key。',
     zhipu: '自动：ZCode 配置里有 Key 就能直接导入；否则填 API Key。',
+    antigravity: '打开 Antigravity 设置中的 Models & Usage，读取模型额度。',
     gemini: '自动：读本机 Gemini CLI 的登录；走中转的话读它的 .env。',
     'claude-oauth': '自动：读本机 Claude Code 的登录文件，不用填 Key。',
     cursor: '自动：读本机 Cursor 的登录状态；读不到时再填 Cookie。',
@@ -633,7 +648,7 @@
   const IMPORT_ACCOUNT_NAMES = {
     deepseek: 'DeepSeek', zhipu: 'GLM', newapi: '中转站', codex: 'Codex',
     'claude-oauth': 'Claude 订阅', gemini: 'Gemini', cursor: 'Cursor',
-    kimi: 'Kimi', moonshot: 'Kimi API', minimax: 'MiniMax',
+    kimi: 'Kimi', moonshot: 'Kimi API', minimax: 'MiniMax', antigravity: 'Antigravity',
   };
   let importSummary = null;
   let importLoading = false;

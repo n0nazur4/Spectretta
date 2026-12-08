@@ -95,7 +95,12 @@ function classify(baseUrl) {
   return 'newapi';
 }
 
-function scan() {
+function antigravityDetected(isInstalled) {
+  const preset = AGENT_PRESETS.find(p => p.id === 'antigravity');
+  return !!preset && (exists(preset.sessionDb) || !!isInstalled?.(preset));
+}
+
+function scan(opts = {}) {
   const ccRows = ccUsage.discover(HOME);
   const configuredUsage = ccRows.filter((r) => r.adapter === ccUsage.ADAPTER);
   const relays = [...claudeSettingsCandidates(), ...ccRows.filter((r) => !r.adapter)];
@@ -109,6 +114,7 @@ function scan() {
       ...kimiCandidates().map((r) => ({ ...r, type: 'moonshot' })),
       ...minimaxCandidates().map((r) => ({ ...r, type: 'minimax' })),
     ],
+    antigravity: antigravityDetected(opts.isInstalled),
     codexAuth: exists(path.join(HOME, '.codex', 'auth.json')),
     claudeCreds: require('./activity').detectClaudeDirs({}).map((d) => path.join(d, '.credentials.json')).filter(exists),
     geminiCreds: exists(path.join(HOME, '.gemini', 'oauth_creds.json')),
@@ -133,7 +139,7 @@ const DEFAULT_GEMINI_CRED = path.join(HOME, '.gemini', 'oauth_creds.json');
 // 内置服务商的稳定 id：用来识别「用户删过的账号」，也作为新账号缺省槽位。
 const DEFAULT_PROVIDER_ID = {
   deepseek: 'deepseek', zhipu: 'zhipu', moonshot: 'kimi-api',
-  codex: 'codex', 'claude-oauth': 'claude-oauth', gemini: 'gemini', cursor: 'cursor', kimi: 'kimi',
+  antigravity: 'antigravity', codex: 'codex', 'claude-oauth': 'claude-oauth', gemini: 'gemini', cursor: 'cursor', kimi: 'kimi',
 };
 
 function digest(value) { return crypto.createHash('sha1').update(String(value || '')).digest('hex'); }
@@ -174,6 +180,7 @@ function loginAccountPath(type, p) {
 }
 function loginAccountMatches(p, payload) {
   if (!p || p.type !== payload.type) return false;
+  if (p.type === 'antigravity') return true; // The desktop client supplies a single active local account.
   // Gemini 中转站是 Key 类条目，不能当成本机登录
   if (payload.type === 'gemini' && (p.baseUrl || p.apiKey)) return false;
   return samePath(loginAccountPath(payload.type, p), payload.path);
@@ -191,6 +198,10 @@ function isPristineLoginDefault(p, type) {
 
 function loginSeeds(scanned) {
   const out = [];
+  if (scanned.antigravity) {
+    out.push({ type: 'antigravity', name: 'Antigravity', source: '本机 Antigravity', path: '',
+      apply: { type: 'antigravity' } });
+  }
   if (scanned.codexAuth) {
     out.push({ type: 'codex', name: 'Codex 登录', source: '~/.codex/auth.json', path: DEFAULT_CODEX_AUTH,
       apply: { type: 'codex', authPath: DEFAULT_CODEX_AUTH, codexHome: path.dirname(DEFAULT_CODEX_AUTH) } });
@@ -237,7 +248,7 @@ function collect(cfg, opts = {}) {
   const seen = Array.isArray(data.providersSeen) ? data.providersSeen : [];
   const off = new Set(Array.isArray(data.providersOff) ? data.providersOff : []);
   const agentList = Array.isArray(data.agents) ? data.agents : [];
-  const scanned = opts.scan || scan();
+  const scanned = opts.scan || scan(opts);
   const presets = Array.isArray(opts.presets) ? opts.presets : AGENT_PRESETS;
   const isInstalled = typeof opts.isInstalled === 'function' ? opts.isInstalled : () => false;
   const items = [];
@@ -331,9 +342,11 @@ function collect(cfg, opts = {}) {
     if (usedIds.has(id)) continue;
     const match = providers.find((p) => loginAccountMatches(p, seed)) || null;
     const target = match ? match.id : defaultProviderId(seed);
-    if (!match && removed(target)) continue;
+    if (!match && (removed(target) || off.has(target))) continue;
+    if (seed.type === 'antigravity' && !match && (providers.some(p => p?.id === target)
+      || (data.agentsSeen?.includes(target) && !agentList.some(a => a?.id === target)))) continue;
     let state = 'importable';
-    if (match) state = match.enabled ? 'imported' : (isPristineLoginDefault(match, seed.type) ? 'importable' : 'off');
+    if (match) state = off.has(target) ? 'off' : match.enabled ? 'imported' : (isPristineLoginDefault(match, seed.type) ? 'importable' : 'off');
     push({ id, kind: 'login', type: seed.type, name: seed.name, source: seed.source, state, providerId: target, note: stateNote(state) },
       { type: seed.type, path: seed.path, apply: seed.apply });
   }
@@ -407,7 +420,9 @@ function applyPlan(ids, opts = {}) {
         continue;
       }
       const def = meta[payload.type] || {};
-      const account = { id: nextAccountId(providers, payload.type), type: payload.type, name: item.name, enabled: true, character: def.defaultCharacter, lowBalance: 1, warnPercent: 90, ...payload.apply };
+      const stable = payload.type === 'antigravity';
+      const account = { id: stable ? item.providerId : nextAccountId(providers, payload.type), type: payload.type, name: item.name, enabled: true, character: def.defaultCharacter, lowBalance: 1, warnPercent: 90, ...payload.apply };
+      if (stable) data.providersSeen = [...new Set([...(data.providersSeen || []), account.id])];
       providers.push(account);
       added.push(account.id);
       continue;
@@ -457,13 +472,14 @@ function applyPlan(ids, opts = {}) {
   return { added, updated, skipped };
 }
 
-// 升级时仅补种已明确配置的 CC Switch 余额查询，沿用导入计划的防重与停用规则。
+// 升级与手动重扫共用导入计划的去重和停用判断，仅补已发现的原生额度与中转查询。
 function importConfiguredUsage(config, opts = {}) {
   const relays = (opts.relays || ccUsage.discover(HOME)).filter((row) => row.adapter === ccUsage.ADAPTER);
-  if (!relays.length) return { added: [], updated: [], skipped: [] };
-  const planOptions = { config, scan: { relays }, presets: [] };
+  const antigravity = opts.isInstalled && antigravityDetected(opts.isInstalled);
+  if (!relays.length && !antigravity) return { added: [], updated: [], skipped: [] };
+  const planOptions = { config, scan: { relays, antigravity }, presets: [] };
   const ids = buildPlan(config, planOptions)
-    .filter((item) => item.type === 'custom' && item.state === 'importable').map((item) => item.id);
+    .filter((item) => ['custom', 'antigravity'].includes(item.type) && item.state === 'importable').map((item) => item.id);
   return applyPlan(ids, planOptions);
 }
 
