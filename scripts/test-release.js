@@ -227,3 +227,29 @@ test('Windows components install independently, reject wrong payloads, and retai
   assert.ok(!fs.existsSync(handoff.installed));
   assert.equal(fs.readFileSync(profileData, 'utf8'), '{"fixture":true}');
 });
+
+test('junction builds stage locked production packages including nested versions', t => {
+  const { stageLinkedApp } = require('./build-components');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'toolperch-build-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const physical = path.join(root, 'shared');
+  const workspace = path.join(root, 'stage');
+  for (const name of ['src', 'assets', 'shared', 'stage']) fs.mkdirSync(path.join(root, name));
+  fs.symlinkSync(physical, path.join(root, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  const packages = { '': {} };
+  for (const [name, version, dev] of [['lib', '1.0.0', false], ['lib/node_modules/sub', '2.0.0', false],
+    ['lib/node_modules/dev-only', '1.0.0', true]]) {
+    const dir = path.join(physical, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version }));
+    packages['node_modules/' + name] = { version, dev };
+  }
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ dependencies: { lib: '1.0.0' } }));
+  fs.writeFileSync(path.join(root, 'package-lock.json'), JSON.stringify({ packages }));
+  const config = { directories: { output: 'dist' } };
+  stageLinkedApp(root, workspace, config);
+  const staged = path.join(config.directories.app, 'node_modules/lib/node_modules');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(staged, 'sub/package.json'))).version, '2.0.0');
+  assert.equal(fs.existsSync(path.join(staged, 'dev-only')), false);
+  assert.equal(config.directories.output, 'dist');
+});

@@ -103,6 +103,66 @@ function yamlVersion(text) {
   return match ? match[1] : '';
 }
 
+function verifyPackagedUpdater(resources) {
+  const temporary = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'toolperch-updater-'));
+  try {
+    const isolated = path.join(temporary, 'resources');
+    fs.mkdirSync(isolated);
+    for (const name of ['app.asar', 'app.asar.unpacked', 'node_modules']) {
+      const source = path.join(resources, name);
+      if (name === 'app.asar' || fs.existsSync(source)) {
+        fs.cpSync(source, path.join(isolated, name), { recursive: true });
+      }
+    }
+    const entry = path.join(temporary, 'probe.js');
+    fs.copyFileSync(path.join(__dirname, 'build-editions.js'), entry);
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.NODE_PATH;
+    delete env.NODE_OPTIONS;
+    try {
+      execFileSync(require('electron'), ['--no-proxy-server', '--user-data-dir=' + path.join(temporary, 'profile'), entry],
+        { cwd: temporary, env, timeout: 45000, windowsHide: true, stdio: 'pipe' });
+    } catch (error) {
+      const diagnostic = path.join(temporary, 'probe-error');
+      if (fs.existsSync(diagnostic)) throw new Error(fs.readFileSync(diagnostic, 'utf8'));
+      throw error;
+    }
+    const version = fs.readFileSync(path.join(temporary, 'probe-ok'), 'utf8');
+    console.log('Packaged electron-updater passed loopback check for ' + version);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+// npm list reports incomplete dependency paths when node_modules is a junction.
+// Give electron-builder a physical production tree with the lockfile's layout.
+function stageLinkedApp(root, workspace, config) {
+  const modules = path.join(root, 'node_modules');
+  if (!fs.lstatSync(modules).isSymbolicLink()) return;
+  const app = path.join(workspace, 'app');
+  fs.mkdirSync(app);
+  for (const folder of ['src', 'assets']) {
+    fs.cpSync(path.join(root, folder), path.join(app, folder), { recursive: true });
+  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  delete manifest.devDependencies;
+  delete manifest.build;
+  writeJson(path.join(app, 'package.json'), manifest);
+  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+  for (const [name, metadata] of Object.entries(lock.packages)) {
+    if (!name || metadata.dev) continue;
+    const source = path.join(root, name);
+    if (metadata.optional && !fs.existsSync(source)) continue;
+    const installed = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
+    if (installed.version !== metadata.version) throw new Error('Installed version differs from lockfile for ' + name);
+    fs.cpSync(source, path.join(app, name), { recursive: true,
+      filter: file => file === source || path.basename(file) !== 'node_modules' });
+  }
+  config.directories = { ...config.directories, app };
+}
+
+
 function verifyBase(output, catalog, { directoryOnly = false } = {}) {
   const resources = path.join(output, 'win-unpacked', 'resources');
   const catalogPath = path.join(resources, 'component-catalog.json');
@@ -110,6 +170,7 @@ function verifyBase(output, catalog, { directoryOnly = false } = {}) {
     throw new Error('Packaged component catalog does not match the release');
   }
   verifyKoffiNative(resources);
+  verifyPackagedUpdater(resources);
   // 在线更新元数据：latest.yml 是 electron-builder 输出在安装包同级（output）的产物，
   // 不属于 resources；app-update.yml 由 publish 配置生成并打进 resources，供 electron-updater 使用。
   // --dir 构建不产出 latest.yml，跳过这项；打包构建缺文件或版本不符则直接失败。
@@ -285,7 +346,9 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
     // 内置扩展的 payload 必须在 electron-builder 打包前就位，extraResources 才能把它们带进基础包。
     for (const id of COMPONENT_IDS) writeComponentPayload(root, workspace, catalog, id);
     writePmCliPayload(root, workspace, catalog.appVersion);
-    writeJson(configPath, installerConfig(pkg, catalog, catalogFile, workspace));
+    const config = installerConfig(pkg, catalog, catalogFile, workspace);
+    stageLinkedApp(root, workspace, config);
+    writeJson(configPath, config);
     execFileSync(process.execPath, [require.resolve('electron-builder/out/cli/cli.js'), '--config', configPath,
       '--win', directoryOnly ? '--dir' : 'nsis'], { cwd: root, stdio: 'inherit', windowsHide: true });
     verifyBase(output, catalog, { directoryOnly });
@@ -333,4 +396,4 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
   }
 }
 
-module.exports = { componentCatalog, extensionOnlyFiles, installationName, installerConfig, promoteEditions, stageRelease, sha256, KOFFI_NATIVE, verifyKoffiNative, PM_CLI_DIRS, PM_CLI_REQUIRED, pmSourceDir, writePmCliPayload };
+module.exports = { verifyPackagedUpdater, stageLinkedApp, componentCatalog, extensionOnlyFiles, installationName, installerConfig, promoteEditions, stageRelease, sha256, KOFFI_NATIVE, verifyKoffiNative, PM_CLI_DIRS, PM_CLI_REQUIRED, pmSourceDir, writePmCliPayload };
