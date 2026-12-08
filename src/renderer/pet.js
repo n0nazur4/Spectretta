@@ -86,7 +86,7 @@
     // Kimi 桌面版只配桌面源；ZCode 用 Kimi 时靠 matched route 带入 Kimi API（moonshot）源。
     const typesFor = { deepseek: ['deepseek'], codex: ['codex'], claude: ['claude-oauth', 'newapi', 'openai'], zcode: ['zhipu'], gemini: ['gemini'], kimi: ['kimi'] };
     for (const t of typesFor[ch] || []) { const p = cfgP.find((x) => x.type === t && data.snapshots[x.id]); if (p) return p; }
-    return cfgP.find((x) => x.character === ch && data.snapshots[x.id]) || null;
+    return cfgP.find((x) => x.type !== 'antigravity' && x.character === ch && data.snapshots[x.id]) || null;
   }
 
   // ---------- 角色 ----------
@@ -457,7 +457,7 @@
       const led = data.ledgers[p.id];
       const statusText = portrait?.providerId === p.id
         ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
-      const staleText = statusText || bubbleStaleNote(s);
+      const staleText = statusText || (p.type === 'antigravity' && s.stale ? window.PetUsage.recordTime(s) : bubbleStaleNote(s));
       const current = toolTitle && p.id === currentId;
       const name = sourceName(p, current ? toolTitle : shortName(p));
       if (p.type === 'gemini' && s.source === 'api-key') continue;
@@ -484,6 +484,7 @@
         let windows = window.PetUsage.quotaWindows(p, s).filter(w => !w.expired && (Number.isFinite(w.usedPercent) || Number.isFinite(w.remaining) || w.exhausted));
         if (minimaxWeeklyOnly(p)) windows = windows.filter(w => w.key !== '5h');
         const scope = w => {
+          if (p.type === 'antigravity') return w.pool;
           if (p.type === 'codex' && ['primary', 'secondary'].includes(w.key)) return 'codex';
           if (p.type === 'minimax' && ['5h', 'weekly'].includes(w.key)) return 'plan';
           return p.type === 'zhipu' && w.windowMinutes ? /(?:积分|Token|MCP|额度)$/i.exec(w.label)?.[0] : '';
@@ -500,7 +501,7 @@
           const warn = w.usedPercent >= (Number(p.warnPercent) || 90);
           const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()}` : '';
           const sub = staleText || [rem && Number.isFinite(w.usedPercent) ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后${w.resetsAtLabel || '重置'}` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
-          out.push({ pid: p.id, lines: [{ t: `${name} ${w.label}`, s: 'A' }, { t: window.PetUsage.windowUnavailable(w) ? (s.stale ? '上次已不可用' : '不可用') : rem || `已用 ${Math.round(w.usedPercent)}%`, s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
+          out.push({ pid: p.id, lines: [{ t: `${name} ${w.label}`, s: 'A' }, { t: window.PetUsage.windowUnavailable(w) ? (s.stale ? '上次已不可用' : '不可用') : rem || (p.type === 'antigravity' ? `剩 ${Math.round(window.PetUsage.remainingPercent(w))}%` : `已用 ${Math.round(w.usedPercent)}%`), s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
         }
       }
       if (p.type === 'qoder') {

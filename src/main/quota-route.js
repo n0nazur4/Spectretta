@@ -6,7 +6,7 @@ const path = require('node:path');
 const hostModel = require('./host-model');
 
 const SWITCH_ORIGIN = 'https://aicoding.2233.ai';
-const NATIVE_TYPES = { claude: 'claude-oauth', codex: 'codex', gemini: 'gemini', zcode: 'zhipu', qoder: 'qoder' };
+const NATIVE_TYPES = { claude: 'claude-oauth', codex: 'codex', gemini: 'gemini', zcode: 'zhipu', qoder: 'qoder', antigravity: 'antigravity' };
 const RELAY_TYPES = ['newapi', 'openai', 'custom', 'gemini'];
 // ZCode 客户端把 ZCODE_BASE_URL 固定写成应用地址，不是当前模型的 API 端点；
 // 这些域名只用于解释「不是中转站」，额度源要按实际模型/计划挑。
@@ -323,6 +323,11 @@ function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel
   for (const agent of config.agents || []) {
     if (agent?.id && agent.quotaRoute) adapters[agent.id] = readConfiguredRoute(agent.quotaRoute);
   }
+  const antigravity = providers.filter(p => p?.type === 'antigravity');
+  if (antigravity.length || config.agents?.some(a => a?.id === 'antigravity')) {
+    const enabled = antigravity.filter(p => p.enabled);
+    adapters.antigravity = enabled.length === 1 ? { mode: 'matched', id: enabled[0].id } : UNMATCHED;
+  }
   return {
     claude: readClaude(activity, home, env),
     codex: readCodex(activity, providers, home, env, projectRoot),
@@ -342,6 +347,7 @@ function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zco
 }
 
 function providerTool(provider) {
+  if (provider.type === 'antigravity') return 'antigravity';
   if (typeof provider.quotaTool === 'string' && provider.quotaTool) return provider.quotaTool;
   const native = Object.keys(NATIVE_TYPES).find((tool) => NATIVE_TYPES[tool] === provider.type);
   if (native) return native;
@@ -354,6 +360,15 @@ function providerTool(provider) {
 // pruneDisabledState 清掉旧快照（Gemini 旧中转站快照不会因此复活）。
 function effectiveQuotaProviders(providers) {
   return (Array.isArray(providers) ? providers : []).filter((provider) => provider && provider.enabled);
+}
+
+function previousQuotaSnapshot(provider, current, saved) {
+  if (provider.type !== 'antigravity' || !saved) return saved;
+  if (current.discardPrevious === true || !saved.accountKey) return null;
+  if (current.accountKey) return current.accountKey === saved.accountKey ? saved : null;
+  // A closed settings window can only retain a timestamped historical reading.
+  if (!current.ok && current.extra?.reason === 'panel-closed') return saved;
+  return null;
 }
 
 function quotaSourceIdentity(provider) {
@@ -381,4 +396,4 @@ function pruneDisabledState(state, activeIds) {
   return changed;
 }
 
-module.exports = { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, readQoder, readRoutes, urlFor, zcodeVendor, NATIVE_TYPES, RELAY_TYPES };
+module.exports = { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, readQoder, readRoutes, urlFor, zcodeVendor, NATIVE_TYPES, RELAY_TYPES };

@@ -1761,6 +1761,7 @@
   }
   // 只折叠同一约束下的时间窗。各模型、各资源池和独立赠送额度保留自己的行。
   function windowScope(p, w) {
+    if (p.type === 'antigravity') return w.pool || '';
     if (p.type === 'codex' && ['primary', 'secondary'].includes(w.key)) return 'codex';
     if (p.type === 'minimax' && ['5h', 'weekly'].includes(w.key)) return 'plan';
     if (p.type === 'zhipu' && w.windowMinutes) return /(?:积分|Token|MCP|额度)$/i.exec(w.label)?.[0] || '';
@@ -1918,7 +1919,7 @@
         sites.delete(site);
         continue;
       }
-      if (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, d.snapshots[p.id]).length) continue;
+      if (['kimi', 'antigravity'].includes(p.type) && !window.PetUsage.quotaWindows(p, d.snapshots[p.id]).length) continue;
       const s = d.snapshots[p.id]; const led = d.ledgers[p.id];
       const badge = badgeFor(p);
       const rowKey = 'p:' + p.id;
@@ -1956,8 +1957,9 @@
           const exhausted = window.PetUsage.windowUnavailable(w);
           const hot = !exhausted && 100 - left >= (Number(p.warnPercent) || 90);
           const state = s.stale ? 'q-stale' : exhausted ? 'q-empty' : hot ? 'q-hot' : 'q-ok';
-          const pct = geminiOfficial ? '剩 ' + Math.round(left) + '%' : '已用 ' + Math.round(100 - left) + '%';
-          const value = exhausted ? (left === 0 ? '已用尽' : '不可用') : pct;
+          const pct = (geminiOfficial || p.type === 'antigravity') ? '剩 ' + Math.round(left) + '%' : '已用 ' + Math.round(100 - left) + '%';
+          const observed = exhausted ? (left === 0 ? '已用尽' : '不可用') : pct;
+          const value = p.type === 'antigravity' && s.stale ? '上次' + observed : observed;
           const recovery = w.resetsAt > nowSec ? fmtLeft(w.resetsAt - nowSec) + '后' + (w.resetsAtLabel || '重置') : '';
           const entry = stuckClaim.get(p.id + '|' + (w.key || w.group || ''));
           const claim = entry?.idx === i ? entry.claim : null;
