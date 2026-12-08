@@ -20,7 +20,25 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Check Schlenk source configuration
+        shell: pwsh
+        env:
+          SCHLENK_REPOSITORY: ${{ vars.SCHLENK_REPOSITORY }}
+          SCHLENK_REF: ${{ vars.SCHLENK_REF }}
+        run: |
+          if (!$env:SCHLENK_REPOSITORY -or $env:SCHLENK_REF -notmatch '^[0-9a-fA-F]{40}$') {
+            throw 'Configure SCHLENK_REPOSITORY and a 40-character SCHLENK_REF for the Schlenk 0.4.x source.'
+          }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SCHLENK_REPOSITORY }}
+          ref: ${{ vars.SCHLENK_REF }}
+          path: .schlenk-build-source
+          token: ${{ secrets.SCHLENK_READ_TOKEN || github.token }}
+          persist-credentials: false
       - run: npm run dist
+        env:
+          TEAM_PM_SRC: ${{ github.workspace }}/.schlenk-build-source
       - name: Build the prior release for upgrade testing
         shell: pwsh
         run: |
@@ -45,7 +63,7 @@ jobs:
             if ($actual -ine $file.sha256) { throw "Bad package checksum: $($file.name)" }
           }
 
-          $baseName = "ToolPerch-Base-$($manifest.version).exe"
+          $baseName = "Spectretta-Base-$($manifest.version).exe"
           $baseInstaller = (Resolve-Path (Join-Path 'dist/editions' $baseName)).Path
           $install = Join-Path $env:RUNNER_TEMP 'toolperch-fresh'
           $base = Start-Process -FilePath $baseInstaller -ArgumentList "/S /D=$install" -Wait -PassThru -WindowStyle Hidden
@@ -54,7 +72,7 @@ jobs:
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'toolperch-roaming'
           $profile = Join-Path $env:APPDATA 'AI 桌宠'
           New-Item -ItemType Directory -Path $profile -Force | Out-Null
-          $exe = Join-Path $install 'AI桌宠.exe'
+          $exe = Join-Path $install 'Spectretta.exe'
           if (!(Test-Path -LiteralPath (Join-Path $install 'resources/component-catalog.json'))) { throw 'Missing bundled trusted catalog.' }
           $smoke = Start-Process -FilePath $exe -ArgumentList "--data-dir=`"$profile`" --smoke-test" -Wait -PassThru -WindowStyle Hidden
           if ($smoke.ExitCode -ne 0) {
@@ -62,8 +80,8 @@ jobs:
             throw "Packed base smoke test exited with $($smoke.ExitCode)"
           }
 
-          foreach ($label in @('Model-API', 'Handoff')) {
-            $zip = Join-Path 'dist/editions' "ToolPerch-$label-$($manifest.version).zip"
+          foreach ($label in @('Model-API', 'Relay')) {
+            $zip = Join-Path 'dist/editions' "Spectretta-$label-$($manifest.version).zip"
             $bundle = Join-Path $env:RUNNER_TEMP "toolperch-$label"
             Expand-Archive -LiteralPath $zip -DestinationPath $bundle
             & (Join-Path $bundle 'component-setup.ps1') -Mode Install
@@ -79,7 +97,7 @@ jobs:
         shell: pwsh
         run: |
           $manifest = Get-Content dist/editions/RELEASE_MANIFEST.json -Raw | ConvertFrom-Json
-          $baseName = "ToolPerch-Base-$($manifest.version).exe"
+          $baseName = "Spectretta-Base-$($manifest.version).exe"
           $setup = (Resolve-Path (Join-Path 'dist/editions' $baseName)).Path
           $legacy = Join-Path $env:RUNNER_TEMP 'toolperch-legacy-source/dist/installer/AI-Pet-Setup-1.3.2.exe'
           $upgrade = Join-Path $env:RUNNER_TEMP 'toolperch-upgrade'
@@ -95,9 +113,13 @@ jobs:
           if ($current.ExitCode -ne 0) { throw "Upgrade installer exited with $($current.ExitCode)" }
           $installed = Get-Content -LiteralPath (Join-Path $upgrade 'resources/component-catalog.json') -Raw | ConvertFrom-Json
           if ($installed.appVersion -ne $manifest.version) { throw 'The old selected install directory was not upgraded.' }
+          if (!(Test-Path -LiteralPath (Join-Path $upgrade 'Spectretta.exe'))) { throw 'Spectretta executable is missing.' }
+          foreach ($obsolete in @('AI桌宠.exe', 'Uninstall AI桌宠.exe', 'Uninstall ToolPerch.exe')) {
+            if (Test-Path -LiteralPath (Join-Path $upgrade $obsolete)) { throw "Obsolete install entry remains: $obsolete" }
+          }
           if ((Get-Content -LiteralPath $sentinel) -ne 'preserve me') { throw 'Upgrade rewrote user data.' }
       - uses: actions/upload-artifact@v4
         with:
-          name: toolperch-windows
+          name: spectretta-windows
           path: dist/editions/*
           if-no-files-found: error

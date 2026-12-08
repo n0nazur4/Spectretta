@@ -1351,7 +1351,7 @@ function compose({ body, user, kind, transcript, root, sessionCwd, gitInfo, comp
   const md = body;
   const lines = md.split('\n'); const title = /^# /.test(lines[0]) ? lines.shift() : '# HANDOFF';
   const stamp = now.toLocaleString('zh-CN', { hour12: false });
-  const head = [title, `生成时间：${stamp}　来源工具：${{ codex: 'Codex', dsh: 'DSH Desktop', workbuddy: 'WorkBuddy', zcode: 'ZCode', cursor: 'Cursor' }[kind] || 'Claude Code'}（由 AI 桌宠用 DeepSeek 按对话记录整理，**未核对代码**，接手先用 git 核对）`,
+  const head = [title, `生成时间：${stamp}　来源工具：${{ codex: 'Codex', dsh: 'DSH Desktop', workbuddy: 'WorkBuddy', zcode: 'ZCode', cursor: 'Cursor' }[kind] || 'Claude Code'}（由 Spectretta Relay 用 DeepSeek 按对话记录整理，**未核对代码**，接手先用 git 核对）`,
     `代码锚点：${(gitInfo && gitInfo.head) || '未知'}　项目根目录：${root || '未识别'}`, `会话启动目录：${sessionCwd || '未识别'}（可能与实际项目不同，以项目根目录为准）`,
     ...(root ? [`<!-- ai-pet-project:${JSON.stringify({ root })} -->`] : []), `原始对话：${transcript}`,
     '上下文读取：默认只读当前摘要和相关 Git 差异；缺少关键约束或证据冲突时，在上述会话内按任务关键词检索并局部展开，不通读全部历史。',
@@ -1369,7 +1369,7 @@ function pruneOldHandoffs(dir, keep = 10) {
     const bak = path.join(path.dirname(LATEST), 'backups', 'pruned');
     const files = fs.readdirSync(dir).filter((n) => /^HANDOFF-.+\.md$/.test(n))
       .map((n) => ({ n, p: path.join(dir, n), t: fs.statSync(path.join(dir, n)).mtimeMs }))
-      .filter((f) => { try { return fs.readFileSync(f.p, 'utf8').includes('由 AI 桌宠用 DeepSeek'); } catch (_) { return false; } })
+      .filter((f) => { try { return /由 (?:AI 桌宠用|Spectretta Relay 用) DeepSeek/.test(fs.readFileSync(f.p, 'utf8')); } catch (_) { return false; } })
       .sort((a, b) => b.t - a.t);
     if (files.length <= keep) return [];
     fs.mkdirSync(bak, { recursive: true });

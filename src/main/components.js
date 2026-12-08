@@ -12,6 +12,7 @@ const COMPONENT_FILES = Object.freeze({
     'src/main/pm-prompts.js',
     'src/main/desktop-draft.js', 'src/main/skills.js', 'src/renderer/transfer.html',
     'src/renderer/transfer.css', 'src/renderer/transfer.js', 'src/renderer/tokens.css',
+    'src/renderer/tooltip.js', 'src/renderer/tooltip.css',
     'src/shared/transfer-flow.js', 'skills/handoff/SKILL.md', 'skills/takeover/SKILL.md',
   ]),
 });
@@ -111,37 +112,45 @@ function installBundledComponents({ resources, userData, version }) {
   return { installed, skipped };
 }
 
-// 内置 PM 命令行部署：基础包把 project-team-pm CLI 放在 resources/pm-cli，首次启动（或版本变化时）
+// 内置 PM 命令行部署：基础包把 Schlenk CLI 放在 resources/pm-cli，首次启动（或版本变化时）
 // 复制到 userData/pm-cli。只写 userData 之下；不执行 npm、不联网；失败返回 null 不抛，绝不挡住应用启动。
-function pmMetaVersion(dir) {
-  try {
-    const meta = JSON.parse(fs.readFileSync(path.join(dir, 'pm-cli.json'), 'utf8'));
-    return meta && typeof meta.version === 'string' ? meta.version : '';
-  } catch (_) { return ''; }
-}
-
-function pmCliResult(target) {
-  return { cli: path.join(target, 'bin', 'team.mjs'), version: pmMetaVersion(target) };
+function pmMeta(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'pm-cli.json'), 'utf8')); }
+  catch { return null; }
 }
 
 function installBundledPm({ resources, userData }) {
-  const sourceDir = path.join(resources, 'pm-cli');
-  if (!fs.existsSync(path.join(sourceDir, 'bin', 'team.mjs'))) return null;
+  const source = path.join(resources, 'pm-cli');
   const target = path.join(userData, 'pm-cli');
-  const targetCli = path.join(target, 'bin', 'team.mjs');
+  const metadata = pmMeta(source);
+  if (!metadata?.version || !fs.existsSync(path.join(source, 'bin', 'team.mjs'))) return null;
+  const schlenk = metadata.source === 'schlenk';
+  const launcher = path.join('bin', schlenk ? 'schlenk.mjs' : 'team.mjs');
+  const required = schlenk ? [launcher, 'skill/pm-rules.json', 'skill/scripts/team.mjs', 'src/board.mjs'] : [launcher];
+  const complete = dir => required.every(name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile());
+  const result = { cli: path.join(target, launcher), version: metadata.version };
+  const backup = path.join(userData, 'pm-cli.backup');
+  const stage = path.join(userData, 'pm-cli.tmp-' + process.pid);
   try {
-    // 内置 CLI 随应用版本升级：目标版本与内置版本不同（含缺失/非法版本）就覆盖重装，相等才沿用。
-    if (fs.statSync(targetCli).isFile() && pmMetaVersion(sourceDir) === pmMetaVersion(target)) return pmCliResult(target);
-  } catch (_) { /* 目标不可读就重装 */ }
-  const tmp = path.join(userData, 'pm-cli.tmp-' + process.pid);
-  try {
-    fs.rmSync(tmp, { recursive: true, force: true });
-    fs.cpSync(sourceDir, tmp, { recursive: true });
-    fs.rmSync(target, { recursive: true, force: true });
-    fs.renameSync(tmp, target);
-    return pmCliResult(target);
-  } catch (_) {
-    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* 清理失败不影响启动 */ }
+    if (!complete(source)) return null;
+    if (!fs.existsSync(target) && fs.existsSync(backup)) fs.renameSync(backup, target);
+    const installed = pmMeta(target);
+    if (installed?.version === metadata.version && installed.source === metadata.source &&
+        installed.appVersion === metadata.appVersion && complete(target)) return result;
+    fs.rmSync(stage, { recursive: true, force: true });
+    fs.cpSync(source, stage, { recursive: true });
+    if (!complete(stage)) throw new Error('Incomplete Schlenk deployment');
+    fs.rmSync(backup, { recursive: true, force: true });
+    if (fs.existsSync(target)) fs.renameSync(target, backup);
+    try { fs.renameSync(stage, target); }
+    catch (error) {
+      if (fs.existsSync(backup)) fs.renameSync(backup, target);
+      throw error;
+    }
+    fs.rmSync(backup, { recursive: true, force: true });
+    return result;
+  } catch {
+    try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* Retry on the next launch. */ }
     return null;
   }
 }

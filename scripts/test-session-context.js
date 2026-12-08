@@ -83,7 +83,7 @@ test('非 Git 目录允许明确文件并报告输出截断', t => {
 
 test('无技能的接手指令包含导航和原始引用，不把 Unix 特殊字符转成路径分隔符', () => {
   const from = '/mnt/d/local session/with"quote\\.jsonl';
-  const text = takeoverPrompt(null, { from, reader: '/opt/ToolPerch/session-reader.js',
+  const text = takeoverPrompt(null, { from, reader: '/opt/Spectretta/session-reader.js',
     workspace: '/mnt/d/repo with spaces', tool: 'custom' });
   assert.ok(text.includes(JSON.stringify(from)));
   assert.match(text, /--workspace "\/mnt\/d\/repo with spaces"/);

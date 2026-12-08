@@ -7,15 +7,15 @@
   const LABELS = { baseUrl: '中转站地址', accessToken: '系统访问令牌', userId: '用户 ID', apiKey: 'API Key', codexHome: 'Codex 配置目录', credentialsPath: '登录文件' };
   const TITLES = { deepseek: 'DeepSeek 账户余额', codex: 'Codex / ChatGPT 订阅', newapi: '中转站账户余额', zhipu: 'GLM Coding Plan', 'claude-oauth': 'Claude Code 订阅', gemini: 'Gemini CLI' };
   const STEPS = [
-    { key: 'basics', label: '基础功能', title: '先认识一下 ToolPerch' },
+    { key: 'basics', label: '基础功能', title: '先认识一下 Spectretta' },
     { key: 'components', label: '扩展', title: '扩展按需打开' },
     { key: 'provider', label: '账号', title: '连上一个账号' },
   ];
   // 基础版不装扩展也能用；这里只解释三个组件，勾选结果随完成一起保存。
   const COMPONENTS = [
     { key: 'modelApi', name: '模型 API', hint: '用你自己的模型生成桌宠台词。' },
-    { key: 'handoff', name: 'Handoff / Takeover', hint: '把一个 AI 的会话交给另一个接着做。' },
-    { key: 'pm', name: 'Project Team PM', hint: '在快捷面板里看项目进度、任务树和验收。' },
+    { key: 'handoff', name: 'Spectretta Relay', hint: '把一个 AI 的会话交给另一个接着做。' },
+    { key: 'pm', name: 'Schlenk', hint: '在快捷面板里看项目进度、任务树和验收。' },
   ];
 
   // 自动打开只认真正的首次配置：老配置由主进程把 setupWizardDone 迁移成 true。
@@ -41,7 +41,7 @@
         <p class="hint">这个引导随时可以跳过；之后在「设置 → 常规 → 新手引导」里重开。</p>
       </section>
       <section id="wizard-components" hidden>
-        <p class="hint">不装扩展也能用额度和提醒。装好扩展包后勾选启用，重启 ToolPerch 生效；之后在「扩展组件」里随时改。</p>
+        <p class="hint">勾选要启用的扩展。之后可以在设置里更改。</p>
         <div id="wizard-component-list"></div>
       </section>
       <section id="wizard-provider" hidden></section>
@@ -76,8 +76,8 @@
     function componentStatus(info, key) {
       if (!info || !info.installed) {
         return {
-          disabled: key !== 'pm',
-          text: key === 'pm' ? '未找到 PM CLI；装好独立 PM 后重启再启用。' : '未安装；下载扩展包并重启后再启用。',
+          disabled: true,
+          text: key === 'pm' ? '未找到 Schlenk，请在扩展组件中检查 CLI 路径。' : '请安装匹配版本的扩展包。',
         };
       }
       const selected = cfg.components?.[key] === true;

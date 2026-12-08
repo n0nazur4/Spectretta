@@ -53,7 +53,7 @@ app.whenReady().then(async () => {
     <div style="font-size:12px;opacity:.7;margin-bottom:4px">系统通知 · 托盘提示</div>
     <div style="font-size:16px;font-weight:600">收到 AI 交接</div>
     <div style="margin-top:6px;font-size:13px;opacity:.9">Phase F 可见交接证明</div>
-    <div style="margin-top:10px;font-size:11px;opacity:.55">AI 桌宠 · 新交接：Phase F 可见交接证明</div>
+    <div style="margin-top:10px;font-size:11px;opacity:.55">Spectretta · 新交接：Phase F 可见交接证明</div>
   </div></body></html>`),
   );
   await new Promise((r) => setTimeout(r, 500));

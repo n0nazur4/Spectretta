@@ -1,8 +1,8 @@
 {
   "name": "ai-pet",
-  "productName": "ToolPerch",
-  "version": "2.0.37",
-  "description": "ToolPerch: Windows desktop quota monitor with optional extensions",
+  "productName": "Spectretta",
+  "version": "2.0.38",
+  "description": "Spectretta: Windows desktop quota monitor with optional extensions",
   "main": "src/main/main.js",
   "private": true,
   "license": "UNLICENSED",
@@ -29,8 +29,8 @@
   },
   "build": {
     "appId": "com.akane503.aipet",
-    "productName": "ToolPerch",
-    "executableName": "AI桌宠",
+    "productName": "Spectretta",
+    "executableName": "Spectretta",
     "electronDist": "node_modules/electron/dist",
     "directories": {
       "output": "dist/installer",
@@ -64,11 +64,11 @@
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
-      "shortcutName": "ToolPerch",
+      "shortcutName": "Spectretta",
       "installerIcon": "assets/app.ico",
       "uninstallerIcon": "assets/app.ico",
       "include": "build/installer.nsh",
-      "artifactName": "ToolPerch-Base-${version}.${ext}",
+      "artifactName": "Spectretta-Base-${version}.${ext}",
       "deleteAppDataOnUninstall": false,
       "guid": "4e8f21a6-32eb-5d8a-a88a-d78b212439d6"
     },

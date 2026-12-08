@@ -3,7 +3,7 @@ name: takeover
 description: 通过 --from 本机会话指针或明确指定的交接文档接手，核对工作树，按需查询源码和原始对话。用户说接手、takeover、继续上一个 AI 的工作时使用。
 ---
 
-# 轻量接手
+# Spectretta Relay · 接手
 
 ## 定位与默认读取
 
