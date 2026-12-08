@@ -6,7 +6,7 @@ const os = require('os');
 const { randomUUID } = require('node:crypto');
 const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = require('./config');
 const providers = require('./providers');
-const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, readRoutes, urlFor, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
+const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
 const { errorKind } = require('../shared/usage');
 const portraitState = require('../shared/portrait-state');
@@ -251,7 +251,7 @@ function cursorInfo() { return cursorModel.info(cursorDbPath()); }
 function toolModelId(tool) {
   try {
     if (tool === 'cursor') { const i = cursorInfo(); return i && i.ok && !i.auto ? i.model : ''; }
-    if (tool === 'zcode') { const a = hostModel.latest(); return (a && a.modelId) || ''; }
+    if (tool === 'zcode') { const a = hostModel.latest({ projectRoot: quotaProjectRoot() }); return (a && a.modelId) || ''; }
     // activity.detect 产出的 DSH Desktop 工具 id 是 deepseek，harness-model 只认 dsh。
     const harness = tool === 'deepseek' ? 'dsh' : tool;
     if (harness === 'dsh' || harness === 'claude' || harness === 'codex') {
@@ -502,8 +502,12 @@ function resetChangedQuotaSources(previousProviders) {
   quotaRouteRevision++;
 }
 
+function quotaProjectRoot() {
+  const active = activeZcodeWorkspace();
+  return active?.candidate || active?.project || '';
+}
 function syncQuotaRoutes() {
-  const next = detectQuotaRoutes(config.data);
+  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoots: { zcode: quotaProjectRoot() } });
   if (JSON.stringify(next) === JSON.stringify(quotaRoutes)) { pruneDisabledProviderState(); return false; }
   quotaRoutes = next;
   quotaRouteRevision++;
@@ -518,8 +522,8 @@ function focusedQuotaRoute(character) {
   if (foreground.character === character && foreground.quotaBrowser) return null;
   // Gemini 桌面版 / 网页版没有公开额度接口，额度由 Google 账号管理；只有终端里的
   // Gemini CLI（quotaTool === 'gemini'）才挂 CLI 数据源，无前台时不能回落到 ~/.gemini。
-  if (character === 'gemini' && focus?.quotaTool !== 'gemini') return { tool: 'gemini', mode: 'external', label: 'Gemini 网页版' };
-  const tool = focus?.quotaTool || character;
+  if (character === 'gemini' && !focus?.quotaTool) return { tool: 'gemini', mode: 'external', label: 'Gemini 网页版' };
+  const tool = focus?.quotaTool || focus?.tool || character;
   const route = roleQuotaRoute(character, tool, quotaRoutes[tool], enabledProviders());
   if (tool === 'gemini') return { tool, ...route, label: 'Gemini CLI' };
   return route ? { tool, ...route } : null;
@@ -530,17 +534,9 @@ function characterFocus(character) {
   if (foreground.character === character && Date.now() - foreground.at < 3000) return foreground;
   return recent.character === character && Date.now() - recent.at < 10000 ? recent : null;
 }
-// 角色额度的唯一口径：zcode 角色代表 ZCode 自己的计划（zhipu），不因实际模型路由到
-// DeepSeek 而改账户；只有角色本身按实际模型切成 deepseek 时，才沿用模型路由的余额。
-// 额度卡（focusedQuotaRoute）与休息差分（currentPortraitState）都走这里，不能各算一套。
-function roleQuotaRoute(character, tool, route, providers) {
-  if (character !== 'zcode' || tool !== 'zcode' || route?.mode !== 'matched') return route;
-  const list = Array.isArray(providers) ? providers : [];
-  const matched = list.find((provider) => provider.id === route.id);
-  if (!matched || matched.type !== 'deepseek') return route;
-  // 多个 Zhipu 账户时不猜哪一个，交回 manual 让 sourceFor 只在唯一时命中。
-  const plans = list.filter((provider) => provider.type === 'zhipu');
-  return plans.length === 1 ? { mode: 'matched', id: plans[0].id } : { mode: 'manual' };
+// 立绘选择和额度归属互相独立。
+function roleQuotaRoute(_character, _tool, route) {
+  return route;
 }
 function launchCharacterFor(character) {
   if (portraitOnly(character)) return characterFocus(character)?.tool || character;
@@ -633,16 +629,16 @@ function activeProviderIds() {
   // Kimi Work 不会挂 Kimi API，Codex 不会挂 DeepSeek；用户显式配置的中转仍按 matched 保留。
   const addForHost = (tool, route, character) => {
     if (!tool) return;
+    if (route?.mode === 'matched') { add(ps.find((p) => p.id === route.id)); return; }
+    if (route?.mode === 'unmatched') return;
     if (harnessKind.isExclusive(tool)) {
       for (const id of harnessKind.officialProviderIds({ host: tool, providers: ps, route }) || []) {
         add(ps.find((p) => p.id === id));
       }
-      if (route?.mode === 'matched') add(ps.find((p) => p.id === route.id));
       return;
     }
     if (!route) { forChar(character); return; }
-    if (route.mode === 'matched') add(ps.find((p) => p.id === route.id));
-    else if (route.mode === 'official') ps.filter((p) => providerTool(p) === tool
+    if (route.mode === 'official') ps.filter((p) => providerTool(p) === tool
       && !(tool === 'gemini' && p.auth === 'relay')).forEach(add);
     else if (route.mode !== 'unmatched' && route.mode !== 'direct') forChar(character);
   };
@@ -734,7 +730,7 @@ function checkWindows() {
       // ZCode 立绘跟随本机实际模型（hostModel.latest 自带 30 秒缓存，不扫全表）；
       // 排他 harness 不猜模型：Kimi Work 固定 kimi、Codex 固定 codex、Cursor 仍走 cursor-model。
       let actual = null;
-      if (fgc === 'zcode') { try { actual = hostModel.latest(); } catch (_) { actual = null; } }
+      if (fgc === 'zcode') { try { actual = hostModel.latest({ projectRoot: quotaProjectRoot() }); } catch (_) { actual = null; } }
       const mascot = actual && actual.character ? actual.character : mascotOf(fgc);
       const quotaBrowser = activity.isBrowserWindow(fg);
       const geminiDesktop = fgc === 'gemini' && /^gemini\.exe$/i.test(fg.processName || '');
@@ -1345,13 +1341,6 @@ function scheduleRefresh() {
 // 护栏：只对单个源试探（fetchSnapshot），试探成功才启用；失败不启用，也不写墓碑。
 // 去抖：每个源每进程只试一次（试探会发网络请求），失败不重试。
 const autoEnableTried = new Set();
-// cc-switch 的应用类型 → 本机工具键（只认当前生效的中转站）。
-const CC_SWITCH_TOOL = { claude: 'claude', codex: 'codex', gemini: 'gemini' };
-let ccSwitchRows = null;
-let ccSwitchRowsAt = 0;
-// 闸门缓存 TTL：运行期间用户把 cc-switch 切到另一个中转站，最多一分钟内感知到。
-const CC_SWITCH_TTL_MS = 60000;
-
 // 用户显式停用的源（墓碑）：只认主进程这一份。
 function providersOff() {
   return Array.isArray(config.data.providersOff) ? config.data.providersOff : [];
@@ -1369,11 +1358,6 @@ function applyProviderEnabled(beforeEnabled) {
     if (p.enabled && !off.has(p.id)) continue; // 停用→启用：不在墓碑里才生效
     p.enabled = false; // 墓碑里的源不因整份回写复活
   }
-}
-
-// 主机名：端口/路径不算（同一站点不同路径仍按同一站点比）。
-function hostnameOf(value) {
-  return urlFor(value)?.hostname || null;
 }
 
 // 源有没有可用凭据/路径：什么都没有的源不试探。
@@ -1394,44 +1378,6 @@ function nativeToolOf(p) {
   return tool;
 }
 
-// cc-switch 当前生效的条目（只读；不碰 settings_config 里的明文密钥）。
-function ccSwitchCurrentRows() {
-  const now = Date.now();
-  if (ccSwitchRows && now - ccSwitchRowsAt < CC_SWITCH_TTL_MS) return ccSwitchRows;
-  const rows = [];
-  try {
-    const { DatabaseSync } = require('node:sqlite');
-    const file = path.join(process.env.USERPROFILE || os.homedir(), '.cc-switch', 'cc-switch.db');
-    const db = new DatabaseSync(file, { readOnly: true });
-    try {
-      for (const row of db.prepare('select id, name, app_type, is_current from providers where is_current = 1').all()) rows.push(row);
-    } finally { db.close(); }
-  } catch (_) { /* 没有 cc-switch 或读不了：没有闸门，中转站一律不自动启用 */ }
-  ccSwitchRows = rows;
-  ccSwitchRowsAt = now;
-  return rows;
-}
-
-// 工具生效配置里，cc-switch 当前切换到的中转站主机名。
-function currentRelayHosts(routes) {
-  const hosts = new Set();
-  for (const row of ccSwitchCurrentRows()) {
-    const tool = CC_SWITCH_TOOL[row.app_type];
-    if (!tool) continue;
-    const host = hostnameOf(routes[tool] && routes[tool].baseUrl);
-    if (host) hosts.add(host);
-  }
-  return hosts;
-}
-
-// 中转站候选：主机名要正好命中一个源（同名主机 ≠ 同一账户，命中多个一律不猜）。
-function relayMatched(p, pool, hosts) {
-  const host = hostnameOf(p.baseUrl);
-  if (!host || !hosts.has(host)) return false;
-  return pool.filter((q) => hostnameOf(q.baseUrl) === host).length === 1;
-}
-
-// 自动启用额度源：工具型源 + cc-switch 当前生效的中转站。
 async function autoEnableSources(a) {
   const off = new Set(providersOff());
   const all = (config.data.providers || []).filter(Boolean);
@@ -1440,8 +1386,7 @@ async function autoEnableSources(a) {
   const windowMs = (Number(config.data.activity && config.data.activity.windowMin) || 15) * 60000;
   const now = Date.now();
   const details = (a && a.details) || {};
-  const pool = all.filter((p) => RELAY_TYPES.includes(p.type) && hostnameOf(p.baseUrl));
-  let hosts = null;
+  let matchedIds = null;
   for (const p of candidates) {
     const tool = nativeToolOf(p);
     let eligible = false;
@@ -1449,8 +1394,8 @@ async function autoEnableSources(a) {
       const t = details[tool];
       eligible = !!t && now - t <= windowMs; // 工具在活跃窗口内用过
     } else if (RELAY_TYPES.includes(p.type)) {
-      if (!hosts) hosts = currentRelayHosts(readRoutes(config.data));
-      eligible = relayMatched(p, pool, hosts);
+      if (!matchedIds) matchedIds = new Set(Object.values(quotaRoutes).filter(route => route?.mode === 'matched').map(route => route.id));
+      eligible = matchedIds.has(p.id);
     }
     if (!eligible || autoEnableTried.has(p.id)) continue;
     autoEnableTried.add(p.id); // 每源每进程只试一次，失败不重试
@@ -2227,20 +2172,21 @@ function hideCharRail(reason = '') {
  * focusedQuotaRoute 的 matched 源（例如 ZCode 实际用 Kimi K3 时是 Kimi API）。
  * 不改变其它宿主，也不写回 radar。
  */
-function charRailLiveInfo(host) {
+function charRailLiveInfo(host, projectRoot) {
   if (!host) return null;
   const registry = harnessKind.harnessKind(host);
   const live = { host, harnessLabel: registry.label };
   if (foreground && foreground.tool === host) {
     // ZCode 的实时模型只认本机 DB（hostModel.latest 自带 30 秒缓存）；别的宿主不能拿 ZCode 的记录冒充。
     let actual = null;
-    if (host === 'zcode') { try { actual = hostModel.latest(); } catch (_) { actual = null; } }
+    if (host === 'zcode') { try { actual = hostModel.latest({ projectRoot: projectRoot || quotaProjectRoot() }); } catch (_) { actual = null; } }
     if (actual) {
       live.modelId = actual.modelId || '';
       live.modelLabel = actual.label || foreground.label || '';
     } else if (foreground.label) live.modelLabel = foreground.label;
   }
-  const route = quotaRoutes[host];
+  const route = projectRoot ? detectQuotaRoutes(config.data, { home: homeDir(), projectRoot })[host] : quotaRoutes[host];
+  live.quotaMode = route?.mode;
   const provider = route && route.mode === 'matched' ? providerById(route.id) : null;
   if (!provider || provider.enabled === false) return live;
   const family = (providers.TYPE_META[provider.type] || {}).family || null;
@@ -2306,7 +2252,7 @@ async function refreshCharRail(options = {}) {
       sourceKinds: Object.fromEntries(enabledProviders().map((provider) => [provider.id,
         (providers.TYPE_META[provider.type] || {}).family || null])),
       // 当前宿主用实时 matched 源和快照，覆盖 PM radar 的配置默认；其它宿主不受影响。
-      live: charRailLiveInfo(currentHost),
+      live: charRailLiveInfo(currentHost, root),
     });
     // 角色立绘路径由主进程统一给出（含 asar 包内路径与用户自定义图），渲染层不再维护易漏的白名单。
     model.characterImages = characterImages();
@@ -3568,13 +3514,20 @@ async function runHandoff(targetId, spec, src, pin, { direct = false, summaryOnl
       log('direct workspace',srcKind,ws||'(locate in receiving AI)',sourceKey);
       let ref = p.ref;
       if (spec.kind === 'wsl-cli') {
-        const m = /^(zcode|cursor):(.+)#([^#]+)$/.exec(ref);
-        ref = m ? `${m[1]}:${handoff.toWslPath(m[2])}#${m[3]}` : handoff.toWslPath(ref);
+        const m = /^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(ref);
+        const sourcePath = m ? m[2] : ref;
+        for (const file of [sourcePath, ws].filter(Boolean)) {
+          const unc = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)/i.exec(file);
+          if ((unc && unc[1].toLowerCase() !== String(spec.distro || '').toLowerCase()) || !handoff.toWslPath(file).startsWith('/')) {
+            throw new Error('当前 WSL 发行版无法访问来源路径');
+          }
+        }
+        ref = m ? m[1] + ':' + handoff.toWslPath(sourcePath) + (m[3] ? '#' + m[3] : '') : handoff.toWslPath(ref);
       }
       job.handoffPath = ref;
       let reader = app.isPackaged ? path.join(process.resourcesPath, 'app.asar.unpacked', 'src', 'main', 'session-reader.js') : path.join(__dirname, 'session-reader.js');
       if (spec.kind === 'wsl-cli') reader = handoff.toWslPath(reader);
-      job.text = handoff.takeoverPrompt(null, { project: path.basename(ws), tool: targetId, from: ref, reader, locateWorkspace:!ws });
+      job.text = handoff.takeoverPrompt(null, { project: path.basename(ws), tool: targetId, from: ref, reader, workspace: ws ? (spec.kind === 'wsl-cli' ? handoff.toWslPath(ws) : ws) : '', locateWorkspace:!ws });
       job.steps[1].d = ws ? path.basename(ws) : '接手 AI 自动定位，不要求选目录';
       job.project = launcher.supportsWorkspace(spec) ? path.basename(ws) : '';
       returnSession = ws ? handoffReturn.find(state.data.handoffReturns, ws, targetId, sourceId, spec) : null;
@@ -4344,7 +4297,8 @@ ipcMain.handle('environment:scan', async (e, draft) => {
   launchCache = null; charCache = null;
   const specs = { ...launcher.defaults(), ...Object.fromEntries(definitions.filter(t=>t.agent||t.preset).map(t=>[t.id,launcher.agentSpec(t.agent||t.preset)])) };
   for (const [id, override] of Object.entries(next.launch || {})) if (override?.kind) specs[id] = launcher.resolve(id, next.launch);
-  return require('./tool-registry').inspect(next, specs, { available: launcher.localAvailable, modelInfo: (id,a)=>agentModel.info(id,a), cursorInfo:()=>cursorModel.info((next.providers||[]).find(p=>p.type==='cursor')?.dbPath) });
+  const routes = detectQuotaRoutes(next, { home: homeDir(), projectRoots: { zcode: quotaProjectRoot() } });
+  return require('./tool-registry').inspect(next, specs, { quotaRoutes: routes, available: launcher.localAvailable, modelInfo: (id,a)=>agentModel.info(id,a), cursorInfo:()=>cursorModel.info((next.providers||[]).find(p=>p.type==='cursor')?.dbPath) });
 });
 // 接手技能：安装器不再拷技能，由首启向导和设置页按工具部署/移除
 ipcMain.handle('skills:list', (e) => {
@@ -4500,6 +4454,17 @@ function importPlanOptions() {
   };
 }
 let importSummaryCache = null;
+function syncConfiguredUsage() {
+  const previous = enabledProviders().map(p => ({ ...p }));
+  const changed = importers.importConfiguredUsage(config.data);
+  if (!changed.added.length && !changed.updated.length) return;
+  resetChangedQuotaSources(previous);
+  config.save();
+  importSummaryCache = null;
+  syncQuotaRoutes();
+  sendSettings('config:changed');
+  refreshAll({ force: true, reason: 'import' }).catch(e => log('quota import refresh failed', e.message));
+}
 async function readImportSummary() {
   const opts = importPlanOptions();
   await launcher.discover(AGENT_PRESETS);
@@ -4509,6 +4474,7 @@ ipcMain.handle('import:summary', async (e, payload) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可读取导入情况');
   // 「重新扫描」明确要求重读：跳过会话缓存，重扫后把新结果写回缓存。
   const force = !!(payload && payload.force === true);
+  if (force) syncConfiguredUsage();
   if (!force && importSummaryCache) return importSummaryCache;
   importSummaryCache = await readImportSummary();
   return importSummaryCache;
@@ -4653,7 +4619,7 @@ function updateComponentServices({ refresh = true } = {}) {
 // 只在首次启动调用；已有安装升级后不扫描、不写盘，也不会启用用户停用过的账号。
 function autoImportOnFirstRun(enabled) {
   if (!enabled) return false;
-  const opts = importPlanOptions();
+  const opts = { ...importPlanOptions(), automatic: true };
   const plan = importers.buildPlan(config.data, opts);
   const ids = plan.filter((item) => item.state === 'importable').map((item) => item.id);
   const result = importers.applyPlan(ids, { ...opts, overwrite: false, config: config.data });
@@ -4723,6 +4689,7 @@ app.whenReady().then(() => {
     charCache = null; launchCache = null;
     // 自动导入必须在探测之后（要拿工具预设的安装结果）、在老配置补预设之前（避免同一条加两遍）。
     autoImportOnFirstRun(firstRun);
+    syncConfiguredUsage();
     if (config.data.agents) {
       // 老配置补新预设：
       // 1) 目录存在的 dir 型 agent（如 Pi）缺失就整条补进来；

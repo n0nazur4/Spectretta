@@ -248,7 +248,7 @@
     const tools = environment.tools.filter(t => (filter === 'all' || filter === 'attention' ? filter !== 'attention' || ((t.installed||t.configured||t.dataFound)&&(!t.launchAvailable||!t.dataFound)) : t.installed||t.configured||t.dataFound) && `${t.name} ${t.entry} ${t.dataPath} ${t.model?.label||''}`.toLowerCase().includes(query));
     $('#environment-list').innerHTML = tools.map(t=>`<article class="tool-row" data-tool="${esc(t.id)}">
       <div class="tool-heading"><h2>${esc(t.name)}</h2><span class="status ${t.installed?'available':''}">${t.installed?'入口可用':t.dataFound?'发现本地数据':t.configured?'已配置，待检查':'未发现本机入口'}</span></div>
-      <div class="tool-capabilities"><span data-harness-kind="${esc((meta?.harnessKinds?.[t.id]?.kind) || 'open')}">${meta?.harnessKinds?.[t.id]?.kind === 'exclusive' ? '仅官方' : '可接 API'}</span><span>额度：${t.providers.some(p=>p.enabled)?'已关联':t.providers.length?'未启用':'可手动关联'}</span><span>模型：${esc(t.model?.ok?(t.model.auto?`${t.model.label || '自动'}（未公开实际模型）`:t.model.label):t.modelSupported?'读取失败':'未提供读取器')}</span>${meta?.components?.handoff?.available ? `<span>直接转接来源：${t.handoffReadable?'可读取':t.transcript?'未找到会话位置':'暂不支持'}</span>` : ''}</div>
+      <div class="tool-capabilities"><span data-harness-kind="${esc((meta?.harnessKinds?.[t.id]?.kind) || 'open')}">${meta?.harnessKinds?.[t.id]?.kind === 'exclusive' ? '仅官方' : '可接 API'}</span><span>额度：${t.providers.length ? esc(t.providers.map(p=>p.name + (p.enabled ? '' : '（未启用）')).join('、')) : '未匹配'}</span><span>模型：${esc(t.model?.ok?(t.model.auto?`${t.model.label || '自动'}（未公开实际模型）`:t.model.label):t.modelSupported?'读取失败':'未提供读取器')}</span>${meta?.components?.handoff?.available ? `<span>直接转接来源：${t.handoffReadable?'可读取':t.transcript?'未找到会话位置':'暂不支持'}</span>` : ''}</div>
       <p class="entry-path">${esc(t.entry || '可在「启动方式」里设置入口')}</p>
       <div class="tool-actions"><button data-tool-action="launch">启动方式</button>${t.activityKey?'<button data-tool-action="activity">安装位置</button>':''}<button data-tool-action="providers">账号与额度</button>${t.preset?'<button data-tool-action="add">添加识别规则</button>':''}</div>
       <details><summary>能力与路径详情</summary><dl><dt>本地数据</dt><dd>${esc(t.dataPath || '未配置')}（${t.dataFound?'存在':'未找到'}）</dd>${meta?.components?.handoff?.available ? `<dt>接手技能</dt><dd>${t.skillInstalled?'已发现技能文件；实际调用仍需目标工具支持':'未发现技能文件，转接时使用文字指令'}</dd>` : ''}<dt>模型说明</dt><dd>${esc(t.model?.error || t.modelNote || '模型不可识别或使用 Auto 时保留默认形象。可为自定义工具指定本地状态文件。')}</dd></dl></details>
@@ -395,7 +395,8 @@
       <div class="head"><input type="checkbox" data-f="enabled" title="启用"><input class="name" data-f="name" value="${esc(p.name)}">${(cfg.providersOff || []).includes(p.id) ? '<button data-act="auto">恢复自动</button>' : ''}</div>
     </div>`;
     }
-    const fields = m.fields.map((f) => {
+    const structured = p.adapter === 'ccswitch-usage';
+    const fields = (structured ? ['baseUrl', 'apiKey', 'warnPercent'] : m.fields).map((f) => {
       const d = fieldDef(p.type, f);
       if (d.type === 'checkbox') return `<label><span>${d.label}</span><input type="checkbox" data-f="${f}" ${p[f] !== false ? 'checked' : ''}></label>`;
       const val = p[f] ?? '';
@@ -404,7 +405,7 @@
     }).join('');
     const chars = meta.characters.map((c) => `<option value="${c.id}" ${p.character === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
     return `<div class="prov ${p.enabled ? '' : 'off'}" data-i="${i}">
-      <div class="head"><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''} title="启用"><input class="name" data-f="name" value="${esc(p.name)}"><span class="type">${esc(m.label)}</span>${family ? `<span class="type src-badge" data-kind="${family.kind}" title="账号类别">${esc(family.label)}</span>` : ''}</div>
+      <div class="head"><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''} title="启用"><input class="name" data-f="name" value="${esc(p.name)}"><span class="type">${esc(structured ? 'CC Switch 额度' : m.label)}</span>${family ? `<span class="type src-badge" data-kind="${family.kind}" title="账号类别">${esc(family.label)}</span>` : ''}</div>
       <div class="prov-status hint"></div>
       <details class="provider-config"><summary>连接与提醒设置</summary><div class="fields">${fields}<label><span>对应角色</span><select data-f="character">${chars}</select></label></div></details>
       <div class="foot"><button data-act="test">测试</button><span class="test-result"></span></div>
@@ -446,6 +447,8 @@
       const s = data && data.snapshots && data.snapshots[p.id];
       if (!p.enabled) { out.textContent = '已停用'; return; }
       if (!s) { out.textContent = '等待查询'; return; }
+      const bound = data.quotaRoute?.mode === 'matched' && data.quotaRoute.id === p.id
+        ? ' · 当前工具 ' + data.quotaRoute.tool : '';
       const time = s.at ? new Date(s.at).toLocaleString() : '时间未知';
       if (!s.ok && !s.stale) { out.textContent = '获取失败：' + (s.error || '无数据'); return; }
       const fmt = (n) => Number.isFinite(n) ? (s.currency === 'CNY' ? '¥' : s.currency === 'USD' ? '$' : s.currency ? String(s.currency) + ' ' : '') + n.toFixed(2) : '未知';
@@ -455,7 +458,7 @@
         : s.balance != null ? '余额 ' + fmt(s.balance) + (s.granted != null ? ' · 其中赠送 ' + fmt(s.granted) : '')
         : (s.windows || []).map((w) => `${w.label} 已用 ${Math.round(w.usedPercent)}%`).join(' · ');
       const note = window.PetUsage.staleNote(s, p);
-      out.textContent = value + ' · ' + (note || (s.source === 'session-log' ? '本地会话记录' : '接口查询')) + ' · ' + time;
+      out.textContent = value + ' · ' + (note || (s.source === 'session-log' ? '本地会话记录' : '接口查询')) + ' · ' + time + bound;
       if (s.error) out.title = s.error;
       else out.removeAttribute('title');
     });

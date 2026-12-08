@@ -301,6 +301,28 @@ function codexCandidates(home, now, sessionsDir) {
   return out.sort((a, b) => b.at - a.at).slice(0, MAX_CANDIDATES);
 }
 
+function codexSessionProvider(home, dir, projectRoot) {
+  let latestAt = 0;
+  const ids = new Set();
+  for (const { file, at } of codexCandidates(home, Date.now(), path.join(dir, 'sessions'))) {
+    if (latestAt && latestAt - at > 30000) break;
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const head = Buffer.alloc(16384);
+      const n = fs.readSync(fd, head, 0, head.length, 0);
+      const header = JSON.parse(head.toString('utf8', 0, n).split('\n')[0]);
+      if (header.type !== 'session_meta') return null;
+      if (projectRoot && path.resolve(header.payload.cwd) !== path.resolve(projectRoot)) continue;
+      ids.add(header.payload.model_provider || '');
+      latestAt ||= at;
+    } catch (_) { return null; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  if (ids.size > 1 || ids.has('')) return null;
+  return [...ids][0];
+}
+
 function modelOfCodex(events) {
   let found = null;
   let cwd = '';
@@ -407,6 +429,7 @@ function applyHosts(hosts, observations) {
 function clearCache() { cache.clear(); }
 
 module.exports = {
+  codexSessionProvider,
   CACHE_MS,
   ACTIVE_MS,
   sessionDirName,

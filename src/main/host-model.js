@@ -235,7 +235,9 @@ function latest(options = {}) {
   const home = typeof options.home === 'string' && options.home ? options.home : (process.env.USERPROFILE || os.homedir());
   const dbPath = options.dbPath || path.join(home, '.zcode', 'cli', 'db', 'db.sqlite');
   const now = Number.isFinite(options.now) ? options.now : Date.now();
-  const key = dbPath.toLowerCase();
+  const root = options.projectRoot ? path.resolve(options.projectRoot) : '';
+  const openCode = options.harness === 'opencode';
+  const key = JSON.stringify([dbPath, root, openCode]);
   const hit = latestCache.get(key);
   if (hit && now - hit.at < CACHE_MS) return hit.value;
 
@@ -245,9 +247,28 @@ function latest(options = {}) {
     let db = null;
     try {
       db = new mod.DatabaseSync(dbPath, { readOnly: true });
-      const row = db.prepare(LATEST_QUERY).get(SESSION_LIMIT);
+      const filter = root ? 'where directory = ?' : '';
+      const sessions = db.prepare('select id, time_updated from session ' + filter + ' order by time_updated desc limit ?')
+        .all(...(root ? [root] : []), SESSION_LIMIT + 1);
+      const routes = new Set();
+      const providerPath = openCode ? '$.providerID' : '$.providerId';
+      const modelPath = openCode ? '$.modelID' : '$.modelId';
+      const latest = db.prepare(`select json_extract(data, ?) as providerId,
+        json_extract(data, ?) as modelId, time_created as at from message
+        where session_id = ? and json_extract(data, '$.role') = 'assistant' order by time_created desc limit 1`);
+      let row = null;
+      for (const session of sessions) {
+        if (sessions[0].time_updated - session.time_updated > CACHE_MS) break;
+        const message = latest.get(providerPath, modelPath, session.id);
+        routes.add(message?.providerId || '');
+        if (message && (!row || message.at > row.at)) row = message;
+      }
+      if (routes.size > 1 || (sessions.length > SESSION_LIMIT && sessions[0].time_updated - sessions.at(-1).time_updated <= CACHE_MS)) {
+        row = null;
+        value = { ambiguous: true };
+      }
       if (row && row.modelId) {
-        const mapping = mapModel(row.modelId, row.providerId);
+        const mapping = mapModel(row.modelId, row.providerId) || (row.providerId ? { modelId: row.modelId, providerId: row.providerId } : null);
         if (mapping) value = { ...mapping, at: Number.isFinite(row.at) ? new Date(row.at).toISOString() : '', source: 'zcode-db' };
       }
     } catch (_) {

@@ -30,7 +30,7 @@ function definitions(config) {
   for (const a of config.agents || []) byId.set(a.id, { ...(byId.get(a.id)||{}),id:a.id,name:a.name||a.id,agent:a });
   return [...byId.values()];
 }
-function inspect(config, specs, { available = () => false, modelInfo = () => null, cursorInfo = () => null } = {}) {
+function inspect(config, specs, { available = () => false, modelInfo = () => null, cursorInfo = () => null, quotaRoutes = {} } = {}) {
   const activity = config.activity || {};
   return { at:Date.now(),platform:process.platform,activityFields:ACTIVITY_FIELDS,tools:definitions(config).map(t=> {
     const agent=t.agent||t.preset, spec=specs[t.id]||null;
@@ -40,8 +40,13 @@ function inspect(config, specs, { available = () => false, modelInfo = () => nul
     const dataFound=exists(dataPath), installed=!!(spec && available(spec));
     const model=t.id==='cursor'?cursorInfo():modelInfo(t.id,t.agent||{});
     const skill=t.home?path.join(HOME,t.home,'skills','takeover','SKILL.md'):'';
-    const providerTypes=t.id==='grok'||t.id==='cursor'?['cursor']:t.id==='zcode'?['zhipu']:t.id==='claude'?['claude-oauth']:[t.id];
-    const providers=(config.providers||[]).filter(p=>providerTypes.includes(p.type)).map(p=>({id:p.id,name:p.name,enabled:!!p.enabled}));
+    const route = quotaRoutes[t.id];
+    const nativeType = { grok: 'cursor', claude: 'claude-oauth', zcode: 'zhipu' }[t.id] || t.id;
+    const all = config.providers || [];
+    const native = all.filter(p => p.type === nativeType && !(t.id === 'gemini' && (p.auth === 'relay' || p.baseUrl)));
+    const associated = route?.mode === 'matched' ? all.filter(p => p.id === route.id)
+      : (!route || route.mode === 'official' || route.mode === 'manual') && native.length === 1 ? native : [];
+    const providers = associated.map(p => ({ id: p.id, name: p.name || p.id, enabled: !!p.enabled }));
     return {id:t.id,name:t.name,configured:!!(t.agent || config.launch?.[t.id]),installed,dataPath,dataFound,
       entry:spec?(spec.command||spec.target||''):'',launchKind:spec?.kind||'',launchLabel:spec?.label||'',
       launchAvailable:installed,webFallback:!!spec?.webFallback,activityKey:t.activityKey||'',

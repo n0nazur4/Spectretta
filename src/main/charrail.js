@@ -502,13 +502,14 @@ function buildRail(options = {}) {
     const live = options.live && sameHost(options.live.host, host.host) ? options.live : null;
     const liveModel = live ? modelOnly(live.modelLabel) : '';
     const liveHasSource = !!(live && live.providerId);
-    const effectiveSource = liveHasSource ? live.providerId : (host.quotaSource || '');
+    const unbound = ['unmatched', 'direct', 'external'].includes(live?.quotaMode) || (live?.quotaMode === 'matched' && !liveHasSource);
+    const effectiveSource = liveHasSource ? live.providerId : (unbound ? '' : host.quotaSource || '');
     const effectiveSourceLabel = liveHasSource
       ? (oneLine(live.sourceLabel, 40) || live.providerId)
-      : quotaSourceLabel;
+      : (unbound ? '' : quotaSourceLabel);
     const effectiveSourceKind = liveHasSource
       ? (badgeKind(live.sourceKind) || sourceKindOf(options.sourceKinds, live.providerId))
-      : quotaSourceKind;
+      : (unbound ? null : quotaSourceKind);
     // 当前宿主的 Harness 行只写 registry 身份（ZCode），不再带 PM 的「（智谱 GLM）」旧模型。
     const effectiveHarnessLabel = live
       ? (oneLine(live.harnessLabel, 40) || hostKind.label || host.harnessLabel || host.label)
@@ -518,7 +519,8 @@ function buildRail(options = {}) {
     const effectiveObservedModel = live
       ? (liveModel ? (oneLine(live.modelId, 80) || '') : (host.observedModel || ''))
       : (host.observedModel || '');
-    const liveQuotaFields = liveHasSource ? liveQuota(live, host.host) : null;
+    const liveQuotaFields = unbound ? { state: 'unknown', percent: null, amountLabel: '', availability: '未匹配额度源' }
+      : liveHasSource ? liveQuota(live, host.host) : null;
     const entry = {
       host: host.host,
       harness: host.harness || host.host,

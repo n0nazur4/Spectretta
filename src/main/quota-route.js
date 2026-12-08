@@ -58,12 +58,10 @@ function readClaude(activity, home, env) {
     const key = selected.ANTHROPIC_AUTH_TOKEN || selected.ANTHROPIC_API_KEY
       || env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
     if (!baseUrl || urlFor(baseUrl)?.origin === 'https://api.anthropic.com') return OFFICIAL;
-    const route = { baseUrl, key, dir: path.dirname(file), switchFile: 'claude-code.json' };
-    // 环境变量里的地址只是候选：本机没有对应源时仍按官方登录，不能把原生工具判成中转站。
-    return configured == null ? { ...route, native: OFFICIAL } : route;
+    return { baseUrl, key, dir: path.dirname(file), switchFile: 'claude-code.json' };
   }
   return env.ANTHROPIC_BASE_URL
-    ? { baseUrl: env.ANTHROPIC_BASE_URL, key: env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY, native: MANUAL }
+    ? { baseUrl: env.ANTHROPIC_BASE_URL, key: env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY }
     : MANUAL;
 }
 
@@ -84,33 +82,33 @@ function tomlSections(text) {
   return sections;
 }
 
-function readCodex(activity, providers, home, env) {
-  const dir = providers.find((p) => p?.type === 'codex' && p.codexHome)?.codexHome
-    || env.CODEX_HOME || activity.codexDir || path.join(home, '.codex');
+function readCodex(activity, providers, home, env, projectRoot) {
+  const dir = activity.codexDir || env.CODEX_HOME || providers.find((p) => p?.type === 'codex' && p.codexHome)?.codexHome
+    || path.join(home, '.codex');
   const text = readText(path.join(dir, 'config.toml'));
   if (text === null) return UNMATCHED;
   const manifest = tomlSections(text || '');
   const root = manifest.get('');
   const profile = root.profile ? manifest.get('profiles.' + root.profile) : null;
-  const id = profile?.model_provider || root.model_provider || 'openai';
+  const observed = require('./harness-model').codexSessionProvider(home, dir, projectRoot);
+  if (observed === null) return UNMATCHED;
+  const id = observed || profile?.model_provider || root.model_provider || 'openai';
   const selected = manifest.get('model_providers.' + id);
-  // 只有 config.toml 自己写了 base_url 才算显式指定中转站；OPENAI_BASE_URL 只是候选，
-  // 本机没有匹配源时仍按 Codex 原生配置走，不能把 native 工具判成中转站。
+  // 进程环境只补 openai 默认端点；自定义 provider 使用其选中的配置。
   const configuredBaseUrl = selected?.base_url;
   const envOnly = !configuredBaseUrl && id === 'openai' && !!env.OPENAI_BASE_URL;
   const baseUrl = configuredBaseUrl || (envOnly ? env.OPENAI_BASE_URL : undefined);
   if (!baseUrl) return id === 'openai' ? (text === undefined ? MANUAL : OFFICIAL) : UNMATCHED;
   if (urlFor(baseUrl)?.origin === 'https://api.openai.com') return OFFICIAL;
   const key = selected?.env_key ? env[selected.env_key]
-    : selected?.experimental_bearer_token || (envOnly ? env.OPENAI_API_KEY : undefined);
-  const route = { baseUrl, key, dir, switchFile: 'codex.json' };
-  return envOnly ? { ...route, native: text === undefined ? MANUAL : OFFICIAL } : route;
+    : selected?.experimental_bearer_token || (envOnly ? env.OPENAI_API_KEY : readJson(path.join(dir, 'auth.json'))?.OPENAI_API_KEY);
+  return { baseUrl, key, dir, switchFile: 'codex.json' };
 }
 
 function readGemini(activity, providers, home, env) {
   const saved = providers.find((p) => p?.type === 'gemini' && (p.geminiDir || p.envPath));
-  const dir = saved?.geminiDir || activity.geminiDir || path.join(home, '.gemini');
-  const text = readText(saved?.envPath || path.join(dir, '.env'));
+  const dir = activity.geminiDir || saved?.geminiDir || path.join(home, '.gemini');
+  const text = readText((!activity.geminiDir && saved?.envPath) || path.join(dir, '.env'));
   if (text === null) return UNMATCHED;
   const values = Object.create(null);
   for (const line of (text || '').split(/\r?\n/)) {
@@ -145,30 +143,76 @@ function field(data, selector) {
 
 function readConfiguredRoute(adapter) {
   const { file, baseUrlPath, apiKeyPath } = adapter || {};
-  if (!file || typeof file !== 'string' || typeof baseUrlPath !== 'string' || !baseUrlPath) return MANUAL;
+  if (!file || typeof file !== 'string' || typeof baseUrlPath !== 'string' || !baseUrlPath) return UNMATCHED;
   const config = readJson(file);
-  if (!config) return config === undefined ? MANUAL : UNMATCHED;
+  if (!config) return UNMATCHED;
   const baseUrl = field(config, baseUrlPath);
   return baseUrl ? { baseUrl, key: apiKeyPath && field(config, apiKeyPath) } : UNMATCHED;
 }
 
-function readOpenCode(home, env) {
+function readOpenCode(home, env, projectRoot) {
   const file = env.OPENCODE_CONFIG || path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode', 'opencode.json');
   const config = readJson(file);
-  if (!config) return config === undefined ? MANUAL : UNMATCHED;
-  const id = typeof config.model === 'string' && config.model.split('/')[0];
+  if (!config) return UNMATCHED;
+  const dbPath = env.OPENCODE_DB || path.join(env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'opencode', 'opencode.db');
+  const observed = hostModel.latest({ dbPath, projectRoot, harness: 'opencode' });
+  const id = observed?.providerId;
   const options = id && config.provider?.[id]?.options;
-  if (!options?.baseURL) return MANUAL;
-  return { baseUrl: options.baseURL, key: options.apiKey };
+  if (!options?.baseURL) return UNMATCHED;
+  const ref = typeof options.apiKey === 'string' && /^\{env:(\w+)\}$/.exec(options.apiKey);
+  return { baseUrl: options.baseURL, key: ref ? env[ref[1]] : options.apiKey };
 }
 
-function readPi(home, env) {
+// Pi records the provider on model_change and assistant messages. The header cwd
+// scopes observations to the project. Only a bounded tail of recent files is read.
+function readPi(home, env, projectRoot) {
   const dir = env.PI_CODING_AGENT_DIR || path.join(home, '.pi', 'agent');
-  const settings = readJson(path.join(dir, 'settings.json'));
-  if (!settings) return settings === undefined ? MANUAL : UNMATCHED;
-  if (typeof settings.defaultProvider !== 'string' || !settings.defaultProvider) return MANUAL;
-  const selected = readJson(path.join(dir, 'models.json'))?.providers?.[settings.defaultProvider];
-  if (!selected?.baseUrl) return MANUAL;
+  const sessions = path.join(dir, 'sessions');
+  const recent = [];
+  try {
+    for (const folder of fs.readdirSync(sessions, { withFileTypes: true })) {
+      if (!folder.isDirectory()) continue;
+      for (const name of fs.readdirSync(path.join(sessions, folder.name))) {
+        if (!name.endsWith('.jsonl')) continue;
+        const file = path.join(sessions, folder.name, name);
+        const at = fs.statSync(file).mtimeMs;
+        if (Date.now() - at < 86400000) recent.push({ file, at });
+      }
+    }
+  } catch (_) { return UNMATCHED; }
+  recent.sort((a, b) => b.at - a.at);
+  const ids = new Set();
+  let latestAt = 0;
+  for (const { file, at } of recent) {
+    if (latestAt && latestAt - at > 30000) break;
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      const size = fs.fstatSync(fd).size;
+      const head = Buffer.alloc(Math.min(size, 8192));
+      fs.readSync(fd, head, 0, head.length, 0);
+      const header = JSON.parse(head.toString().split('\n')[0]);
+      if (projectRoot && (!header.cwd || path.resolve(header.cwd) !== path.resolve(projectRoot))) continue;
+      const tail = Buffer.alloc(Math.min(size, 131072));
+      fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+      let id = '';
+      for (const line of tail.toString().split('\n').reverse()) {
+        let row;
+        try { row = JSON.parse(line); } catch (_) { continue; }
+        if (row.type === 'model_change' || row.message?.role === 'assistant') {
+          id = row.provider || row.message?.provider || '';
+          break;
+        }
+      }
+      latestAt ||= at;
+      ids.add(id);
+    } catch (_) { return UNMATCHED; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  if (ids.size !== 1) return UNMATCHED;
+  const [id] = ids;
+  const selected = id && readJson(path.join(dir, 'models.json'))?.providers?.[id];
+  if (!selected?.baseUrl) return UNMATCHED;
   return { baseUrl: selected.baseUrl, key: env[selected.apiKey] || selected.apiKey };
 }
 
@@ -182,19 +226,27 @@ function verifiedSwitchProxy(route, url, home) {
     && urlFor(enabled[0].apiUrl)?.origin === SWITCH_ORIGIN;
 }
 
+function endpoint(value) {
+  const url = urlFor(value);
+  if (!url || url.search || url.hash) return null;
+  return url.origin + url.pathname.replace(/\/+$/, '').replace(/\/v1(?:beta)?$/, '');
+}
+
 function matchRelayRoute(route, providers, home) {
   const url = urlFor(route.baseUrl);
   if (!url) return UNMATCHED;
   const local = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-  if (url.origin === SWITCH_ORIGIN || (local && verifiedSwitchProxy(route, url, home))) {
+  if (local && verifiedSwitchProxy(route, url, home)) {
     const matching = providers.filter((p) => p?.adapter === 'codeswitch0011');
     return matching.length === 1 ? { mode: 'matched', id: matching[0].id } : UNMATCHED;
   }
   // 普通中转站可以有多个账户，域名一致只能确认站点。
   if (local || typeof route.key !== 'string' || !route.key.trim()) return UNMATCHED;
+  const address = endpoint(route.baseUrl);
+  if (!address) return UNMATCHED;
   const matching = providers.filter((p) => p && RELAY_TYPES.includes(p.type) && p.adapter !== 'codeswitch0011'
     && !(p.type === 'gemini' && p.auth === 'oauth')
-    && urlFor(p.baseUrl)?.origin === url.origin && route.key === p.apiKey);
+    && endpoint(p.baseUrl) === address && route.key === p.apiKey);
   return matching.length === 1 ? { mode: 'matched', id: matching[0].id } : UNMATCHED;
 }
 
@@ -219,128 +271,52 @@ function zcodeVendorForUrl(value) {
   const url = urlFor(value);
   if (!url) return null;
   if (url.origin === 'https://zcode.z.ai') return null; // 客户端地址，不指向某一家
-  if (/moonshot/i.test(url.hostname) || /(^|\.)kimi\.(com|ai)$/i.test(url.hostname)) return 'kimi';
+  if (/(^|\.)moonshot\.(cn|ai)$/i.test(url.hostname) || /(^|\.)kimi\.(com|ai)$/i.test(url.hostname)) return 'kimi';
   if (/(^|\.)(minimax\.(cn|io|com)|minimaxi\.com)$/i.test(url.hostname)) return 'minimax';
-  if (/deepseek/i.test(url.hostname)) return 'deepseek';
+  if (/(^|\.)deepseek\.com$/i.test(url.hostname)) return 'deepseek';
   if (/(^|\.)z\.ai$/i.test(url.hostname) || /(^|\.)bigmodel\.cn$/i.test(url.hostname)) return 'zhipu';
   return null;
 }
 
-// MiniMax 的订阅（m-plan）与按量 API 共用 type:'minimax'。ZCode 记录里的 m-plan 模板优先
-// 订阅源，普通 minimax 模板优先按量源；其它情况（无 providerId）仍按 Key/origin 匹配。
-function zcodeMinimaxAuth(mapping) {
-  const text = `${(mapping && mapping.providerId) || ''} ${(mapping && mapping.provider) || ''}`.toLowerCase();
-  if (!text.trim()) return null;
-  if (text.includes('m-plan')) return 'plan';
-  if (text.includes('minimax')) return 'api';
-  return null;
-}
-
-function minimaxProviderAuth(provider) {
-  const explicit = String((provider && provider.auth) || '').toLowerCase();
-  if (explicit === 'plan' || explicit === 'api') return explicit;
-  if (String((provider && provider.apiKey) || '').startsWith('sk-cp-')) return 'plan';
-  return String((provider && provider.baseUrl) || '').includes('api.') ? 'api' : 'plan';
-}
-
-function zcodeKeys(home) {
-  const keys = new Set();
-  const add = (value) => { if (typeof value === 'string' && value.trim()) keys.add(value.trim()); };
-  const config = readJson(path.join(home, '.zcode', 'v2', 'config.json'));
-  const providers = config && typeof config === 'object' && config.provider;
-  if (providers && typeof providers === 'object') {
-    for (const provider of Object.values(providers)) add(provider?.options?.apiKey);
-  }
-  const rules = readJson(path.join(home, '.zcode', 'v2', 'provider_config.json'))
-    ?.config?.providerConfigRules?.providerRules;
-  for (const rule of Array.isArray(rules) ? rules : []) add(rule?.config?.access?.apiKey);
-  return keys;
-}
-
-// DB 读不到时的退路：按 ZCode 自己配置的 provider 顺序，取第一个有 Key 的厂商。
-function zcodeConfiguredVendor(home) {
-  const rules = readJson(path.join(home, '.zcode', 'v2', 'provider_config.json'))
-    ?.config?.providerConfigRules?.providerRules;
-  for (const rule of Array.isArray(rules) ? rules : []) {
-    const access = rule?.config?.access;
-    if (typeof access?.apiKey !== 'string' || !access.apiKey.trim()) continue;
-    const vendor = zcodeVendor(rule.providerId) || zcodeVendor(rule.templateId) || zcodeVendorForUrl(access.baseUrl);
-    if (vendor) return vendor;
-  }
-  return null;
-}
-
-function zcodeRoute(home, env, model) {
-  const baseUrl = env.ZCODE_BASE_URL;
-  const url = urlFor(baseUrl);
-  // 环境变量地址只用来找本机匹配的额度源；客户端地址本身不是中转站。
-  const relayCandidate = !!url && !ZCODE_CLIENT_ORIGINS.has(url.origin);
-  let mapping = model;
-  if (!mapping) { try { mapping = hostModel.latest({ home }); } catch (_) { mapping = null; } }
-  return { zcode: true, baseUrl, key: env.ZCODE_API_KEY, native: true, relayCandidate, model: mapping };
-}
-
-/**
- * ZCode 的额度源：先看模型/计划确定的厂商，再有 Key 证据时认账户，
- * 最后在只有唯一启用源时兜底。没有厂商标识就不猜，交回 MANUAL。
- */
-function zcodeSelection(route, providers, home) {
-  // 厂商只认实际 providerId（host-model 的 vendor）。有 providerId 却认不出第一方厂商时，
-  // 不再按模型名或配置顺序猜；providerId 为空才允许按模型名兜底（旧配置/旧 DB 记录）。
-  const mapping = route.model;
-  const providerId = mapping ? String(mapping.providerId || '').trim() : '';
-  const providerText = mapping ? String(mapping.provider || '').trim() : '';
-  const modelVendor = mapping
-    ? (Object.hasOwn(mapping, 'vendor')
-      ? mapping.vendor
-      : (zcodeVendor(providerText) || ((providerId || providerText) ? null : zcodeVendor(mapping.modelId))))
-    : null;
-  if (mapping && !modelVendor) return { vendor: null, provider: null };
-  const vendor = modelVendor || (mapping ? null : (zcodeVendorForUrl(route.baseUrl) || zcodeConfiguredVendor(home)));
-  let candidates = providers.filter((p) => p && p.enabled
-    && (vendor ? p.type === ZCODE_TYPES[vendor] : p.type === 'deepseek' || p.type === 'zhipu'));
-  // 两个 MiniMax Key 同时在 ZCode 配置里时，仅凭 key/origin 会二义；按实际模型规则先选 plan/api。
-  if (vendor === 'minimax') {
-    const preferred = zcodeMinimaxAuth(mapping);
-    if (preferred) {
-      const preferredProviders = candidates.filter((p) => minimaxProviderAuth(p) === preferred);
-      if (preferredProviders.length) candidates = preferredProviders;
+function zcodeRoute(home, env, model, projectRoot, configuredDir) {
+  const dir = configuredDir || path.join(home, '.zcode');
+  const mapping = model || hostModel.latest({ dbPath: path.join(dir, 'cli', 'db', 'db.sqlite'), projectRoot });
+  if (mapping?.ambiguous) return UNMATCHED;
+  const id = mapping?.providerId || mapping?.provider;
+  if (id) {
+    const rules = readJson(path.join(dir, 'v2', 'provider_config.json'))
+      ?.config?.providerConfigRules?.providerRules;
+    const hits = (Array.isArray(rules) ? rules : []).filter(rule => rule?.providerId === id);
+    if (hits.length > 1) return UNMATCHED;
+    const rule = hits[0]?.config;
+    const native = readJson(path.join(dir, 'v2', 'config.json'))?.provider?.[id]?.options;
+    if (rule || native) {
+      const key = rule ? rule.access?.apiKey : native.apiKey;
+      const baseUrl = rule ? rule.api?.baseUrl || rule.access?.baseUrl : native.baseURL;
+      return { key, baseUrl, vendor: zcodeVendor(id) };
     }
+    return UNMATCHED;
   }
-  const hasKey = (p) => typeof p.apiKey === 'string' && !!p.apiKey.trim();
-  const routeKey = typeof route.key === 'string' ? route.key.trim() : '';
-  if (routeKey) {
-    const hits = candidates.filter((p) => hasKey(p) && p.apiKey === routeKey);
-    if (hits.length === 1) return { vendor, provider: hits[0] };
-  }
-  const known = zcodeKeys(home);
-  const byKey = candidates.filter((p) => hasKey(p) && known.has(p.apiKey));
-  if (byKey.length === 1) return { vendor, provider: byKey[0] };
-  const url = urlFor(route.baseUrl);
-  if (url) {
-    const byOrigin = candidates.filter((p) => urlFor(p.baseUrl)?.origin === url.origin);
-    if (byOrigin.length === 1) return { vendor, provider: byOrigin[0] };
-  }
-  return { vendor, provider: candidates.length === 1 ? candidates[0] : null };
+  if (projectRoot || mapping) return UNMATCHED;
+  const baseUrl = env.ZCODE_BASE_URL;
+  if (!env.ZCODE_API_KEY || !baseUrl || ZCODE_CLIENT_ORIGINS.has(urlFor(baseUrl)?.origin)) return UNMATCHED;
+  return { baseUrl, key: env.ZCODE_API_KEY };
 }
 
 function matchRoute(route, providers, home) {
   if (route.mode) return route;
-  if (route.zcode) {
-    const relay = route.relayCandidate === false ? UNMATCHED : matchRelayRoute(route, providers, home);
-    if (relay.mode === 'matched') return relay;
-    const { vendor, provider } = zcodeSelection(route, providers, home);
-    if (provider) return { mode: 'matched', id: provider.id };
-    // 已经知道该用哪一家却没有启用源：如实报未匹配，不能拿别家额度冒充。
-    return vendor ? UNMATCHED : MANUAL;
-  }
   const relay = matchRelayRoute(route, providers, home);
   if (relay.mode === 'matched') return relay;
-  return route.native || relay;
+  if (route.vendor && typeof route.key === 'string' && route.key.trim()
+    && (!route.baseUrl || zcodeVendorForUrl(route.baseUrl) === route.vendor)) {
+    const matches = providers.filter(p => p?.enabled && p.type === ZCODE_TYPES[route.vendor] && p.apiKey === route.key);
+    if (matches.length === 1) return { mode: 'matched', id: matches[0].id };
+  }
+  return relay;
 }
 
-// 各工具的生效配置（还没做额度归类）：自动启用中转站时按这里的 base_url 主机名比对。
-function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null } = {}) {
+// 这些含凭据的路由仅用于主进程账户核对；检测结果只公开模式和源 ID。
+function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null, projectRoot = null, projectRoots = {} } = {}) {
   const activity = config.activity || {};
   const providers = config.providers || [];
   const adapters = Object.create(null);
@@ -349,19 +325,19 @@ function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel
   }
   return {
     claude: readClaude(activity, home, env),
-    codex: readCodex(activity, providers, home, env),
+    codex: readCodex(activity, providers, home, env, projectRoot),
     gemini: readGemini(activity, providers, home, env),
-    zcode: zcodeRoute(home, env, zcodeModel),
-    opencode: readOpenCode(home, env),
-    pi: readPi(home, env),
+    zcode: zcodeRoute(home, env, zcodeModel, projectRoots.zcode || projectRoot, activity.zcodeDir),
+    opencode: readOpenCode(home, env, projectRoot),
+    pi: readPi(home, env, projectRoot),
     qoder: readQoder(providers),
     ...adapters,
   };
 }
 
-function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null } = {}) {
+function detectQuotaRoutes(config, { home = os.homedir(), env = process.env, zcodeModel = null, projectRoot = null, projectRoots = {} } = {}) {
   const providers = config.providers || [];
-  const routes = readRoutes(config, { home, env, zcodeModel });
+  const routes = readRoutes(config, { home, env, zcodeModel, projectRoot, projectRoots });
   return Object.fromEntries(Object.entries(routes).map(([tool, route]) => [tool, matchRoute(route, providers, home)]));
 }
 

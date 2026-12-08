@@ -2646,7 +2646,7 @@ test('quota routes attribute the current tool without hiding other enabled provi
   const withoutKey = detectQuotaRoutes(single, { home, env: { ZCODE_BASE_URL: 'https://relay.example' } });
   assert.deepEqual(withoutKey.claude, { mode: 'unmatched' });
   // ZCode 只有环境变量地址、没有 Key/模型证据：不判成中转站未匹配，交回手动。
-  assert.deepEqual(withoutKey.zcode, { mode: 'manual' });
+  assert.deepEqual(withoutKey.zcode, { mode: 'unmatched' });
   assert.deepEqual(detectQuotaRoutes(single, { home, env: {
     ZCODE_BASE_URL: 'https://relay.example', ZCODE_API_KEY: 'fixture',
   } }).zcode, { mode: 'matched', id: 'legacy' });
@@ -2663,7 +2663,7 @@ test('quota routes attribute the current tool without hiding other enabled provi
     '[model_providers.selected]',
     'base_url = "https://aicoding.2233.ai/v1"',
   ].join('\n'));
-  assert.deepEqual(get().codex, { mode: 'matched', id: '0011' });
+  assert.deepEqual(get().codex, { mode: 'unmatched' });
   // 停用数据源即使被 route 选中也不参与刷新（T-018：Gemini 旧中转站快照不再复活）；
   // 其余启用源仍全部保留。
   assert.deepEqual(ids(), ['legacy', 'official', 'codex', 'zcode', 'standalone']);
@@ -2671,13 +2671,15 @@ test('quota routes attribute the current tool without hiding other enabled provi
 
   write('.gemini/.env', 'GOOGLE_GEMINI_BASE_URL=https://relay.example\nGEMINI_API_KEY=fixture');
   write('.config/opencode/opencode.json', { model: 'active/model', provider: { active: { options: { baseURL: 'https://relay.example', apiKey: 'fixture' } } } });
-  write('.pi/agent/settings.json', { defaultProvider: 'active' });
+  write('.pi/agent/settings.json', { defaultProvider: 'other' });
+  write('.pi/agent/sessions/project/session.jsonl', '{"type":"session","cwd":"/project"}\n{"type":"model_change","provider":"active"}');
   write('.pi/agent/models.json', { providers: { active: { baseUrl: 'https://relay.example', apiKey: 'fixture' } } });
   write('other.json', { current: { url: 'https://relay.example', key: 'fixture' } });
   const detected = get({ ZCODE_BASE_URL: 'https://relay.example', ZCODE_API_KEY: 'fixture' });
-  for (const tool of ['gemini', 'opencode', 'pi', 'zcode', 'another']) {
+  for (const tool of ['gemini', 'pi', 'zcode', 'another']) {
     assert.deepEqual(detected[tool], { mode: 'matched', id: 'legacy' });
   }
+  assert.deepEqual(detected.opencode, { mode: 'unmatched' }, '默认模型没有会话归属证据');
   notion('https://api.anthropic.com');
   assert.equal(get().claude.mode, 'official');
   assert.deepEqual(ids(), ['legacy', 'official', 'codex', 'zcode', 'standalone']);
@@ -2691,7 +2693,7 @@ test('quota routes attribute the current tool without hiding other enabled provi
   assert.deepEqual(get().pi, { mode: 'matched', id: 'legacy' });
 });
 
-test('environment-only base URLs keep native Codex, Claude and ZCode routes native', (t) => {
+test('environment-only base URLs only identify accounts with matching credentials', (t) => {
   const { detectQuotaRoutes } = require('../src/main/quota-route');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-native-route-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -2718,8 +2720,8 @@ test('environment-only base URLs keep native Codex, Claude and ZCode routes nati
   assert.deepEqual(detect({ OPENAI_BASE_URL: codexRelay, OPENAI_API_KEY: 'codex-key' }).codex,
     { mode: 'matched', id: 'codex-relay' }, '环境变量地址+Key 命中本机源时仍按中转');
   assert.deepEqual(detect({ OPENAI_BASE_URL: codexRelay, OPENAI_API_KEY: 'wrong' }).codex,
-    { mode: 'official' }, 'Key 对不上时不能把原生 Codex 判成中转站');
-  assert.deepEqual(detect({ OPENAI_BASE_URL: codexRelay }).codex, { mode: 'official' });
+    { mode: 'unmatched' }, 'Key 对不上时不借用官方额度');
+  assert.deepEqual(detect({ OPENAI_BASE_URL: codexRelay }).codex, { mode: 'unmatched' });
   // 显式写进 config.toml 的 base_url 仍是中转站：没有匹配源就如实报未匹配。
   write('.codex/config.toml', 'model_provider = "selected"\n'
     + '[model_providers.selected]\nbase_url = "https://explicit.relay.example/v1"\nenv_key = "CODEX_KEY"\n');
@@ -2733,19 +2735,14 @@ test('environment-only base URLs keep native Codex, Claude and ZCode routes nati
   assert.deepEqual(detect({ ANTHROPIC_BASE_URL: claudeRelay, ANTHROPIC_AUTH_TOKEN: 'claude-key' }).claude,
     { mode: 'matched', id: 'claude-relay' });
   assert.deepEqual(detect({ ANTHROPIC_BASE_URL: claudeRelay, ANTHROPIC_AUTH_TOKEN: 'wrong' }).claude,
-    { mode: 'official' }, 'Key 对不上时不能把原生 Claude 判成中转站');
-  assert.deepEqual(detect({ ANTHROPIC_BASE_URL: claudeRelay }).claude, { mode: 'official' });
+    { mode: 'unmatched' }, 'Key 对不上时不借用官方额度');
+  assert.deepEqual(detect({ ANTHROPIC_BASE_URL: claudeRelay }).claude, { mode: 'unmatched' });
   write('.claude/settings.json', { env: { ANTHROPIC_BASE_URL: claudeRelay, ANTHROPIC_AUTH_TOKEN: 'wrong' } });
   assert.deepEqual(detect({}).claude, { mode: 'unmatched' }, '显式写在 settings.json 的地址仍按中转站处理');
 
-  // ZCode：ZCODE_BASE_URL 只是候选；Key 对不上时回到模型对应的 DeepSeek/GLM 原生源。
   const zhipu = { provider: 'zhipu', modelId: 'GLM-5.3-Flash' };
-  assert.deepEqual(detect({ ZCODE_BASE_URL: zcodeRelay, ZCODE_API_KEY: 'zcode-key' }, zhipu).zcode,
-    { mode: 'matched', id: 'zcode-relay' });
-  assert.deepEqual(detect({ ZCODE_BASE_URL: zcodeRelay, ZCODE_API_KEY: 'wrong' }, zhipu).zcode,
-    { mode: 'matched', id: 'zhipu-app' }, 'Key 对不上时按实际模型走原生源，不再整页未匹配');
-  assert.deepEqual(detect({ ZCODE_BASE_URL: zcodeRelay }).zcode, { mode: 'manual' },
-    '既无匹配源也无模型证据时交回手动，不冒充中转站未配置');
+  assert.deepEqual(detect({ ZCODE_BASE_URL: zcodeRelay, ZCODE_API_KEY: 'zcode-key' }, zhipu).zcode, { mode: 'unmatched' });
+  assert.deepEqual(detect({ ZCODE_BASE_URL: zcodeRelay }).zcode, { mode: 'unmatched' });
 });
 
 test('matched, unmatched and manual routes all keep every enabled quota source', () => {
@@ -2766,58 +2763,6 @@ test('matched, unmatched and manual routes all keep every enabled quota source',
   ]) {
     assert.deepEqual(effectiveQuotaProviders(providers, routes).map((p) => p.id), expected);
   }
-});
-
-test('zcode quota route follows its actual model instead of the client base URL', async (t) => {
-  const { detectQuotaRoutes, effectiveQuotaProviders } = require('../src/main/quota-route');
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-zcode-route-'));
-  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-zcode-bare-'));
-  t.after(() => { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(bare, { recursive: true, force: true }); });
-  const write = (file, value) => {
-    const abs = path.join(home, file);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, JSON.stringify(value));
-  };
-  write('.zcode/v2/config.json', { provider: {
-    'builtin:zai-coding-plan': { name: 'Z.ai - Coding Plan', options: { baseURL: 'https://api.z.ai/api/anthropic', apiKey: 'plan-key-from-zcode' } },
-  } });
-  write('.zcode/v2/provider_config.json', { config: { providerConfigRules: { providerRules: [
-    { providerId: 'deepseek', config: { access: { apiKey: 'sk-from-zcode-deepseek' } } },
-    { providerId: 'zai-api-2', templateId: 'zai-api', config: { access: { apiKey: 'plan-key-from-zcode' } } },
-  ] } } });
-  const providers = [
-    { id: 'deepseek-app', type: 'deepseek', enabled: true, apiKey: 'sk-app-deepseek', character: 'deepseek' },
-    { id: 'zhipu-app', type: 'zhipu', enabled: true, baseUrl: 'https://api.z.ai', apiKey: 'plan-key-from-zcode', character: 'zcode' },
-  ];
-  const env = { ZCODE_BASE_URL: 'https://zcode.z.ai' };
-  const get = (model, extra = {}) => detectQuotaRoutes({ providers }, { home, env, zcodeModel: model, ...extra });
-  const deepseek = { provider: 'deepseek', modelId: 'deepseek-flash' };
-  const zhipu = { provider: 'zhipu', modelId: 'GLM-5.3-Flash' };
-  assert.deepEqual(get(deepseek).zcode, { mode: 'matched', id: 'deepseek-app' });
-  assert.deepEqual(effectiveQuotaProviders(providers, get(deepseek)).map((p) => p.id), ['deepseek-app', 'zhipu-app'],
-    'ZCode 当前归属 DeepSeek，但 GLM 等其它启用源仍要刷新/显示');
-  assert.deepEqual(get(zhipu).zcode, { mode: 'matched', id: 'zhipu-app' },
-    '切回 GLM 后按 plan Key 选中同一个 Z.ai 账户');
-  assert.ok(effectiveQuotaProviders(providers, get(zhipu)).some((p) => p.id === 'zhipu-app'));
-  // 实际模型不是 DeepSeek/GLM（例如 ZCode 里开 Claude）：不拿配置顺序硬猜 DeepSeek 源。
-  assert.deepEqual(get({ provider: 'anthropic', modelId: 'claude-sonnet-4-5' }).zcode, { mode: 'manual' });
-  // 桌宠不是从 ZCode 启动时没有 ZCODE_BASE_URL，仍应按 DB 里的实际模型选源。
-  assert.deepEqual(detectQuotaRoutes({ providers }, { home, env: {}, zcodeModel: deepseek }).zcode, { mode: 'matched', id: 'deepseek-app' });
-  // 没有 Key：仍选模型对应的源，由 provider 报「未配置 API Key」，不再整页退成「暂无额度」。
-  const keyless = [{ id: 'deepseek-app', type: 'deepseek', enabled: true, apiKey: '', character: 'deepseek' }];
-  assert.deepEqual(detectQuotaRoutes({ providers: keyless }, { home, env, zcodeModel: deepseek }).zcode, { mode: 'matched', id: 'deepseek-app' });
-  const unconfigured = await require('../src/main/providers/deepseek').fetchSnapshot(keyless[0], {});
-  assert.equal(unconfigured.error, '未配置 API Key');
-  // 环境变量里的中转站地址仍按域名+Key 匹配；Key 对不上时回到模型对应的原生源。
-  const relayProviders = [...providers, { id: 'relay', type: 'newapi', enabled: true, baseUrl: 'https://relay.example', apiKey: 'relay-key', character: 'zcode' }];
-  assert.deepEqual(detectQuotaRoutes({ providers: relayProviders }, { home, env: { ZCODE_BASE_URL: 'https://relay.example', ZCODE_API_KEY: 'relay-key' }, zcodeModel: zhipu }).zcode, { mode: 'matched', id: 'relay' });
-  assert.deepEqual(detectQuotaRoutes({ providers: relayProviders }, { home, env: { ZCODE_BASE_URL: 'https://relay.example' }, zcodeModel: zhipu }).zcode, { mode: 'matched', id: 'zhipu-app' });
-  // 知道该用 DeepSeek 但没有启用源：报未匹配，不拿别家额度冒充；停用的 DeepSeek 也不会复活。
-  const disabled = providers.map((p) => ({ ...p, enabled: p.id === 'zhipu-app' }));
-  assert.deepEqual(detectQuotaRoutes({ providers: disabled }, { home, env, zcodeModel: deepseek }).zcode, { mode: 'unmatched' });
-  assert.deepEqual(effectiveQuotaProviders(disabled, detectQuotaRoutes({ providers: disabled }, { home, env, zcodeModel: deepseek })).map((p) => p.id), ['zhipu-app']);
-  // 读不到模型时保持原 ZCode 默认（GLM 源），不因为 ZCODE_BASE_URL 是 zcode.z.ai 就变成未匹配。
-  assert.deepEqual(detectQuotaRoutes({ providers }, { home: bare, env, zcodeModel: null }).zcode, { mode: 'manual' });
 });
 
 test('zcode quota route follows model switches recorded in the local ZCode DB', (t) => {
@@ -2845,6 +2790,12 @@ test('zcode quota route follows model switches recorded in the local ZCode DB', 
     { id: 'deepseek-app', type: 'deepseek', enabled: true, apiKey: 'sk-app', character: 'deepseek' },
     { id: 'zhipu-app', type: 'zhipu', enabled: true, baseUrl: 'https://api.z.ai', apiKey: 'plan', character: 'zcode' },
   ];
+  const rulesFile = path.join(home, '.zcode', 'v2', 'provider_config.json');
+  fs.mkdirSync(path.dirname(rulesFile), { recursive: true });
+  fs.writeFileSync(rulesFile, JSON.stringify({ config: { providerConfigRules: { providerRules: [
+    { providerId: 'deepseek', config: { access: { apiKey: 'sk-app' } } },
+    { providerId: 'account:zai-individual-coding-plan', config: { access: { apiKey: 'plan' } } },
+  ] } } }));
   const env = { ZCODE_BASE_URL: 'https://zcode.z.ai' };
   hostModel.clearCache();
   assert.equal(hostModel.latest({ home }).provider, 'deepseek');
@@ -2884,27 +2835,10 @@ test('zcode quota attribution follows the actual providerId instead of the model
     { id: 'kimi-api', type: 'moonshot', enabled: true, character: 'kimi', baseUrl: 'https://api.moonshot.cn', apiKey: 'sk-test' },
     { id: 'relay-kimi', type: 'newapi', enabled: true, character: 'zcode', baseUrl: 'https://superahhilai.top', apiKey: 'relay-key' },
   ];
-  const env = { ZCODE_BASE_URL: 'https://zcode.z.ai' };
-  const detect = (model, extra = {}) => detectQuotaRoutes({ providers }, { home, env, zcodeModel: model, ...extra });
-
-  // Kimi API 记录（providerId=moonshot-kimi）→ moonshot 源；绝不能 matched Kimi 桌面版。
-  assert.deepEqual(detect({ provider: 'moonshot-kimi', modelId: 'kimi-k3' }).zcode, { mode: 'matched', id: 'kimi-api' });
-  // 只有桌面版、没有 Kimi API 源时，如实未匹配，不拿桌面版本地数据冒充 ZCode 额度。
-  assert.deepEqual(detectQuotaRoutes({ providers: [providers[0]] }, {
-    home, env, zcodeModel: { provider: 'moonshot-kimi', modelId: 'kimi-k3' },
-  }).zcode, { mode: 'unmatched' });
-  // 中转站 providerId + Kimi 模型、没有匹配 Key：manual，不猜 Kimi API。
-  assert.deepEqual(detect({ provider: 'superahhilai', modelId: 'kimi-k3' }).zcode, { mode: 'manual' });
-  assert.deepEqual(detect({ provider: '3f1a6c1e-2f6e-4f0e-9d2b-8d4a6f0c1b77', modelId: 'GLM-5.3-Flash' }).zcode, { mode: 'manual' });
-  // 中转站 Key+baseUrl 匹配时仍 matched 中转站（归源以实际凭据为准）。
-  assert.deepEqual(detect({ provider: 'superahhilai', modelId: 'kimi-k3' }, {
-    env: { ZCODE_BASE_URL: 'https://superahhilai.top', ZCODE_API_KEY: 'relay-key' },
-  }).zcode, { mode: 'matched', id: 'relay-kimi' });
-  // 无模型时才允许按 ZCode 的 base 地址兜底到 Moonshot。
-  assert.deepEqual(detect(null, { env: { ZCODE_BASE_URL: 'https://api.moonshot.cn/v1' } }).zcode, { mode: 'matched', id: 'kimi-api' });
-  assert.deepEqual(detectQuotaRoutes({ providers: [providers[0]] }, {
-    home, env: { ZCODE_BASE_URL: 'https://api.moonshot.cn/v1' }, zcodeModel: null,
-  }).zcode, { mode: 'unmatched' });
+  for (const provider of ['moonshot-kimi', 'superahhilai', 'new-provider']) {
+    assert.deepEqual(detectQuotaRoutes({ providers }, { home, env: {}, zcodeModel: { provider, modelId: 'kimi-k3' } }).zcode,
+      { mode: 'unmatched' }, '模型名和厂商都不能证明账户');
+  }
 });
 
 test('zcode model mapping keeps the character by model but the vendor only by providerId', (t) => {
@@ -2932,7 +2866,7 @@ test('zcode model mapping keeps the character by model but the vendor only by pr
   const zhipuOnly = [{ id: 'zhipu-app', type: 'zhipu', enabled: true, character: 'zcode', baseUrl: 'https://api.z.ai', apiKey: 'plan' }];
   assert.deepEqual(detectQuotaRoutes({ providers: zhipuOnly }, {
     home: path.join(os.tmpdir(), 'aipet-kimi-no-provider-' + Date.now()), env: { ZCODE_BASE_URL: 'https://zcode.z.ai' }, zcodeModel: noProvider,
-  }).zcode, { mode: 'matched', id: 'zhipu-app' });
+  }).zcode, { mode: 'unmatched' });
 
   let DatabaseSync;
   try { ({ DatabaseSync } = require('node:sqlite')); } catch (_) { t.skip('node:sqlite unavailable'); return; }
@@ -3121,7 +3055,7 @@ test('kimi role picks the desktop source while a matched ZCode route brings the 
     'ZCode 用 Kimi 时靠 matched route 带入 Kimi API 源');
 });
 
-test('zcode role keeps its own Zhipu plan for rest and card while a deepseek role uses the model balance', () => {
+test('ZCode card and portrait follow the verified account across mascot changes', () => {
   const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
   const portraitState = require('../src/shared/portrait-state');
   const { providerTool } = require('../src/main/quota-route');
@@ -3173,17 +3107,10 @@ test('zcode role keeps its own Zhipu plan for rest and card while a deepseek rol
   };
   const card = (ctx, character) => ({ ...vm.runInContext(`focusedQuotaRoute(${JSON.stringify(character)})`, ctx) });
 
-  // zcode→deepseek：实际模型走 DeepSeek，但 zcode 角色仍用 ZCode 自己的 Zhipu 计划。
   const routedDeepseek = context({ snapshots: { zhipu: exhaustedWeek, deepseek: low } });
-  assert.deepEqual(card(routedDeepseek, 'zcode'), { tool: 'zcode', mode: 'matched', id: 'zhipu' });
-  assert.deepEqual(portrait(routedDeepseek, 'zcode'), { variant: 'rest', providerId: 'zhipu', expiresAt: now + 30000 });
-  assert.deepEqual(Array.from(vm.runInContext('activeProviderIds()', routedDeepseek)), ['zhipu', 'deepseek'],
-    '额度卡先把 zcode 角色自己的计划排在最前');
-
-  // zcode→deepseek 且 DeepSeek 余额为 0：不能拿 DeepSeek 的耗尽去触发 zcode 眼罩。
-  const healthyPlan = context({ snapshots: { zhipu: healthyWeek, deepseek: zero } });
-  assert.equal(portrait(healthyPlan, 'zcode'), null);
-  assert.deepEqual(card(healthyPlan, 'zcode'), { tool: 'zcode', mode: 'matched', id: 'zhipu' });
+  assert.deepEqual(card(routedDeepseek, 'zcode'), { tool: 'zcode', mode: 'matched', id: 'deepseek' });
+  assert.equal(portrait(routedDeepseek, 'zcode'), null);
+  assert.deepEqual(Array.from(vm.runInContext('activeProviderIds()', routedDeepseek)), ['deepseek']);
 
   // zcode→GLM：同一口径，仍然是 Zhipu 计划；100% 时出 rest。
   const routedGlm = context({ route: zhipuRoute, snapshots: { zhipu: exhaustedWeek, deepseek: low } });
@@ -3364,7 +3291,7 @@ test('a quota route change keeps every enabled source and its in-flight result',
     quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null, errorKind: require('../src/shared/usage').errorKind,
     refreshing: false, lastModelsCheck: Date.now(), lastRssCheck: Date.now(), failRetryTimer: null,
-    effectiveQuotaProviders, detectQuotaRoutes: () => ({ claude: { mode: 'matched', id: selected } }),
+    effectiveQuotaProviders, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({ claude: { mode: 'matched', id: selected } }),
     pruneDisabledState: require('../src/main/quota-route').pruneDisabledState,
     config: { data: { providers: saved, refresh: {}, notify: {} } }, state,
     usageRate: require('../src/main/usage-rate').createUsageRateTracker(),
@@ -3411,7 +3338,7 @@ test('replacing a quota account under the same ID discards old balances and refr
   let finishOld;
   let applyConfig;
   const ctx = vm.createContext({
-    ...quotaRoute, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    ...quotaRoute, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
     refreshing: false, lastModelsCheck: Date.now(), lastRssCheck: Date.now(), failRetryTimer: null,
     config: {
@@ -4291,7 +4218,7 @@ test('Cursor mascot follows the active model and never borrows another host when
     ],
     portraitGate,
     lastActivity: { details: {} },
-    hostModel: { latest: () => null },
+    quotaProjectRoot: () => '', hostModel: { latest: () => null },
     harnessModel: { read: () => null },
     charRailProject: () => '',
     homeDir: () => os.homedir(),
@@ -4322,7 +4249,7 @@ test('Cursor mascot follows the active model and never borrows another host when
     const c = vm.createContext({ ...capabilityStubs(true),
       cursorModel: { info: () => readers.cursor || null },
       agentModel: { info: (id) => readers[id] || null },
-      hostModel: { latest: () => readers.zcode || null },
+      quotaProjectRoot: () => '', hostModel: { latest: () => readers.zcode || null },
       harnessModel: { read: ({ harness }) => readers[harness] || null },
       charRailProject: () => 'D:\\demo',
       homeDir: () => os.homedir(),
@@ -6680,7 +6607,7 @@ test('exclusive harnesses keep only official sources while open hosts may use AP
   assert.deepEqual(active('kimi', null, 'kimi'), ['kimi-local'], 'Kimi Work 不因角色相同挂 Kimi API');
   assert.deepEqual(active('codex', null, 'codex'), ['codex-app'], 'Codex 不因同角色挂 DeepSeek');
   assert.deepEqual(active('codex', { tool: 'codex', mode: 'matched', id: 'relay' }, 'codex'),
-    ['codex-app', 'relay'], '用户显式配置的中转仍保留（展示层标中转）');
+    ['relay'], '当前中转账号独占该工具的额度归属');
   assert.deepEqual(active('zcode', { tool: 'zcode', mode: 'matched', id: 'kimi-api' }, 'zcode'),
     ['kimi-api'], '通用 ZCode 可以接 Kimi API');
   assert.deepEqual(active('zcode', { tool: 'zcode', mode: 'manual' }, 'zcode'),
@@ -6703,7 +6630,7 @@ test('ZCode foreground uses the actual model portrait but keeps ZCode as the lau
     activity: { routeForWindow: () => 'zcode', characterForWindow: () => 'zcode', isBrowserWindow: () => false },
     agents: () => [{ id: 'zcode', name: 'ZCode' }],
     agentModel: { info: () => null },
-    hostModel: { latest: () => ({ character: 'kimi', label: 'ZCode · Kimi K3', modelId: 'kimi-k3' }) },
+    quotaProjectRoot: () => '', hostModel: { latest: () => ({ character: 'kimi', label: 'ZCode · Kimi K3', modelId: 'kimi-k3' }) },
     config: { data: {} }, quotaRoutes: {},
     observeCodexCompletion: () => 0, displayedClaudeSignin: false,
     currentPortraitState: () => null, portraitOnly: () => false,
@@ -7153,11 +7080,11 @@ test('ZCode MiniMax models route to the matching M Plan or API source', (t) => {
   // 中转站 providerId + MiniMax 模型：立绘按模型，但额度不挂第一方 MiniMax 源。
   assert.deepEqual(detectQuotaRoutes({ providers }, {
     home, env: zcodeEnv(), zcodeModel: { provider: 'superahhilai', modelId: 'MiniMax-M4' },
-  }).zcode, { mode: 'manual' });
+  }).zcode, { mode: 'unmatched' });
   // 没有模型时按 ZCode base 地址兜底到钱包源。
   assert.deepEqual(detectQuotaRoutes({ providers }, {
     home, env: { ZCODE_BASE_URL: 'https://api.minimax.cn/v1' }, zcodeModel: null,
-  }).zcode, { mode: 'matched', id: 'minimax-api' });
+  }).zcode, { mode: 'unmatched' });
 });
 
 test('ZCode MiniMax models map to the MiniMax character and vendor', () => {
@@ -7951,7 +7878,7 @@ test('T-104 import:summary 支持 force 跳过会话缓存并刷新缓存', asyn
     AGENT_PRESETS: [],
     config: { data: { providers: [], autoImport: null }, save: () => {} },
     pushData: () => {},
-    importers: { summary: () => ({ at: ++scans, accounts: [], tools: [] }) },
+    enabledProviders: () => [], importers: { importConfiguredUsage: () => ({ added: [], updated: [] }), summary: () => ({ at: ++scans, accounts: [], tools: [] }) },
   });
   vm.runInContext(source.slice(start, end), ctx);
 
@@ -9641,7 +9568,7 @@ test('T-184 隐藏期间不推该源的通知，数值一变就恢复', async ()
   const diffs = [];
   let next = { ok: true, at: old, balance: 12, currency: 'CNY', windows: [] };
   const ctx = vm.createContext({
-    ...quotaRoute, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    ...quotaRoute, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
     errorKind: require('../src/shared/usage').errorKind,
     refreshing: false, lastModelsCheck: now, lastRssCheck: now, failRetryTimer: null,
@@ -9716,7 +9643,7 @@ test('T-185 隐藏中的源不弹模型/公告提醒，数值一变就恢复', a
   const pushed = [];
   let next = { ok: true, at: old, balance: 12, currency: 'CNY', windows: [], models: ['m1'], announcements: [{ id: 'a1', content: '公告' }] };
   const ctx = vm.createContext({
-    ...quotaRoute, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
+    ...quotaRoute, homeDir: () => os.tmpdir(), activeZcodeWorkspace: () => null, detectQuotaRoutes: () => ({}), quotaRoutes: {}, quotaRouteRevision: 0,
     portraitQuotaChecks: new Map(), portraitRetrySources: new Set(), claudeCredentialRevision: () => null,
     errorKind: require('../src/shared/usage').errorKind,
     refreshing: false, lastModelsCheck: now, lastRssCheck: now, failRetryTimer: null,
@@ -9883,7 +9810,7 @@ function t188Sandbox(opts) {
     urlFor: t188QuotaRoute.urlFor,
     NATIVE_TYPES: t188QuotaRoute.NATIVE_TYPES,
     RELAY_TYPES: t188QuotaRoute.RELAY_TYPES,
-    readRoutes: opts.readRoutes || (() => ({})),
+    readRoutes: opts.readRoutes || (() => ({})), quotaRoutes: opts.quotaRoutes || {},
     refreshAll: () => { opts.refreshCalls = (opts.refreshCalls || 0) + 1; },
     failRetryTimer: null,
     // 可控时钟：测闸门缓存 TTL 用。
@@ -9956,7 +9883,7 @@ test('T-188 墓碑里的源与没凭据的源都不自动启用', async () => {
   assert.equal(bareCalls, 0, '没凭据的源不试探');
 });
 
-test('T-188 中转站：cc-switch 当前生效 + 主机名唯一命中才自动启用', async () => {
+test('只有账户匹配的中转站自动启用', async () => {
   const { DatabaseSync } = require('node:sqlite');
   const makeDb = (home, rows) => {
     fs.mkdirSync(path.join(home, '.cc-switch'), { recursive: true });
@@ -9974,17 +9901,12 @@ test('T-188 中转站：cc-switch 当前生效 + 主机名唯一命中才自动�
   const before = fs.readFileSync(dbFile);
   const provider = { id: 'relay1', type: 'newapi', name: '中转站', enabled: false, baseUrl: 'https://relay.example', apiKey: 'k' };
   let calls = 0;
-  const box = t188Sandbox({ home, providers: [provider], readRoutes: () => routes, fetch: async () => { calls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
+  const box = t188Sandbox({ home, providers: [provider], quotaRoutes: { claude: { mode: 'matched', id: provider.id } }, readRoutes: () => routes, fetch: async () => { calls++; return { ok: true, at: Date.now(), windows: [], lines: [] }; } });
   box.ctx.a = { details: {} };
   await vm.runInContext('autoEnableSources(a)', box.ctx);
   assert.equal(provider.enabled, true, 'cc-switch 当前生效的中转站自动启用');
   assert.equal(calls, 1, '中转站只试探一次');
   assert.deepEqual(fs.readFileSync(dbFile), before, '闸门查询只读，不改 cc-switch 库');
-  const rows1 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
-  fs.rmSync(dbFile);
-  const rows2 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
-  assert.equal(rows2, rows1, '闸门结果被缓存，不重复开库');
-  assert.equal(rows2.length, 1);
   assert.equal(box.saved.length, 1, '启用后写盘一次');
   assert.equal(box.pushed.length, 1, '启用后推一次数据');
 
@@ -10138,7 +10060,7 @@ test('T-188 抽出 readRoutes 后 detectQuotaRoutes 的结构与顺序不变', (
   ];
   const config = { activity: {}, providers, agents: [{ id: 'custom-tool', quotaRoute: { file: agentFile, baseUrlPath: 'baseUrl', apiKeyPath: 'apiKey' } }] };
   const env = {};
-  const expected = '{"claude":{"mode":"matched","id":"relay1"},"codex":{"mode":"unmatched"},"gemini":{"mode":"unmatched"},"zcode":{"mode":"manual"},"opencode":{"mode":"manual"},"pi":{"mode":"unmatched"},"qoder":{"mode":"unmatched"},"custom-tool":{"mode":"unmatched"}}';
+  const expected = '{"claude":{"mode":"matched","id":"relay1"},"codex":{"mode":"unmatched"},"gemini":{"mode":"unmatched"},"zcode":{"mode":"unmatched"},"opencode":{"mode":"unmatched"},"pi":{"mode":"unmatched"},"qoder":{"mode":"unmatched"},"custom-tool":{"mode":"unmatched"}}';
   assert.equal(JSON.stringify(detectQuotaRoutes(config, { home, env })), expected, 'detectQuotaRoutes 的结构与顺序不变');
   assert.deepEqual(Object.keys(readRoutes(config, { home, env })), Object.keys(detectQuotaRoutes(config, { home, env })), 'readRoutes 与 detectQuotaRoutes 的工具键顺序一致');
 });
@@ -10370,30 +10292,6 @@ test('T-190 providers:auto-restore 与 providers:toggle 只认设置窗口', asy
   assert.deepEqual(Array.from(box.configData.providersOff), ['a'], '被拒的调用不改墓碑');
 });
 
-test('T-190 cc-switch 闸门缓存：TTL 内不重复开库，过期后重新查询', () => {
-  const { DatabaseSync } = require('node:sqlite');
-  const home = t188Home('aipet-t190-ttl-');
-  fs.mkdirSync(path.join(home, '.cc-switch'), { recursive: true });
-  const file = path.join(home, '.cc-switch', 'cc-switch.db');
-  const db = new DatabaseSync(file);
-  db.exec('create table providers (id text, app_type text, name text, is_current integer)');
-  db.prepare('insert into providers values (?,?,?,?)').run('cc-1', 'claude', '当前中转', 1);
-  db.close();
-  const clock = { now: 1000000 };
-  const box = t188Sandbox({ home, providers: [], clock });
-  const rows1 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
-  assert.equal(rows1.length, 1, '首次查询拿到当前生效的中转站');
-  // TTL 内：库变了也不重新查。
-  const db2 = new DatabaseSync(file);
-  db2.prepare('update providers set is_current = 0 where id = ?').run('cc-1');
-  db2.close();
-  const rows2 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
-  assert.equal(rows2.length, 1, 'TTL 内沿用缓存，不重复开库');
-  // TTL 过后：重新查库。
-  clock.now += 61000;
-  const rows3 = vm.runInContext('ccSwitchCurrentRows()', box.ctx);
-  assert.equal(rows3.length, 0, 'TTL 过后重新查询，能看到用户切走的中转站');
-});
 
 // —— Antigravity 接入（T-192）：只做工具接入，活动信号来自 sqlite ——
 // ~/.gemini/antigravity/conversation_summaries.db 的 last_user_input_time 是真人输入时间（UTC 文本）。

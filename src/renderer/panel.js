@@ -1740,7 +1740,9 @@
     const cur = (d.characters || []).find((c) => c.id === d.character);
     // 当前宿主的 harness 类型：排他只认官方源，通用可接 API/中转（轻量文字，不抢徽标位置）。
     const harness = d.currentHarness;
-    const harnessHint = harness ? (harness.kind === 'exclusive' ? ' · 仅官方' : ' · 可接 API') : '';
+    const bound = d.quotaRoute?.mode === 'matched' && (d.config.providers || []).find(p => p.enabled && p.id === d.quotaRoute.id);
+    const harnessHint = bound ? ' · 额度 ' + (bound.name || bound.id)
+      : harness ? (harness.kind === 'exclusive' ? ' · 仅官方' : ' · 可接 API') : '';
     setText($('#why'), (cur ? cur.name : (d.character || '')) + (d.why ? ' · ' + d.why : '') + harnessHint);
     const families = d.providerFamilies || {};
     const badgeFor = (p) => srcBadge(familyKind(families[p.type]));

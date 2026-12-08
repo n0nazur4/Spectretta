@@ -2,7 +2,7 @@
 (function (root) {
   // 中转站计费口径：new-api 类数据源，或 Gemini CLI 走中转站时（快照里带 relay 标记）
   const isRelay = (p, s) => !!(p && (p.type === 'newapi' || p.type === 'openai'
-    || (s && s.relay === true)
+    || p.adapter === 'ccswitch-usage' || (s && s.relay === true)
     || (p.type === 'gemini' && (p.auth === 'relay' || !!p.baseUrl))));
   // 数据源域名：卡片/气泡都要说清「累计已用」是哪个站给的，避免把中转站当成官方账户。
   function providerHostname(provider) {
