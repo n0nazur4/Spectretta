@@ -1,0 +1,26 @@
+{
+  "installPath": "E:\\06_Software\\Spectretta",
+  "sourceCommit": "e160ef18ccd0a19af18df6b090f6770669f73201",
+  "cleanHead": "0c18a34f99d018ce1f5611485bba03ccc0998a45",
+  "installedAsarSha256": "F0A13989DEB62B306C08AF7A775E02A40ECF7E31D7455BA3B476C6E0395B6693",
+  "configBackup": "C:\\Users\\31557\\AppData\\Local\\Spectretta\\backups\\T256-settings-20261209-011059",
+  "repos": {
+    "Schlenk": "private akane-503/Schlenk",
+    "Spectretta": "public akane-503/Spectretta"
+  },
+  "release": "https://github.com/akane-503/Spectretta/releases/tag/v2.0.43",
+  "configPreserved": true,
+  "t248": {
+    "sessionId": "01a2564f-68cb-7462-a8f8-09ae501c87ab",
+    "railHostButton": "Codex · 执行中",
+    "noSlugUuid": true,
+    "deepLink": "codex://threads/01a2564f-68cb-7462-a8f8-09ae501c87ab",
+    "railOpened": true,
+    "hoverLabel": "T-248 · 实票验证 Codex GPT 子会话的可见证据"
+  },
+  "version": "2.0.43",
+  "npmTest": "1013/1013",
+  "baseSha256": "612fa7fd9c286107f2a4a89de57277f74fe61b97f9633d434982955b6fcee501",
+  "cleanBranch": "release/v2.0.43-clean",
+  "pm": "Schlenk 0.5.1"
+}
