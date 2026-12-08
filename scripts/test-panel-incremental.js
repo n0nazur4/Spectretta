@@ -675,7 +675,7 @@ test('shared time windows show the limiting cycle and expand from the keyboard',
   assert.equal(info.children.length, 2);
 });
 
-test('relay lines share a site row, only confirmed wallets share a balance', () => {
+test('identical fresh route readings share one display value while confirmed wallets share one account', () => {
   const run = boot(), next = data(), first = next.config.providers[0];
   const second = { ...first, id: 'relay-b', name: 'Gemini 中转' };
   next.config.providers = [first, second];
@@ -684,8 +684,8 @@ test('relay lines share a site row, only confirmed wallets share a balance', () 
   run.emit('data', next);
   const info = run.document.querySelector('#info');
   assert.equal(info.children.length, 1);
-  assert.match(infoText(info), /2 条线路/);
-  assert.doesNotMatch(infoText(info), /12\.30|24\.60/);
+  assert.deepEqual(infoText(info).match(/余额 \$12\.30/g), ['余额 $12.30']);
+  assert.doesNotMatch(infoText(info), /2 条线路|24\.60/);
   toggleQuota(run, info.children[0]);
   assert.match(infoText(info), /claude 余额 \$12\.30/);
   assert.match(infoText(info), /zcode 余额 \$12\.30/);
@@ -698,15 +698,46 @@ test('relay lines share a site row, only confirmed wallets share a balance', () 
   assert.match(infoText(info), /余额 \$12\.30/);
 });
 
-test('a cumulative-only station exposes usage on demand, and historical Kimi observations occupy no quota row', () => {
+test('a cumulative-only station shows usage once and historical Kimi observations occupy no quota row', () => {
   const run = boot(), next = data();
   next.config.providers.push({ type: 'kimi', id: 'work', name: 'Kimi Work', enabled: true });
   next.snapshots.work = { ok: true, windows: [{ key: 'context', usedPercent: 15 }, { key: 'work', usedPercent: 100 }] };
   next.snapshots.relay = { ok: true, balance: null, usedTotal: 43.68, currency: 'USD' };
   run.emit('data', next);
   const info = run.document.querySelector('#info');
-  assert.match(infoText(info), /余额未知/);
-  assert.doesNotMatch(infoText(info), /Kimi|累计已用/);
-  toggleQuota(run, info.children[0]);
-  assert.match(infoText(info), /累计已用 \$43\.68/);
+  assert.doesNotMatch(infoText(info), /Kimi|余额未知/);
+  assert.deepEqual(infoText(info).match(/累计已用 \$43\.68/g), ['累计已用 $43.68']);
+  assert.equal(info.children[0].getAttribute('data-detail'), null);
+});
+
+test('mixed currencies, stale or failed responses and raw balances that only round alike stay separate', () => {
+  for (const difference of [{ currency: 'CNY' }, { stale: true }, { ok: false, error: 'HTTP 401' }, { balance: 12.301 }]) {
+    const run = boot(), next = data(), first = next.config.providers[0];
+    next.config.providers = [first, { ...first, id: 'second', name: '第二条' }];
+    next.snapshots.second = { ...next.snapshots.relay, ...difference };
+    run.emit('data', next);
+    const info = run.document.querySelector('#info'), summary = info.children[0];
+    assert.equal(info.children.length, 1);
+    assert.doesNotMatch(infoText(info), /余额 \$12/);
+    assert.match(infoText(info), difference.error ? /凭证失效/ : /2 条线路/);
+    toggleQuota(run, summary, true);
+    assert.match(infoText(info), /Claude 中转 余额 \$12\.30/);
+    assert.match(infoText(info), /第二条/);
+    toggleQuota(run, summary);
+    assert.equal(info.children.length, 1);
+  }
+});
+
+test('providers with no available quota stay in settings, and future reset durations use Chinese units', () => {
+  const run = boot(), next = data();
+  next.snapshots.relay = { ok: true, balance: null };
+  next.snapshots.codex.windows[0].resetsAt = Math.floor(Date.now() / 1000) + 86410;
+  run.emit('data', next);
+  const info = run.document.querySelector('#info');
+  assert.equal(info.children.length, 1);
+  assert.match(infoText(info), /1天后重置/);
+  assert.doesNotMatch(infoText(info), /0h|0m|余额未知/);
+  next.snapshots.codex.windows[0].resetsAt = Math.ceil(Date.now() / 1000) + 20;
+  run.emit('data', next);
+  assert.match(infoText(info), /不到1分钟后重置/);
 });

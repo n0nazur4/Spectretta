@@ -2,7 +2,15 @@
 (function () {
   const $ = (s) => document.querySelector(s);
   const fmtMoney = (v, cur) => (v === null || v === undefined || !Number.isFinite(v)) ? '—' : (cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : (/^[A-Z]{3}$/.test(cur) ? cur + ' ' : '')) + (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toFixed(2));
-  const fmtLeft = (sec) => { if (!Number.isFinite(sec)) return ''; const s = Math.max(0, sec); const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}天${h}h` : h ? `${h}h${m}m` : `${m}m`; };
+  const fmtLeft = (sec) => {
+    if (!Number.isFinite(sec) || sec <= 0) return '';
+    if (sec < 60) return '不到1分钟';
+    const minutes = Math.floor(sec / 60);
+    const hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+    if (days) return days + '天' + (hours % 24 ? (hours % 24) + '小时' : '');
+    if (hours) return hours + '小时' + (minutes % 60 ? (minutes % 60) + '分' : '');
+    return minutes + '分钟';
+  };
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   // 额度源徽标：官方 harness / 模型 API / 中转。只做静态 chip，颜色来自 tokens.css。
   const BADGE_TEXT = { official: '官方', api: 'API', relay: '中转' };
@@ -1790,33 +1798,33 @@
       accounts.get(id).push(p);
     }
     const rows = [];
-    function walletRow(routes, rowKey, summary, label) {
-      // 同一钱包优先取最近成功值。每条线路的错误仍可在设置中检查。
-      const ranked = routes.slice().sort((a, b) => {
-        const aSnap = d.snapshots[a.id], bSnap = d.snapshots[b.id];
-        const rank = s => s?.ok ? (s.stale ? 1 : 2) : 0;
-        return rank(bSnap) - rank(aSnap) || (bSnap?.at || 0) - (aSnap?.at || 0);
-      });
-      const p = ranked[0], s = d.snapshots[p.id];
+    function readRoute(p) {
+      const s = d.snapshots[p.id];
+      const error = s && !s.unconfigured && !s.ok && !s.stale && s.error ? usage.errorKind(s.error) : null;
       const metric = usage.relayMetric(s);
-      const showAmount = metric.kind === 'balance';
-      const error = s && !s.ok && !s.stale ? usage.errorKind(s.error) : null;
-      const state = error ? 'q-' + error.kind : !s ? 'q-loading' : s.stale ? 'q-stale'
-        : !showAmount ? 'q-missing' : metric.value <= 0 ? 'q-empty' : 'q-ok';
-      const detailKey = summary ? key : rowKey;
-      const canExpand = metric.kind === 'used' || (summary && sources.length > 1);
-      const attrs = canExpand ? disclosure(detailKey) : {};
-      if (error) attrs.title = error.advice;
-      else if (s?.stale) attrs.title = usage.staleNote(s, p);
-      else if (metric.hint) attrs.title = metric.hint;
-      const value = error ? error.label : !s ? '…' : showAmount
-        ? (metric.value === 0 ? '余额为零' : '余额 ' + fmtMoney(metric.value, metric.currency)) : '余额未知';
-      rows.push(infoRow(rowKey, 'row ' + state, (summary ? srcBadge('relay') : '') + esc(label),
-        { cls: error ? 'v err' : 'v', html: esc(value) + snapshotDetail(s) }, attrs));
-      if (expandedQuota.has(detailKey) && metric.kind === 'used') {
-        rows.push(infoRow(rowKey + ':spent', 'row q-detail', '累计已用',
-          { cls: 'v', html: esc(fmtMoney(metric.value, metric.currency)) }));
+      const available = !!(s?.ok || s?.stale) && metric.kind !== 'unknown';
+      return { p, s, metric, available, error: error?.kind === 'missing' ? null : error };
+    }
+    const readings = new Map(sources.map(p => [p.id, readRoute(p)]));
+    const values = [...readings.values()];
+    if (!values.some(r => r.available || r.error)) return rows;
+    function walletRow(routes, rowKey, label, attrs = {}) {
+      const ranked = routes.map(p => readings.get(p.id)).sort((a, b) => {
+        const rank = r => r.available ? (r.s.stale ? 2 : 3) : r.error ? 1 : 0;
+        return rank(b) - rank(a) || (b.s?.at || 0) - (a.s?.at || 0);
+      });
+      const { p, s, metric, available, error } = ranked[0];
+      if (!available && !error) {
+        rows.push(infoRow(rowKey, 'row q-detail', esc(label)));
+        return;
       }
+      const zero = available && metric.kind === 'balance' && metric.value === 0;
+      const value = error ? error.label : zero ? '余额为零' : metric.label + ' ' + fmtMoney(metric.value, metric.currency);
+      const state = error ? 'q-' + error.kind : s.stale ? 'q-stale' : metric.kind === 'balance' && metric.value <= 0 ? 'q-empty' : 'q-ok';
+      const hint = error ? error.advice : s.stale ? usage.staleNote(s, p) : metric.hint;
+      if (hint) attrs.title = hint;
+      rows.push(infoRow(rowKey, 'row ' + state, esc(label),
+        { cls: error ? 'v err' : 'v', html: esc(value) + snapshotDetail(s) }, attrs));
     }
     const routeLabel = (p) => {
       const tools = Object.entries(d.quotaRoutes || {}).filter(([, route]) => route?.id === p.id && route.mode === 'matched').map(([tool]) => tool);
@@ -1825,15 +1833,27 @@
         ? name : '线路 ' + (sources.indexOf(p) + 1);
     };
     if (accounts.size === 1) {
-      walletRow(sources, key, true, name);
+      walletRow(sources, key, name, sources.length > 1 ? disclosure(key) : {});
       if (sources.length > 1 && expandedQuota.has(key)) {
-        rows.push(infoRow(key + ':routes', 'row q-detail', esc(sources.map(routeLabel).join('、'))));
+        if (values.some(r => r.error || r.s?.stale)) {
+          for (const p of sources) walletRow([p], key + ':' + p.id, routeLabel(p));
+        } else rows.push(infoRow(key + ':routes', 'row q-detail', esc(sources.map(routeLabel).join('、'))));
       }
     } else {
-      rows.push(infoRow(key, 'row q-group', srcBadge('relay') + esc(name),
-        { cls: 'v', html: sources.length + ' 条线路' }, disclosure(key)));
+      // Identical fresh readings can share a display value. Account identity and per-route records stay independent.
+      const firstSnapshot = values[0].s;
+      const sameAmount = /^[A-Z]{3}$/.test(firstSnapshot?.currency || '') && values.every(({ s }) => s?.ok && !s.stale && !s.error &&
+        Number.isFinite(s.balance) && s.currency === firstSnapshot.currency && s.balance === firstSnapshot.balance);
+      if (sameAmount) {
+        walletRow([first], key, name, disclosure(key));
+      } else {
+        const issue = values.find(r => r.error);
+        const empty = values.some(r => r.available && !r.s.stale && r.metric.kind === 'balance' && r.metric.value <= 0);
+        rows.push(infoRow(key, 'row ' + (issue ? 'q-' + issue.error.kind : empty ? 'q-empty' : 'q-group'), esc(name),
+          { cls: issue ? 'v err' : 'v', html: esc(issue?.error.label || (empty ? '含余额不足线路' : sources.length + ' 条线路')) }, disclosure(key)));
+      }
       if (expandedQuota.has(key)) {
-        for (const routes of accounts.values()) walletRow(routes, key + ':' + routes[0].id, false, routes.map(routeLabel).join('、'));
+        for (const routes of accounts.values()) walletRow(routes, key + ':' + routes[0].id, routes.map(routeLabel).join('、'));
       }
     }
     return rows;
@@ -1875,15 +1895,12 @@
         continue;
       }
       const val = stuck
-        ? (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || (win && win.resetsAtLabel) || '重置') : '点击知道了')
-        : (Number.isFinite(c.remaining) ? '剩 ' + c.remaining.toLocaleString() + ' · ' : '') + (c.resetsAt ? fmtLeft(c.resetsAt - nowSec) + '后过期' : '点击领取');
+        ? (c.resetsAt > nowSec ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || (win && win.resetsAtLabel) || '重置') : '点击知道了')
+        : (Number.isFinite(c.remaining) ? '剩 ' + c.remaining.toLocaleString() + ' · ' : '') + (c.resetsAt > nowSec ? fmtLeft(c.resetsAt - nowSec) + '后过期' : '点击领取');
       rows.push(infoRow('claim:' + c.key, 'row claim ' + (stuck ? 'claim-stuck' : 'claim-gift'),
         (stuck ? '💡' : '🎁') + ' ' + esc(c.providerName) + ' ' + (stuck ? esc(c.label) + '用完了' : '待领取'),
         { cls: 'v', html: val },
         { 'data-claim': c.key, title: '点一下标记已读，停止提醒', role: 'button', tabindex: '0' }));
-    }
-    if (d.quotaRoute?.mode === 'direct') {
-      rows.push(infoRow('route:direct', 'row q-missing', 'Gemini CLI · API Key 直连', { cls: 'v stale', html: '额度不可查询' }));
     }
     const visible = (d.config.providers || []).filter(p => d.quotaProviderIds ? d.quotaProviderIds.includes(p.id) : p.enabled);
     const sites = new Map();
@@ -1905,13 +1922,10 @@
       const s = d.snapshots[p.id]; const led = d.ledgers[p.id];
       const badge = badgeFor(p);
       const rowKey = 'p:' + p.id;
-      if (!s) { rows.push(infoRow(rowKey, 'row q-loading', badge + esc(p.name), { cls: 'v stale', html: '…' })); continue; }
-      if (p.type === 'gemini' && s.source === 'api-key') {
-        rows.push(infoRow(rowKey, 'row q-missing', badge + esc(p.name) + ' · API Key 直连', { cls: 'v stale', html: '额度不可查询' }));
-        continue;
-      }
+      if (!s || (p.type === 'gemini' && s.source === 'api-key')) continue;
       if (!s.ok && !s.stale) {
         const error = window.PetUsage.errorKind(s.error);
+        if (!s.error || error.kind === 'missing') continue;
         if (!s.unconfigured) rows.push(infoRow(rowKey, 'row q-' + error.kind, badge + esc(p.name),
           { cls: 'v err', html: esc(error.label) }, { title: error.advice }));
         continue;
@@ -1971,7 +1985,7 @@
           esc(q.name || '专属包'), { cls: 'v', html: '剩 ' + q.remaining.toLocaleString() })));
       }
     }
-    syncInfo($('#info'), rows.length ? rows : [infoRow('empty', 'row', '还没有启用的数据源', null)]);
+    syncInfo($('#info'), rows.length ? rows : [infoRow('empty', 'row', visible.length ? '暂无额度数据' : '还没有启用的数据源', null)]);
     // 「角色」下拉与托盘「🎭 角色」子菜单同口径：按主进程推送的 availableCharacters（menuCharacters 过滤）渲染，
     // auto 永远在列；选中的角色被隐藏时下拉安全回落到「自动」（配置回退由主进程统一完成）。
     const availChars = d.availableCharacters || d.characters || [];
