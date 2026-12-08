@@ -100,3 +100,28 @@ test('restarting the app preserves the timestamp of unchanged quotas for the ver
   const switched = await createProvider(panel, () => later)(provider, { previousSnapshot: { ...old, accountKey: 'c'.repeat(64) } });
   assert.equal(switched.at, later);
 });
+
+test('the Node reader resolves the Windows PowerShell signature cmdlet from the system module directory', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const path = require('node:path');
+  const { runSystemPowerShell } = require('../src/main/providers/antigravity');
+  const inherited = process.env.PSModulePath;
+  t.after(() => {
+    if (inherited === undefined) delete process.env.PSModulePath;
+    else process.env.PSModulePath = inherited;
+  });
+  const coreModules = path.join(process.env.ProgramFiles, 'PowerShell', '7', 'Modules');
+  process.env.PSModulePath = coreModules;
+  const output = await runSystemPowerShell([
+    "$ErrorActionPreference = 'Stop'",
+    '$env:PSModulePath',
+    "(Get-AuthenticodeSignature -LiteralPath ([IO.Path]::Combine($PSHOME, 'powershell.exe'))).Status.ToString()",
+  ].join('\n'));
+  const [modules, status] = output.split(/\r?\n/);
+  const systemModules = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/Modules');
+  assert.ok(modules.toLowerCase().split(';').includes(systemModules.toLowerCase()));
+  assert.ok(!modules.toLowerCase().includes(coreModules.toLowerCase()));
+  assert.ok(status, 'the system signature command returned a result');
+  assert.equal(process.env.PSModulePath, coreModules, 'the parent process environment stays intact');
+});

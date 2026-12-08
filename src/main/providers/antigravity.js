@@ -60,16 +60,26 @@ if ($null -ne $refresh) {
 }
 @{ accountKey = $accountKey; pools = $pools } | ConvertTo-Json -Depth 4 -Compress`;
 
-function readModels() {
-  if (process.platform !== 'win32') return Promise.resolve(null);
+function runSystemPowerShell(script) {
   const exe = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
-  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(READ_MODELS, 'utf16le').toString('base64')];
+  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')];
+  // Electron may inherit PowerShell 7 modules. Windows PowerShell 5.1 must load its own signature and UIA commands.
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'psmodulepath') delete env[key];
+  }
+  env.PSModulePath = path.join(path.dirname(exe), 'Modules');
   return new Promise((resolve, reject) => {
-    execFile(exe, args, { windowsHide: true, encoding: 'utf8', timeout: 9000, maxBuffer: 32 * 1024 }, (error, output) => {
-      if (error) return reject(error);
-      try { resolve(output.trim() ? JSON.parse(output) : null); } catch (e) { reject(e); }
+    execFile(exe, args, { env, windowsHide: true, encoding: 'utf8', timeout: 9000, maxBuffer: 32 * 1024 }, (error, output) => {
+      if (error) reject(error);
+      else resolve(output.trim());
     });
   });
+}
+async function readModels() {
+  if (process.platform !== 'win32') return null;
+  const output = await runSystemPowerShell(READ_MODELS);
+  return output ? JSON.parse(output) : null;
 }
 
 const POOLS = [
@@ -176,4 +186,4 @@ function createProvider(read = readModels, clock = Date.now) {
   };
 }
 
-module.exports = { fetchSnapshot: createProvider(), createProvider, STALE_MS };
+module.exports = { fetchSnapshot: createProvider(), createProvider, STALE_MS, runSystemPowerShell };
