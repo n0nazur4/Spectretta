@@ -19,7 +19,7 @@ const path = require('node:path');
 
 const { diffRadar } = require('./team-radar');
 const harnessRegistry = require('../shared/harness-kind');
-const { quotaWindows, remainingPercent, windowUnavailable } = require('../shared/usage');
+const { antigravityQuotaSummary, quotaWindows, remainingPercent, windowUnavailable } = require('../shared/usage');
 const { fmtMoney } = require('./providers/util');
 
 const COLLAPSED = 3;
@@ -90,6 +90,8 @@ function liveQuota(live) {
   const snapshot = asObject(live.snapshot);
   const unknown = { state: 'unknown', percent: null, amountLabel: '', availability: '' };
   if (!snapshot?.ok || snapshot.stale || snapshot.error) return unknown;
+  const type = live.providerType || snapshot.type;
+  if (type === 'antigravity') return antigravityQuotaSummary(snapshot, live.warnPercent);
   if (Number.isFinite(snapshot.balance)) {
     const balance = snapshot.balance;
     return {
@@ -97,7 +99,7 @@ function liveQuota(live) {
       percent: null, amountLabel: fmtMoney(balance, snapshot.currency), availability: '',
     };
   }
-  const windows = quotaWindows({ id: live.providerId, type: live.providerType || snapshot.type }, snapshot)
+  const windows = quotaWindows({ id: live.providerId, type }, snapshot)
     .filter((w) => remainingPercent(w) !== null || windowUnavailable(w));
   if (!windows.length) return unknown;
   const left = Math.min(...windows.map((window) => remainingPercent(window) ?? 0));
