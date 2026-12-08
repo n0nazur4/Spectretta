@@ -3387,7 +3387,7 @@ test('replacing a quota account under the same ID discards old balances and refr
   assert.equal(state.data.snapshots.other.balance, 1);
 });
 
-test('Claude quota comes before concurrent ZCode, and changed page order resets the open bubble', () => {
+test('Claude quota comes before concurrent ZCode, and the open bubble follows its source when the order changes', () => {
   const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
   const pet = fs.readFileSync(path.join(__dirname, '../src/renderer/pet.js'), 'utf8');
   const providers = [
@@ -3430,8 +3430,9 @@ test('Claude quota comes before concurrent ZCode, and changed page order resets 
   ctx.data.quotaRoute = { mode: 'unmatched' };
   ctx.data.quotaProviderIds = ['zhipu'];
   vm.runInContext('refreshInfoPages()', ctx);
-  assert.equal(ctx.pages[0].lines[1].t, '当前中转站暂无额度');
-  assert.equal(ctx.pages[1].lines[1].t, '已用 40%');
+  assert.equal(ctx.pages.length, 1);
+  assert.equal(ctx.pages[0].pid, 'zhipu');
+  assert.deepEqual(Array.from(ctx.pages[0].lines, (line) => line.t), ['ZCode 5h', '已用 40%', '']);
 });
 
 test('foreground model label changes publish data even when the mascot stays the same', () => {
@@ -3498,7 +3499,7 @@ test('Gemini desktop, browser and CLI retain separate quota displays when the ma
     observeCodexCompletion: () => 0, displayedClaudeSignin: false,
     resolveCharacter: () => 'gemini', pushData: () => updates.push(true),
     log: (_tag, error) => { throw new Error(error); },
-    data: { config: { providers }, snapshots: { route: { ok: true, balance: 12.3 } }, ledgers: {} },
+    data: { config: { providers }, snapshots: { route: { ok: true, balance: 12.3, currency: 'USD' } }, ledgers: {} },
     window: { PetUsage: require('../src/shared/usage') }, fmtMoney: (n) => '$' + n.toFixed(2),
   });
   vm.runInContext(main.slice(main.indexOf('function focusedQuotaRoute('), main.indexOf('function providerById(')), ctx);
@@ -3517,7 +3518,7 @@ test('Gemini desktop, browser and CLI retain separate quota displays when the ma
   assert.deepEqual(visible(), [['Gemini CLI', '$12.30', '账户余额 · relay.example']]);
   ctx.data.snapshots.route.balance = null;
   ctx.data.snapshots.route.usedTotal = 7;
-  assert.deepEqual(visible(), [['Gemini CLI', '$7.00', '累计已用 · relay.example · 该站不提供剩余余额']]);
+  assert.deepEqual(visible(), [['Gemini CLI', '$7.00', '累计已用 · relay.example']]);
   assert.equal(vm.runInContext("displayRouteForWindow({ processName: 'NOTEPAD.EXE', title: '◇  Ready (fixture)' })", ctx), null);
   assert.equal(vm.runInContext("displayRouteForWindow({ processName: 'WindowsTerminal.exe', title: '✦  Untracked (fixture)' })", ctx), null);
   win = { ...cli, title: '✦  Working on the test (fixture)' };
@@ -3553,7 +3554,7 @@ test('Gemini desktop, browser and CLI retain separate quota displays when the ma
   ] };
   assert.deepEqual(visible(), [['Gemini CLI', '剩余 Pro 25–50% · Flash 90%', '模型明细与重置时间见面板']]);
   ctx.quotaRoutes.gemini = { mode: 'direct' };
-  assert.deepEqual(visible(), [['Gemini CLI', '额度不可查询', 'API Key 直连']]);
+  assert.deepEqual(visible(), [['还没有额度记录']]);
 });
 
 test('pushData carries the tray-caliber character list and falls back before resolving the current character', () => {
@@ -6694,12 +6695,12 @@ test('Kimi Work bubble shows official-only quota and never falls back to Kimi AP
     'kimi-local': { ok: false, error: '无权读取会员额度' },
     'kimi-api': { ok: true, balance: 20, currency: 'CNY' },
   }, ['kimi-local']);
-  assert.equal(unreadable[0][1], '官方额度不可读');
+  assert.deepEqual(unreadable, [['官方额度不可读']]);
   assert.ok(!JSON.stringify(unreadable).includes('Kimi API'));
 
   // activeProviders 为空时也不能靠「同角色」兜底把 Kimi API 拉进来。
   const none = pagesFor({ 'kimi-api': { ok: true, balance: 20, currency: 'CNY' } }, []);
-  assert.equal(none[0][1], '官方额度不可读');
+  assert.deepEqual(none, [['还没有额度记录']]);
   assert.ok(!JSON.stringify(none).includes('Kimi API'));
 });
 
