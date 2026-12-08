@@ -54,18 +54,46 @@ function setCliPath(value) {
   configuredCliPath = typeof value === 'string' ? value.trim() : '';
 }
 
+function globalSchlenkCli() {
+  if (process.platform !== 'win32' || !process.env.APPDATA) return '';
+  return path.join(process.env.APPDATA, 'npm', 'node_modules', 'schlenk', 'bin', 'schlenk.mjs');
+}
+
+function globalLegacyPmCli() {
+  if (process.platform !== 'win32' || !process.env.APPDATA) return '';
+  return path.join(process.env.APPDATA, 'npm', 'node_modules', 'project-team-pm', 'bin', 'team.mjs');
+}
+
+function isLegacyGlobalPmCli(cli) {
+  const legacy = globalLegacyPmCli();
+  return !!(cli && legacy && samePath(cli, legacy));
+}
+
+// 旧版可能把全局 project-team-pm 写进设置；本机已有 Schlenk 时改走新入口，避免更新残留锁死旧 CLI。
+function migrateLegacyPmCliPath(cli) {
+  if (!isLegacyGlobalPmCli(cli)) return cli;
+  const schlenk = globalSchlenkCli();
+  try {
+    if (schlenk && fsSync.statSync(schlenk).isFile()) return schlenk;
+  } catch { /* 继续用原路径 */ }
+  return cli;
+}
+
 function cliPath() {
-  // 优先级：设置里填的路径 > 环境变量 TEAM_PM_CLI > npm 全局安装的默认位置。
+  // 优先级：设置里填的路径 > 环境变量 TEAM_PM_CLI > npm 全局 Schlenk（兼容旧 project-team-pm）。
   // 相对路径一律忽略；这里不 stat 文件，可用性由 pmCliAvailable() 判断。
-  if (configuredCliPath && path.isAbsolute(configuredCliPath)) return configuredCliPath;
-  const configured = process.env.TEAM_PM_CLI;
-  if (configured && path.isAbsolute(configured)) return configured;
-  if (process.platform === 'win32' && process.env.APPDATA) {
-    const schlenkCli = path.join(process.env.APPDATA, 'npm', 'node_modules', 'schlenk', 'bin', 'schlenk.mjs');
-    if (fsSync.existsSync(schlenkCli)) return schlenkCli;
-    return path.join(process.env.APPDATA, 'npm', 'node_modules', 'project-team-pm', 'bin', 'team.mjs');
+  if (configuredCliPath && path.isAbsolute(configuredCliPath)) {
+    return migrateLegacyPmCliPath(configuredCliPath);
   }
-  return '';
+  const configured = process.env.TEAM_PM_CLI;
+  if (configured && path.isAbsolute(configured)) {
+    return migrateLegacyPmCliPath(configured);
+  }
+  const schlenkCli = globalSchlenkCli();
+  try {
+    if (schlenkCli && fsSync.statSync(schlenkCli).isFile()) return schlenkCli;
+  } catch { /* 回落到旧包名 */ }
+  return globalLegacyPmCli();
 }
 
 function pmCliAvailable() {
@@ -149,7 +177,7 @@ function taskEvidence(task) {
   return last ? { head: last.head || '', exit: last.exit, at: last.at || '' } : null;
 }
 
-// 租约 ownerId 现为 `<workerId>:<ticketId>`（见 project-team-pm 的 codex 适配说明），
+// 租约 ownerId 现为 `<workerId>:<ticketId>`（见 Schlenk 的 codex 适配说明），
 // 旧数据也可能只写 workerId；先认本工单，再认只带 workerId 的写法。
 function leaseOf(status, worker, id) {
   if (!worker) return null;
@@ -1004,7 +1032,7 @@ async function readProjectStatus(directory) {
   }
   const cli = cliPath();
   if (!cli || !(await fs.stat(cli).catch(() => null))?.isFile()) {
-    throw new Error('未找到 team CLI。请检查 project-team-pm 的 npm link 或 TEAM_PM_CLI。');
+    throw new Error('未找到 Schlenk CLI。请检查自定义路径、全局 schlenk 安装或 TEAM_PM_CLI。');
   }
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
   delete env.NODE_OPTIONS;
@@ -1046,7 +1074,8 @@ async function readProjectStatus(directory) {
 }
 
 module.exports = {
-  readProjectStatus, locateProject, samePath, cliPath, pmCliAvailable, setCliPath, readLegacyProject, projectTickets,
+  readProjectStatus, locateProject, samePath, cliPath, pmCliAvailable, setCliPath, migrateLegacyPmCliPath,
+  isLegacyGlobalPmCli, globalSchlenkCli, globalLegacyPmCli, readLegacyProject, projectTickets,
   // T-076：图谱与在途智能体（只增不改，供渲染层与单测使用）
   readGitGraph, selectGraphBranches, collectInFlight, decorateInFlight, parseGitLog,
   setGitGraphDeps, resetGitGraphCache,

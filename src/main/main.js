@@ -129,6 +129,15 @@ if (!projectStatus.pmCliAvailable() || path.dirname(path.dirname(projectStatus.c
     log('pm cli', 'bundled', bundled.version);
   }
 }
+// 设置里若仍指向旧全局 project-team-pm，而本机已有 Schlenk，则改写到新入口并落盘。
+{
+  const migrated = projectStatus.migrateLegacyPmCliPath(config.data.pmCliPath || '');
+  if (migrated && migrated !== (config.data.pmCliPath || '')) {
+    config.data.pmCliPath = migrated;
+    config.save();
+    log('pm cli', 'migrated-legacy', migrated);
+  }
+}
 projectStatus.setCliPath(config.data.pmCliPath);
 // 首启向导取代了安装器里的功能勾选：老配置按已有标记视为已完成，新安装才跑向导
 try {

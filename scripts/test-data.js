@@ -8321,6 +8321,37 @@ test('T-111 cliPath 优先级：配置路径 > TEAM_PM_CLI > APPDATA 默认，�
   assert.equal(projectStatus.cliPath(), 'D:\\env\\team.mjs', '空白配置等于留空，继续回落');
 });
 
+test('T-246 cliPath：本机有 Schlenk 时优先于旧 project-team-pm，并迁移已保存旧路径', (t) => {
+  const projectStatus = require('../src/main/project-status');
+  const previousEnv = process.env.TEAM_PM_CLI;
+  const previousAppData = process.env.APPDATA;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-pm-cli-'));
+  t.after(() => {
+    projectStatus.setCliPath('');
+    if (previousEnv === undefined) delete process.env.TEAM_PM_CLI;
+    else process.env.TEAM_PM_CLI = previousEnv;
+    if (previousAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previousAppData;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  process.env.APPDATA = path.join(root, 'Roaming');
+  delete process.env.TEAM_PM_CLI;
+  const schlenk = path.join(process.env.APPDATA, 'npm', 'node_modules', 'schlenk', 'bin', 'schlenk.mjs');
+  const legacy = path.join(process.env.APPDATA, 'npm', 'node_modules', 'project-team-pm', 'bin', 'team.mjs');
+  fs.mkdirSync(path.dirname(schlenk), { recursive: true });
+  fs.mkdirSync(path.dirname(legacy), { recursive: true });
+  fs.writeFileSync(schlenk, '// schlenk\n');
+  fs.writeFileSync(legacy, '// legacy\n');
+
+  projectStatus.setCliPath('');
+  assert.equal(projectStatus.cliPath(), schlenk, '自动查找优先 Schlenk');
+
+  projectStatus.setCliPath(legacy);
+  assert.equal(projectStatus.cliPath(), schlenk, '已保存的旧全局路径迁移到 Schlenk');
+  assert.equal(projectStatus.migrateLegacyPmCliPath(legacy), schlenk);
+});
+
 test('T-111 设置页提供 PM CLI 路径输入并说明安装方式', () => {
   const html = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.html'), 'utf8');
   const js = fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8');
@@ -8330,6 +8361,7 @@ test('T-111 设置页提供 PM CLI 路径输入并说明安装方式', () => {
   assert.match(js, /cfg\.pmCliPath \|\| ''/, '渲染组件时把配置值回填输入框');
   assert.match(js, /cfg\.pmCliPath = e\.target\.value/, '输入写回配置并点亮保存');
   assert.match(js, /未找到 Schlenk。请检查自定义路径或安装 Schlenk/);
+  assert.match(js, /SCHLENK_RELEASES_URL = 'https:\/\/github\.com\/akane-503\/project-team-pm\/releases'/, '获取 Schlenk 入口仍指向现发行仓');
 });
 
 test('T-111 defaultConfig 带空的 pmCliPath', () => {
@@ -8557,6 +8589,52 @@ test('T-113 构建侧：writePmCliPayload 复制 payload 并写 pm-cli.json，�
   assert.deepEqual(meta, { schema: 1, appVersion: '9.9.9', source: 'schlenk', version: '0.4.0' });
   fs.rmSync(path.join(source, 'src', 'board.mjs'));
   assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /missing src\/board\.mjs/, '源缺关键文件时构建失败');
+});
+
+test('T-246 内置 PM：source=schlenk 时部署 bin/schlenk.mjs 并校验关键文件', (t) => {
+  const { installBundledPm } = require('../src/main/components');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-schlenk-pm-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const resources = path.join(dir, 'resources');
+  const userData = path.join(dir, 'userData');
+  const payload = path.join(resources, 'pm-cli');
+  for (const name of ['bin', 'skill/scripts', 'src']) fs.mkdirSync(path.join(payload, name), { recursive: true });
+  fs.writeFileSync(path.join(payload, 'bin', 'team.mjs'), 'team launcher\n');
+  fs.writeFileSync(path.join(payload, 'bin', 'schlenk.mjs'), 'schlenk launcher\n');
+  fs.writeFileSync(path.join(payload, 'skill', 'pm-rules.json'), '{}');
+  fs.writeFileSync(path.join(payload, 'skill', 'scripts', 'team.mjs'), 'skill team\n');
+  fs.writeFileSync(path.join(payload, 'src', 'board.mjs'), 'board\n');
+  fs.writeFileSync(path.join(payload, 'pm-cli.json'), JSON.stringify({
+    schema: 1, appVersion: '9.9.9', source: 'schlenk', version: '0.4.0'
+  }));
+  const result = installBundledPm({ resources, userData });
+  assert.ok(result, 'Schlenk payload 部署成功');
+  assert.equal(result.version, '0.4.0');
+  assert.equal(result.cli, path.join(userData, 'pm-cli', 'bin', 'schlenk.mjs'));
+  assert.equal(fs.readFileSync(result.cli, 'utf8'), 'schlenk launcher\n');
+});
+
+test('T-246 pmSourceDir：无 TEAM_PM_SRC 时可落到 Active/schlenk 候选', () => {
+  const { pmSourceDir } = require('./build-components');
+  const previous = process.env.TEAM_PM_SRC;
+  try {
+    delete process.env.TEAM_PM_SRC;
+    const root = path.resolve(__dirname, '..');
+    const resolved = pmSourceDir(root);
+    assert.ok(fs.existsSync(path.join(resolved, 'bin', 'schlenk.mjs')), '能解析到带 schlenk.mjs 的源');
+    assert.match(resolved.replace(/\\/g, '/'), /schlenk$/i);
+  } finally {
+    if (previous === undefined) delete process.env.TEAM_PM_SRC;
+    else process.env.TEAM_PM_SRC = previous;
+  }
+});
+
+test('T-246 控制面文档指向 Schlenk 而非旧 project-team-pm 路径', () => {
+  const doc = fs.readFileSync(path.join(__dirname, '../docs/control-plane.md'), 'utf8');
+  assert.match(doc, /D:\/01_Projects\/Active\/schlenk/);
+  assert.match(doc, /bin\/schlenk\.mjs/);
+  assert.doesNotMatch(doc, /D:\/01_Projects\/Active\/project-team-pm/);
+  assert.doesNotMatch(doc, /D:\\01_Projects\\Active\\ai-pet/);
 });
 
 test('Gemini with no CLI foreground reports external web instead of falling back to the CLI relay', () => {

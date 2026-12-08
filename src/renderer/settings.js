@@ -343,8 +343,11 @@
     cfg.pmCliPath = e.target.value;
     markDirty();
   });
-  $('#component-packs').addEventListener('click', () => window.pet.send('open-external', 'https://github.com/akane-503/ai-pet/releases'));
-  $('#component-pm').addEventListener('click', () => window.pet.send('open-external', 'https://github.com/akane-503/project-team-pm/releases'));
+  // 产品扩展包仍发在 ai-pet 仓；Schlenk 源码/发行仍用 project-team-pm 仓名（包名已是 schlenk）。
+  const COMPONENT_PACKS_URL = 'https://github.com/akane-503/ai-pet/releases';
+  const SCHLENK_RELEASES_URL = 'https://github.com/akane-503/project-team-pm/releases';
+  $('#component-packs').addEventListener('click', () => window.pet.send('open-external', COMPONENT_PACKS_URL));
+  $('#component-pm').addEventListener('click', () => window.pet.send('open-external', SCHLENK_RELEASES_URL));
   $('#open-agent-map').addEventListener('click', () => window.pet.send('open-agent-map'));
 
   // ---------- 接手技能：只管各工具 skills 目录下的 handoff / takeover ----------

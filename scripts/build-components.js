@@ -17,7 +17,12 @@ const PM_CLI_REQUIRED = Object.freeze(['src/board.mjs', 'bin/team.mjs', 'bin/sch
 
 function pmSourceDir(root) {
   if (process.env.TEAM_PM_SRC) return path.resolve(process.env.TEAM_PM_SRC);
-  const candidates = [path.resolve(root, '..', 'schlenk')];
+  // 同级 schlenk → Active/schlenk（flasks 工作树）→ 本机全局 npm 包。
+  const candidates = [
+    path.resolve(root, '..', 'schlenk'),
+    path.resolve(root, '..', '..', '..', 'Active', 'schlenk'),
+    path.resolve(root, '..', '..', 'Active', 'schlenk'),
+  ];
   if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', 'schlenk'));
   return candidates.find(dir => fs.existsSync(path.join(dir, 'bin', 'schlenk.mjs'))) || candidates[0];
 }
