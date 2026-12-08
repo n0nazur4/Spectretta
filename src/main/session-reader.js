@@ -39,7 +39,7 @@ function parseRef(value) {
   const m = /^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(raw);
   if (m && m[1] !== 'qoder' && !m[3]) throw new Error(`${m[1]}: 会话引用必须带 #会话 id`);
   const kind = m ? m[1] : /\.jsonl\.zstd$/i.test(raw) ? 'dsh' : 'jsonl';
-  let file = m ? m[2] : raw;
+  let file = localPath(m ? m[2] : raw);
   if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax:/qoder: 会话引用');
   let repaired = false;
   if (!fs.existsSync(file)) {
@@ -275,11 +275,143 @@ function readSession(value, { limit = 18, maxBytes = MAX_BYTES } = {}) {
   if (!result.messages.length) throw new Error('指定会话尾部没有可读文本；请扩大指定会话范围或使用普通交接');
   return result;
 }
+function localPath(value) {
+  const input = String(value || '').replace(/^\/{2}(?=wsl(?:\.localhost|\$)[\\/])/i, '\\\\');
+  const normalized = normalizeWorkspace(input);
+  if (process.platform === 'win32') return normalized;
+  const drive = /^([a-z]):[\\/](.*)$/i.exec(normalized);
+  if (drive && process.env.WSL_DISTRO_NAME) return '/mnt/' + drive[1].toLowerCase() + '/' + drive[2].replace(/\\/g, '/');
+  const unc = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)(?:\\(.*))?$/i.exec(normalized);
+  if (unc && unc[1].toLowerCase() === (process.env.WSL_DISTRO_NAME || '').toLowerCase()) return '/' + (unc[2] || '').replace(/\\/g, '/');
+  return normalized;
+}
+
+function within(root, target) {
+  const relative = path.relative(root, target);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+function directory(value) {
+  const local = localPath(value);
+  if (!path.isAbsolute(local)) return '';
+  try {
+    const real = fs.realpathSync(local);
+    return real !== path.parse(real).root && real !== require('node:os').homedir() && fs.statSync(real).isDirectory() ? real : '';
+  } catch (_) { return ''; }
+}
+
+function gitAt(cwd, args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  return require('node:child_process').spawnSync('git', ['-c', 'core.fsmonitor=false', ...args], {
+    cwd, encoding: 'utf8', env: { ...env, GIT_OPTIONAL_LOCKS: '0' },
+    timeout: 1500, maxBuffer: 131072, windowsHide: true
+  });
+}
+
+function worktree(cwd) {
+  const result = gitAt(cwd, ['rev-parse', '--show-toplevel']);
+  if (result.error && result.error.code !== 'ENOENT') throw new Error('Git 工作树查询失败或超出预算');
+  return result.status === 0 ? directory(result.stdout.trim()) : '';
+}
+
+function navigationRoot(session, requested) {
+  const recorded = directory(session.project);
+  const hints = [...new Set(session.workspaceHints.map(hint => directory(hint.workdir)).filter(Boolean))];
+  const explicit = directory(requested);
+  if (requested && !explicit) throw new Error('工作区路径无效或在此环境不可访问');
+  const source = recorded || (hints.length === 1 ? hints[0] : '');
+  const sourceTree = source && worktree(source);
+  const explicitTree = explicit && worktree(explicit);
+  if (source && explicit && (sourceTree || source) !== (explicitTree || explicit)) {
+    throw new Error('指定工作区与来源会话位于不同工作树');
+  }
+  const root = sourceTree || explicitTree || explicit || source;
+  if (!root) throw new Error('无法确定来源工作区，请核对会话元数据后以 --workspace 指定绝对路径');
+  return { root, git: Boolean(sourceTree || explicitTree) };
+}
+
+function safeEntry(root, relative) {
+  try {
+    const candidate = path.resolve(root, relative);
+    if (!within(root, candidate)) return null;
+    const real = fs.realpathSync(candidate);
+    if (path.relative(candidate, real) || !within(root, real)) return null;
+    return { real, stat: fs.statSync(real) };
+  } catch (_) { return null; }
+}
+
+const NAV_MAX_FILES = 160;
+const NAV_MAX_BYTES = 1024 * 1024;
+const NAV_FILE_BYTES = 32 * 1024;
+const NAV_MAX_RESULTS = 30;
+
+function navigate(session, { workspace, scope, find = '' }) {
+  const { root, git } = navigationRoot(session, workspace);
+  if (!scope || path.isAbsolute(scope) || path.win32.isAbsolute(scope) ||
+      /[\x00-\x1f:]/.test(scope) || scope.split(/[\\/]/).some(part => ['.', '..', '.git'].includes(part.toLowerCase()))) {
+    throw new Error('请通过 --scope 指定工作树内的相对文件或子目录');
+  }
+  if (find.length > 160 || /[\x00-\x1f]/.test(find)) throw new Error('--find 需要一行不超过 160 字的文字或符号');
+  const selected = safeEntry(root, scope);
+  if (!selected || (!selected.stat.isFile() && !selected.stat.isDirectory())) throw new Error('范围不存在，或通过符号链接/联接指向其它位置');
+  const selectedTree = worktree(selected.stat.isDirectory() ? selected.real : path.dirname(selected.real));
+  if (selectedTree && selectedTree !== root) throw new Error('范围属于另一个工作树');
+  const relative = path.relative(root, selected.real).split(path.sep).join('/');
+  const results = [];
+  let scanned = 0, bytes = 0, limited = false;
+  function inspect(name) {
+    if (scanned >= NAV_MAX_FILES || bytes >= NAV_MAX_BYTES || results.length >= NAV_MAX_RESULTS) {
+      limited = true;
+      return false;
+    }
+    scanned++;
+    const entry = safeEntry(root, name);
+    if (!entry?.stat.isFile()) return true;
+    if (!find) { results.push({ path: name }); return true; }
+    const length = Math.min(NAV_FILE_BYTES, NAV_MAX_BYTES - bytes, entry.stat.size);
+    if (length < entry.stat.size) limited = true;
+    const fd = fs.openSync(entry.real, 'r');
+    const buffer = Buffer.alloc(length);
+    try {
+      bytes += fs.readSync(fd, buffer, 0, length, 0);
+    } finally { fs.closeSync(fd); }
+    if (buffer.includes(0)) return true;
+    const lines = buffer.toString('utf8').split(/\r?\n/);
+    if (length < entry.stat.size) lines.pop();
+    for (const [index, line] of lines.entries()) {
+      if (!line.includes(find)) continue;
+      if (results.length >= NAV_MAX_RESULTS) { limited = true; break; }
+      const start = Math.max(0, line.indexOf(find) - 50);
+      results.push({ path: name, line: index + 1, text: line.slice(start, start + 240) });
+    }
+    return true;
+  }
+  if (selected.stat.isFile()) inspect(relative);
+  else if (git) {
+    const listed = gitAt(root, ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', relative]);
+    if (listed.status !== 0 || listed.error) throw new Error('Git 文件列表超限或无法读取，请缩小 --scope');
+    for (const name of new Set(listed.stdout.split('\0').filter(Boolean))) {
+      if (!inspect(name)) break;
+    }
+  } else {
+    // 非 Git 项目只接受明确文件，避免把忽略规则未知的目录展开。
+    throw new Error('Git 不可用或工作区不是 Git 项目，请将 --scope 缩小为明确文件');
+  }
+  return { root, git, scope: relative, results, scanned, limited };
+}
+
 if (require.main === module) {
   try {
-    const args = process.argv.slice(2), i = args.indexOf('--from');
-    if (i < 0 || !args[i + 1]) throw new Error('用法：node session-reader.js --from <会话引用>');
-    console.log(JSON.stringify(readSession(args[i + 1]), null, 2));
+    const { values } = require('node:util').parseArgs({
+      options: {
+        from: { type: 'string' }, workspace: { type: 'string' }, scope: { type: 'string' },
+        find: { type: 'string' }, limit: { type: 'string' }, bytes: { type: 'string' }
+      }
+    });
+    if (!values.from) throw new Error('用法：node session-reader.js --from <会话引用> [--scope <相对路径> [--find <文字>]]');
+    if (values.scope === '' || (values.scope === undefined && (values.find !== undefined || values.workspace !== undefined))) throw new Error('--find 和 --workspace 需要同时指定 --scope');
+    const session = readSession(values.from, { limit: values.limit, maxBytes: values.bytes });
+    console.log(JSON.stringify(values.scope ? navigate(session, values) : session, null, 2));
   } catch (e) { console.error(e.message); process.exitCode = 1; }
 }
-module.exports = { parseRef, readSession, normalizeWorkspace, referenceKey };
+module.exports = { parseRef, readSession, normalizeWorkspace, referenceKey, navigate };

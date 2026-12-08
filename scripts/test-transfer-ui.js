@@ -1196,3 +1196,8 @@ test('T-149 来源不可读时「选择会话」与「更换」一样禁用，�
   assert.equal(h.el('#pick-session').hidden, false, '按钮留在原位，用户知道入口存在');
 });
 
+
+test('直接接手展示本地会话和代码导航，显式文档仍在折叠入口', () => {
+  assert.match(transferHtml, /id="start-direct"[^>]*>直接接手<span>读取本机会话，按需定位代码<\/span>/);
+  assert.match(transferHtml, /<details id="more">.*<button id="start-file"/);
+});
