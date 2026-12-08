@@ -11,8 +11,8 @@
   const detail = document.getElementById('handoff-detail');
   const target = document.getElementById('handoff-target');
   const puff = document.getElementById('puff-text');
-  const normalShape = bubble.querySelector('.bshape');
-  const handoffShape = bubble.querySelector('.handoff-shape');
+  const normalShape = bubble.querySelector('#bubble-normal');
+  const handoffShape = bubble.querySelector('#bubble-handoff');
   const textLines = [amount, label, hint];
   const handoffLines = [detail, heading, target];
   const fontScales = [0.95, 0.89, 0.83, 0.77, 0.71, 0.65, 0.6];

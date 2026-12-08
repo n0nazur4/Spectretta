@@ -147,7 +147,7 @@ function createHarness() {
   const handoff = el('div', { base: { left: '454px', top: '259px', width: '600px', height: '120px' } });
   const progress = el('div', { rect: { left: 200, top: 300, right: 400, bottom: 310, width: 200, height: 10 } });
 
-  const bubble = el('div', { classes: ['open'], available: 1026, qs: { '.bshape': shape, '.handoff-shape': shape } });
+  const bubble = el('div', { classes: ['open'], available: 1026, qs: { '#bubble-normal': shape, '#bubble-handoff': shape } });
   const root = el('div');
 
   const byId = {
@@ -564,6 +564,17 @@ test('T-091: no bare white/black color keyword survives in the pet stylesheets',
   const bare = /(?:^|[^-\w])(?:white|black)(?![\w-])/;
   assert.doesNotMatch(petCss, bare, 'pet.css still uses a bare white/black color keyword');
   assert.doesNotMatch(bubbleCss, bare, 'pet-bubble.css still uses a bare white/black color keyword');
+});
+
+test('hover uses the active bubble outline as its shadow source', () => {
+  const halo = html.match(/<svg class="halo"[^>]*>([\s\S]*?)<\/svg>/)[1];
+  assert.doesNotMatch(halo, /<path\b|<ellipse\b/);
+  for (const kind of ['normal', 'handoff']) {
+    assert.ok(halo.includes('class="halo-' + kind + '" href="#bubble-' + kind + '"'));
+    assert.ok(html.includes('id="bubble-' + kind + '"'));
+  }
+  assert.match(petCss, /\.bubble \.halo-handoff, \.bubble\.handoff \.halo-normal \{ display: none;/);
+  assert.match(petCss, /\.bubble\.handoff \.halo-handoff \{ display: inline;/);
 });
 
 test('T-091: no transition targets the filter property anywhere in pet.css', () => {
