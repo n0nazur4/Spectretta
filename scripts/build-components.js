@@ -139,11 +139,17 @@ function verifyPackagedUpdater(resources) {
   }
 }
 
-// npm list reports incomplete dependency paths when node_modules is a junction.
-// Give electron-builder a physical production tree with the lockfile's layout.
+// npm list / electron-builder 在 junction 布局下会丢传递依赖路径：
+// 既可能是整个 node_modules 软链，也可能是工作树里每个包各自的 junction。
+// 此时给 electron-builder 一份按 lockfile 落盘的物理生产树。
 function stageLinkedApp(root, workspace, config) {
   const modules = path.join(root, 'node_modules');
-  if (!fs.lstatSync(modules).isSymbolicLink()) return;
+  let linked = false;
+  try { linked = fs.lstatSync(modules).isSymbolicLink(); } catch (_) { linked = false; }
+  if (!linked) {
+    try { linked = fs.lstatSync(path.join(modules, 'electron-updater')).isSymbolicLink(); } catch (_) { linked = false; }
+  }
+  if (!linked) return;
   const app = path.join(workspace, 'app');
   fs.mkdirSync(app);
   for (const folder of ['src', 'assets']) {
@@ -160,8 +166,10 @@ function stageLinkedApp(root, workspace, config) {
     if (metadata.optional && !fs.existsSync(source)) continue;
     const installed = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
     if (installed.version !== metadata.version) throw new Error('Installed version differs from lockfile for ' + name);
-    fs.cpSync(source, path.join(app, name), { recursive: true,
-      filter: file => file === source || path.basename(file) !== 'node_modules' });
+    // 包级 junction 必须解引用，否则 dest 仍指向 Active，嵌套 lock 条目会 src=dest。
+    const real = fs.realpathSync(source);
+    fs.cpSync(real, path.join(app, name), { recursive: true,
+      filter: file => file === real || path.basename(file) !== 'node_modules' });
   }
   config.directories = { ...config.directories, app };
 }
