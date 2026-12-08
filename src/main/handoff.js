@@ -158,4 +158,4 @@ function placeInWorkspace(file, root) {
   }
   throw new Error('交接文件重名过多，请选择其他项目目录');
 }
-module.exports = { LATEST, BUILTIN_TAKEOVER, writePrompt, takeoverPrompt, routerTakeoverPrompt, shortPath, goalOf, latest, toWslPath, workspaceOf, placeInWorkspace };
+module.exports = { LATEST, writePrompt, takeoverPrompt, routerTakeoverPrompt, shortPath, goalOf, latest, toWslPath, workspaceOf, placeInWorkspace };
