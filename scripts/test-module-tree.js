@@ -592,7 +592,8 @@ test('legacy acknowledgement with explicit matching project and task revision st
 });
 
 test('tray distinguishes confirmation and blocked counts', () => {
-  assert.equal(trayPulse({ counts: { confirm: 0, blocked: 2 } }).tooltip, 'AI 桌宠 · 2 项卡住');
+  assert.equal(trayPulse({ counts: { confirm: 0, blocked: 0 } }).tooltip, 'Spectretta');
+  assert.equal(trayPulse({ counts: { confirm: 0, blocked: 2 } }).tooltip, 'Spectretta · 2 项卡住');
   assert.equal(trayPulse({ counts: { confirm: 2, blocked: 3 } }).label, '2 项等你确认 · 3 项卡住');
 });
 
