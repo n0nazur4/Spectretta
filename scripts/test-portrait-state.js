@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 const portraitState = require('../src/shared/portrait-state');
 const { characterForModel, prettyModel } = require('../src/main/cursor-model');
-const { errorKind } = require('../src/shared/usage');
+const { errorKind, walletIdentity, quotaWindows, windowUnavailable } = require('../src/shared/usage');
 const { providerTool } = require('../src/main/quota-route');
 
 const root = path.join(__dirname, '..');
@@ -139,6 +139,7 @@ test('network retry is scheduled across a busy refresh and clears on auth failur
   const ctx = mainContext({
     ...clock,
     quotaRouteRevision: 0, quotaProviderRevisions: new Map(),
+    walletIdentity, quotaWindows, windowUnavailable,
     enabledProviders: () => [zhipu], syncQuotaRoutes() {},
     pruneDisabledProviderState: () => new Set([zhipu.id]),
     providers: { fetchSnapshot: async () => response },
@@ -153,7 +154,8 @@ test('network retry is scheduled across a busy refresh and clears on auth failur
       if (error === 'refresh error') throw details[0];
     },
   });
-  evaluateBlock(main, 'async function refreshAll(', 'function scheduleRefresh(', ctx);
+  evaluateBlock(main, 'const IDLE_HIDE_MS =', 'function enabledProviderIdentity(', ctx);
+  evaluateBlock(main, 'function observeWallets(', 'function scheduleRefresh(', ctx);
   const refresh = () => vm.runInContext('refreshAll()', ctx);
   const first = refresh();
   await new Promise(setImmediate);
@@ -531,6 +533,7 @@ test('approved standalone portraits can be selected from the character menu with
   const saved = [];
   const context = vm.createContext({
     ASSETS: path.join(root, 'assets'), fs, path,
+    AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
     config: { data: { appearance }, saveSoon: () => saved.push(appearance.character) },
     state: { data: { notifications: [] } },
     foreground: {}, recent: {}, lastActivity: {},
