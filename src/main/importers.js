@@ -258,22 +258,50 @@ function collect(cfg, opts = {}) {
   }
   const configuredUsage = (scanned.relays || []).filter((r) => r.adapter === ccUsage.ADAPTER
     && ccUsage.validEndpoint(r.baseUrl, r.usageUrl)).sort((a, b) => Number(!!b.usageCurrency) - Number(!!a.usageCurrency));
-  const usageAccountIds = new Set();
+  const usageAccounts = new Map();
   for (const seed of configuredUsage) {
     const id = planId('key', ccUsage.ADAPTER, new URL(seed.usageUrl).href, seed.apiKey);
-    if (usedIds.has(id)) continue;
+    if (usageAccounts.has(id)) continue;
     const match = configuredUsageMatch(providers, seed);
     const stableId = 'ccswitch-' + id;
-    const target = match ? match.id : stableId;
     if (!match && (removed(stableId) || off.has(stableId))) continue;
     // Preserve an existing route URL when adding a query to that same account.
     const baseUrl = match?.baseUrl || seed.baseUrl;
+    const host = new URL(baseUrl).hostname;
+    const label = '中转站余额 · ' + host;
+    usageAccounts.set(id, { seed, match, stableId, baseUrl, label });
+  }
+
+  const usageAccountIds = new Set();
+  const usedNames = new Set(providers.map((provider) => provider?.name).filter(Boolean));
+  const accountsByLabel = new Map();
+  for (const { label } of usageAccounts.values()) accountsByLabel.set(label, (accountsByLabel.get(label) || 0) + 1);
+  // Sort by opaque plan ID so a changed SQLite row order cannot change numbering.
+  for (const [id, { seed, match, stableId, baseUrl, label }] of [...usageAccounts].sort(([a], [b]) => a.localeCompare(b))) {
+    const target = match ? match.id : stableId;
     const apply = { type: 'custom', adapter: ccUsage.ADAPTER, baseUrl, apiKey: seed.apiKey, usageUrl: seed.usageUrl, usageCurrency: seed.usageCurrency || null };
+    const several = accountsByLabel.get(label) > 1;
+    const generated = match?.id === stableId && (match.name === label || match.name === match.usageDefaultName);
+    let name = match?.name || label;
+    if (!match || generated) {
+      if (several && name === label) {
+        let number = 1;
+        while (usedNames.has(label + '（' + number + '）')) number += 1;
+        name = label + '（' + number + '）';
+        usedNames.add(name);
+      } else if (!several) {
+        name = label;
+      }
+      if (!match || name !== match.name) {
+        apply.name = name;
+        apply.usageDefaultName = name;
+      }
+    }
+    const unchanged = match && Object.entries(apply).every(([key, value]) => match[key] === value);
     const state = match && (!match.enabled || off.has(match.id)) ? 'off'
-      : (match && match.adapter === apply.adapter && match.usageUrl === apply.usageUrl && match.usageCurrency === apply.usageCurrency ? 'imported' : 'importable');
+      : (unchanged ? 'imported' : 'importable');
     usageAccountIds.add(target);
-    push({ id, kind: 'key', type: 'custom', name: '中转站余额 · ' + new URL(baseUrl).hostname,
-      source: 'CC Switch', state, providerId: target, note: stateNote(state) }, apply);
+    push({ id, kind: 'key', type: 'custom', name, source: 'CC Switch', state, providerId: target, note: stateNote(state) }, apply);
   }
 
   for (const r of scanned.relays || []) {

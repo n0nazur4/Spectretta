@@ -145,3 +145,30 @@ test('balance currency uses response unit or a reviewed explicit fallback, and u
   assert.deepEqual(relay.parse({ remaining: 1 }, 'CNY'), { balance: 1, currency: 'CNY' });
   assert.deepEqual(relay.parse({ remaining: 1, unit: 'USD' }, 'CNY'), { balance: 1, currency: 'USD' });
 });
+
+test('same-station query accounts get stable display numbers while preserving chosen names', () => {
+  const relays = [ccUsage.parseRow(row()), ccUsage.parseRow(row({ key: 'another-fixture-key' }))];
+  const config = { providers: [] };
+  assert.equal(imports.importConfiguredUsage(config, { relays }).added.length, 2);
+  const initialNames = config.providers.map((p) => p.name);
+  assert.equal(new Set(initialNames).size, 2);
+  assert.ok(initialNames.every((name) => /（[12]）$/.test(name)));
+  assert.ok(initialNames.every((name) => !/fixture/.test(name)));
+  relays.reverse();
+  assert.deepEqual(imports.importConfiguredUsage(config, { relays }), { added: [], updated: [], skipped: [] });
+  assert.deepEqual(config.providers.map((p) => p.name), initialNames);
+
+  const renamed = config.providers[0];
+  renamed.name = '自定义名称';
+  const previouslyGenerated = config.providers[1];
+  previouslyGenerated.name = '中转站余额 · relay.example.invalid';
+  delete previouslyGenerated.usageDefaultName;
+  assert.deepEqual(imports.importConfiguredUsage(config, { relays }).updated, [previouslyGenerated.id]);
+  assert.equal(renamed.name, '自定义名称');
+  assert.match(previouslyGenerated.name, /（[12]）$/);
+  assert.deepEqual(imports.importConfiguredUsage(config, { relays }), { added: [], updated: [], skipped: [] });
+
+  const single = { providers: [] };
+  imports.importConfiguredUsage(single, { relays: [relays[0]] });
+  assert.equal(single.providers[0].name, '中转站余额 · relay.example.invalid');
+});
