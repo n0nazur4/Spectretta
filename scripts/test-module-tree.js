@@ -177,7 +177,7 @@ test('teamboard turns workers and hosts into human progress', () => {
   });
   assert.equal(board.goal, '做出桌宠');
   assert.deepEqual(board.progress, {
-    done: 1, total: 3, remaining: 2, activeWorkers: 1, estimatedMinutes: 30, percent: 33,
+    done: 1, total: 3, remaining: 2, activeWorkers: 1, awaitingReview: 0, percent: 33,
   });
   assert.equal(board.workers.length, 1);
   assert.equal(board.workers[0].title, '协作进度看板');
@@ -215,7 +215,7 @@ test('teamboard never borrows a host role for Cursor when the model is unknown',
   assert.equal(unknown.workers[0].character, '', '模型未知时工作票不借用 Grok 角色');
   assert.deepEqual(unknown.workers[0].history.map((item) => item.character), ['']);
   assert.equal(unknown.hosts[0].character, '');
-  assert.equal(unknown.hosts[0].model, '未知');
+  assert.equal(unknown.hosts[0].model, '');
   assert.equal(unknown.hosts[0].stateLabel, '额度用尽', '模型未知不影响 Cursor 订阅额度');
   const claudeInfo = { ok: true, auto: false, model: 'claude-opus-4-7', label: 'Claude Opus 4.7', character: 'claude' };
   const known = buildTeamboard(status, { cursorInfo: claudeInfo });
@@ -245,7 +245,8 @@ test('teamboard truncates long copy and handles empty data', () => {
   assert.deepEqual(empty.workers, []);
   assert.deepEqual(empty.hosts, []);
   assert.equal(empty.progress.total, 0);
-  assert.equal(empty.progress.estimatedMinutes, null);
+  assert.equal(empty.progress.awaitingReview, 0);
+  assert.equal('estimatedMinutes' in empty.progress, false);
 });
 
 /* ---------- 团队驾驶舱数据层（m-team-radar） ---------- */
@@ -885,9 +886,9 @@ function t072View(progress) {
   return {
     teamboard: {
       goal: '做出桌宠',
-      progress: { done: 1, total: 3, remaining: 2, activeWorkers: 1, estimatedMinutes: 30, percent: 33 },
+      progress: { done: 1, total: 3, remaining: 2, activeWorkers: 1, awaitingReview: 0, percent: 33 },
       workers: [{
-        title: '协作进度看板', stage: 'in-progress', stageLabel: '进行中', stageClass: 'doing',
+        title: '协作进度看板', working: true, stage: 'in-progress', stageLabel: '进行中', stageClass: 'doing',
         host: 'zcode', hostLabel: 'Zcode', character: 'zcode',
         history: [{ host: 'codex', character: 'codex', label: 'Codex' }, { host: 'zcode', character: 'zcode', label: 'Zcode' }],
         rerouted: true, progress, gap: '',
@@ -1022,7 +1023,7 @@ test('T-072 头像按显示尺寸走分档，未接分档解析器时回退原�
     teamboard: {
       goal: 'g', progress: { done: 0, total: 0 },
       workers: [{
-        title: 't', stage: 'in-progress', stageLabel: '进行中', stageClass: 'doing', character,
+        title: 't', working: true, stage: 'in-progress', stageLabel: '进行中', stageClass: 'doing', character,
         hostLabel: 'h', history: [], rerouted: false, progress: 'p', gap: '',
         heartbeat: { tone: 'active', text: 'a' }, run: null,
       }],
@@ -1632,7 +1633,7 @@ test('Schlenk v0.4 面板对接：置顶审批屏障卡、防冲刷缓冲计数�
 
   assert.ok(board.barrier && board.barrier.active, '置顶审批屏障激活');
   assert.equal(board.barrier.bufferedCount, 3);
-  assert.match(board.barrier.headline, /已静默缓冲 3 条子 Agent 回调/);
+  assert.equal(board.barrier.headline, '有 1 项等你确认');
   assert.equal(board.barrier.items[0].kindLabel, '过线决策待批');
   assert.equal(board.workers[0].character, 'gemini', 'Antigravity 映射 Gemini 角色立绘');
   assert.equal(board.workers[0].heartbeat.text, '活跃 · 正在跑命令');
@@ -1642,7 +1643,7 @@ test('Schlenk v0.4 面板对接：置顶审批屏障卡、防冲刷缓冲计数�
   assert.ok(!serialized.includes('T-008') && !serialized.includes('D-002'), '面板数据严禁泄漏内部工单/决策 ID');
 
   // 验证 DOM 置顶渲染与增量同步（不变时 skipped，解除屏障时 patched 移除 .tb-barrier）
-  const viewWithBarrier = { name: 'Demo', goal: board.goal, moduleTree: { title: board.goal, total: 1, completed: 0, children: [] }, teamboard: board };
+  const viewWithBarrier = { root: 'D:/demo', name: 'Demo', goal: board.goal, moduleTree: { title: board.goal, total: 1, completed: 0, children: [] }, teamboard: board };
   const viewCleared = {
     ...viewWithBarrier,
     teamboard: buildTeamboard({
@@ -1657,9 +1658,37 @@ test('Schlenk v0.4 面板对接：置顶审批屏障卡、防冲刷缓冲计数�
   const barrierNode = t072Find(harness.host, (node) => t072HasClass(node, 'tb-barrier'));
   assert.ok(barrierNode, '首屏渲染置顶 .tb-barrier 区域');
   const badgeNode = t072Find(barrierNode, (node) => t072HasClass(node, 'tb-barrier-badge'));
-  assert.equal(badgeNode.textContent, '防冲刷缓冲 3');
+  assert.equal(badgeNode.textContent, '后台更新 3 条');
+  const adminButton = t072Find(barrierNode, node => node.textContent === '打开管理员会话' && node.tagName === 'BUTTON');
+  assert.ok(adminButton);
+  assert.equal(adminButton.getAttribute('data-k'), 'manager:D:/demo');
+  let openRequest;
+  harness.context.pet.invoke = async (channel, target) => { openRequest = { channel, ...target }; };
+  adminButton.listeners.click[0]({ stopPropagation() {} });
+  assert.deepEqual(openRequest, { channel: 'module-tree:open', kind: 'manager', target: 'D:/demo' });
 
   assert.equal(harness.context.syncTeamBoard(harness.host, viewWithBarrier, harness.document), 'skipped', '数据未变零重绘');
   assert.equal(harness.context.syncTeamBoard(harness.host, viewCleared, harness.document), 'patched', '审批解除原地增量移除屏障');
   assert.equal(Boolean(t072Find(harness.host, (node) => t072HasClass(node, 'tb-barrier'))), false, '屏障解除后卡片消失');
+});
+
+test('看板按在执行的运行计数，缺少额度数据时不会生成百分比', () => {
+  const board = buildTeamboard({
+    workers: [
+      { title: '已停', stage: 'in-progress', run: { running: false } },
+      { title: '待确认', stage: 'review', run: { running: true } },
+      { title: '运行中', stage: 'working', run: { running: true } },
+    ],
+    hosts: [
+      { host: 'codex', state: 'low', headroom: 0.01 },
+      { host: 'claude', state: 'unknown', headroom: 0.5 },
+      { host: 'zcode', state: 'low' },
+    ],
+  });
+  assert.deepEqual(board.workers.filter(w => w.working).map(w => w.title), ['运行中']);
+  assert.equal(board.progress.activeWorkers, 1);
+  assert.equal(board.progress.awaitingReview, 1);
+  assert.equal(board.hosts[0].state, 'exhausted');
+  assert.equal(board.hosts[1].percent, null);
+  assert.equal(board.hosts[2].percent, null);
 });

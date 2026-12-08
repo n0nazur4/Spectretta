@@ -44,17 +44,20 @@
     const tool=data.tools.find(t=>t.index===flow.target), session=flow.session;
     $('#heading').textContent=flow.view==='sources'?'选择来源工具':flow.view==='sessions'?'选择来源会话':flow.view==='modes'?`${tool?.label||'目标工具'} · 接手方式`:'转接工具';
     // 只在「看起来不能用」的时候解释一句：没读来源 / 没有别的工具可选
-    const intro=!data.readable?'没识别到可读的来源工具：先打开来源工具、切到要转接的对话，再打开这个菜单。'
-      :!data.tools.length?'没有可转接的其他工具：来源工具不会出现在这里，可在设置 → 打开工具里加一个入口。':'';
+    const canSwitch = (data.sources || []).some(s => !s.current);
+    const intro=!data.readable?(canSwitch ? '选择来源工具后继续。' : '尚未找到来源会话。请先打开要转接的对话。')
+      :!data.tools.length?'可在设置的「启动方式」添加目标工具。':'';
     $('#intro').textContent=intro;$('#intro').hidden=!intro;
     $('#source-name').textContent=session?.name||workspaceInfo?.name||data.autoName||data.sourceLabel||'尚未识别来源工具';
-    $('#source-project').textContent=session?.project||data.sourceLabel||'请先使用来源工具，再打开转接窗口';
+    $('#source-project').textContent=session?.project||data.sourceLabel||'';
     $('.source').title=[session?.name||data.autoName||'',session?.project||data.sourceLabel||''].filter(Boolean).join('\n');
-    $('#change-source').disabled=!data.readable;
+    $('#change-source').disabled=!canSwitch;
+    $('#change-source').hidden=!canSwitch;
     // 首页来源区给一条直达会话列表的路：「更换」只到来源工具页，再点一次才能挑会话，入口太绕
-    $('#pick-session').hidden=flow.view!=='targets';
+    $('#pick-session').hidden=flow.view!=='targets'||!data.readable;
     $('#pick-session').disabled=!data.readable;
     const project=workspaceInfo?.project||'';
+    $('#workspace').hidden=!data.readable;
     $('#workspace').textContent='工作区：'+(project?project.replace(/[\\/]+$/,'').split(/[\\/]/).pop():probing?'自动定位中…':'由接手 AI 自动定位');
     $('#workspace').title=project||'无需手动选目录；接手 AI 会先从来源记录定位项目，再开始工作';
     const targetScroll=$('#target-list').scrollTop,sessionScroll=$('#session-list').scrollTop;
@@ -76,19 +79,21 @@
     for(const row of sessionList.rows)row.button.classList.toggle('selected',!!session&&session.file===row.button.dataset.session);
     // 来源页复用 .choices/.choice，当前来源标 selected；没有可选项时给与首页一致的提示
     syncList(sourceList,$('#source-list'),listHtml.sources(data),data.sources||[],s=>s.label.toLowerCase());
-    showRows(sourceList,()=>true,(data.sources||[]).length?'':'没有可读的来源工具：先打开来源工具，再打开这个菜单。');
+    showRows(sourceList,()=>true,(data.sources||[]).length?'':'尚未找到可读取的来源会话。');
     for(const row of sourceList.rows)row.button.classList.toggle('selected',!!row.item&&!!row.item.current);
     $('#target-list').scrollTop=targetScroll;$('#session-list').scrollTop=sessionScroll;
     $('#start-direct').disabled=busy||probing||!data.readable;
     $('#start-summary').disabled=busy||probing||!data.canSummarize;
-    $('#summary-reason').textContent=data.canSummarize?'':data.readable?'未配置 DeepSeek Key，可在设置中配置。':'当前来源没有可用的本地会话读取器。';
+    $('#summary-option').hidden=!data.canSummarize;
+    $('#start-direct').hidden=!data.readable;
+    $('#more').hidden=!data.canSummarize && !data.hasFile;
     // DS 总结会把会话材料发给 DeepSeek API：先把按钮本身变成确认态，说清发什么、去哪里
     $('#start-summary-label').textContent=summaryArmed?'确认：把会话材料发给 DeepSeek API':'DS 总结后接手';
     $('#start-summary-hint').textContent=summaryArmed?'再点一次确认；点「直接接手」或返回即可取消':'使用 API，会发送会话材料';
     $('#start-file').hidden=!data.hasFile;
     // 用哪个交接文件要说出来：latest.txt 里最后一条可能来自别的项目
     $('#start-file').textContent=data.hasFile?`接手已有交接文件${data.fileDir?`（${data.fileDir}）`:''}`:'';
-    $('#start-file').title=data.file?`用的是最近一次交接：${data.file}`:'';;
+    $('#start-file').title=data.file?`用的是最近一次交接：${data.file}`:'';
     applyColors(data.colors);
     requestSize();
   }
@@ -100,8 +105,8 @@
   }
   // 决定菜单高度的全部输入：视图、可见行数、各段文案长度与折叠态、窗口高度。
   // 这组值没变 ⇒ 高度不会变 ⇒ 不排 rAF、不读布局（scrollHeight/clientHeight 会强制同步布局）。
-  const SIZE_TEXT=['#intro','#source-name','#source-project','#workspace','#status','#summary-reason','#start-file','#start-summary-label','#start-summary-hint'];
-  const SIZE_FLAGS=['#intro','#back','#targets','#sessions','#modes','#model-row','#start-file','#pick-session'];
+  const SIZE_TEXT=['#intro','#source-name','#source-project','#workspace','#status','#start-file','#start-summary-label','#start-summary-hint'];
+  const SIZE_FLAGS=['#intro','#back','#targets','#sessions','#modes','#model-row','#start-file','#pick-session','#more','#summary-option','#start-direct','#change-source','#workspace'];
   function currentSizeKey(){
     let key=flow.view+'|'+(targetList.shown??-1)+'|'+(sessionList.shown??-1)+'|'+$('#more').open+'|'+innerHeight;
     for(const sel of SIZE_TEXT)key+='|'+$(sel).textContent.length;
@@ -150,7 +155,7 @@
   // 计数在一轮结束时归零，所以第二轮（用户点「更换」重新读来源会话）拿回完整的 60 次预算。
   async function load(sequence){
     if(sequence!==loadSequence)return;
-    try {data=await window.pet.invoke('transfer:data');if(sequence!==loadSequence)return;render();if(!workspaceInfo&&!probing)locateWorkspace();if(data.loading&&polls++<60)setTimeout(()=>load(sequence),700);else polls=0;}
+    try {const next=await window.pet.invoke('transfer:data');if(sequence!==loadSequence)return;data=next;render();if(!workspaceInfo&&!probing)locateWorkspace();if(data.loading&&polls++<60)setTimeout(()=>load(sequence),700);else polls=0;}
     catch(e){if(sequence===loadSequence)setStatus('读取失败：'+e.message,'error');}
   }
   function reload(){const sequence=++loadSequence;polls=0;return load(sequence);}

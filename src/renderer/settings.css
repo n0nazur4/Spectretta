@@ -65,6 +65,7 @@ button.danger:hover { background: var(--panel-danger-soft); border-color: color-
 .prov .head .name { font-weight: 800; font-size: 15px; flex: 1; border-color: transparent; background: transparent; padding: 0 6px; }
 .prov .head .name:hover { border-color: var(--border); }
 .prov .head .type { color: var(--muted); font-size: var(--font-size-xs); background: var(--color-soft); border-radius: var(--radius-pill); padding: 2px 10px; }
+.prov-status:empty { display: none; }
 .prov-status { margin: 0 0 12px 26px; font-variant-numeric: tabular-nums; }
 .prov .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 24px; }
 .prov .fields label { display: flex; align-items: center; gap: 10px; min-width: 0; }
