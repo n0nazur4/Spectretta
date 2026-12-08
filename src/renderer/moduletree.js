@@ -66,10 +66,13 @@
 
   async function openTarget(kind, target) {
     if (!target) return;
-    setStatus(kind === 'log' ? '正在打开日志…' : '正在打开工作树…');
+    const label = { manager: '验收入口', log: '日志', dir: '工作树目录' }[kind];
+    if (!label) return;
+    setStatus('正在打开' + label + '…');
     try {
-      await window.pet.invoke('module-tree:open', { kind, target });
-      setStatus(kind === 'log' ? '已打开日志。' : '已打开工作树目录。');
+      const opened = await window.pet.invoke('module-tree:open', { kind, target });
+      if (!opened) { setStatus('未能打开' + label + '。', true); return; }
+      setStatus('已打开' + label + '。');
     } catch (error) {
       setStatus('打不开：' + (error && error.message ? error.message : error), true);
     }

@@ -295,7 +295,7 @@ test('detached mode keeps a single scroll container and no clipped key text', ()
 const NOW = Date.parse('2026-12-01T10:00:00.000Z');
 const railItem = (over = {}) => ({
   source: 'pm', id: 'T-001', title: '角色值守条', host: 'codex', character: 'codex',
-  lane: 'working', needsHuman: false, worktree: 'D:/worktrees/w-codex',
+  lane: 'working', run: { running: true, idleSec: 60 }, needsHuman: false, worktree: 'D:/worktrees/w-codex',
   lastActivityAt: new Date(NOW - 60000).toISOString(), head: 'abc1234', badges: [],
   ...over,
 });
@@ -370,7 +370,7 @@ test('char rail window floats, follows the pet and never steals focus', () => {
   assert.match(mainSource, /log\('charrail shown:', reason \|\| 'visible'\)/);
   assert.match(mainSource, /log\('charrail hidden:', reason \|\| 'not showable'\)/);
   assert.match(mainSource, /console-message'[\s\S]*?\[charrail\]/);
-  assert.match(mainSource, /render-process-gone'[\s\S]*?log\('charrail renderer gone'/);
+  assert.match(mainSource, /on\('render-process-gone', [^\n]+recover\(details.reason\)/);
   assert.match(mainSource, /const pet = petRect\(\);/);
 });
 
@@ -380,7 +380,7 @@ test('charrail preload bridge is unconditional and the renderer never waits on r
   assert.match(preloadSource, /\['data', 'shown', 'closing', 'active'\]\.includes\(ch\) \? charRailOn\('charrail:' \+ ch, fn\)/);
   assert.match(charRailJs, /charrail bridge missing/);
   assert.doesNotMatch(charRailJs, /requestAnimationFrame\(/);
-  assert.match(charRailJs, /function resizeNow\(\)/);
+  assert.match(charRailJs, /function resizeNow\(geo\)/);
   assert.match(charRailJs, /api\.ready\(\);[\s\S]*?render\(\);/);
 });
 
@@ -421,19 +421,15 @@ test('char rail renders the four ring states and keeps quota unknown when missin
   const model = charrail.buildRail({ radar, rates: { codex: { kind: 'window', perHour: 2.1 } }, now: NOW, activeHosts: ['cursor'] });
   const byHost = Object.fromEntries(model.entries.map((entry) => [entry.host, entry]));
   assert.equal(byHost.codex.state, 'working');
-  assert.equal(byHost.codex.stateLabel, '在做');
+  assert.equal(byHost.codex.stateLabel, '执行中');
   assert.equal(byHost.codex.quota.rateLabel, '↓2.1%/h');
-  assert.equal(byHost.claude.state, 'blocked');
-  assert.equal(byHost.claude.reason, '等你答复');
-  assert.equal(byHost.zcode.state, 'confirm');
-  assert.equal(byHost.zcode.confirmCount, 1);
-  assert.equal(byHost.zcode.pendingCount, 1);
-  assert.equal(byHost.zcode.quota.free, true);
-  assert.equal(byHost.cursor.state, 'idle');
-  assert.equal(byHost.cursor.quota.percent, null, '没有额度数据就不能编一个数字');
-  assert.equal(byHost.cursor.quota.state, 'unknown');
-  // 排序：在做 > 卡住 > 待验收 > 有额度的空闲 > 其他
-  assert.deepEqual(model.entries.slice(0, 4).map((entry) => entry.host), ['codex', 'claude', 'zcode', 'cursor']);
+  assert.deepEqual(model.entries.map(entry => entry.host), ['codex']);
+  assert.equal(model.totals.blocked, 1);
+  assert.equal(model.totals.confirm, 1);
+  const running = charrail.buildRail({ radar, now: NOW, runningHosts: ['cursor', 'claude', 'zcode'] });
+  const quotas = Object.fromEntries(running.entries.map(entry => [entry.host, entry.quota]));
+  assert.deepEqual([quotas.claude.state, quotas.zcode.state, quotas.cursor.state], ['exhausted', 'low', 'unknown']);
+  assert.equal(quotas.cursor.percent, null);
 });
 
 test('char rail state classes and reduced motion are present in the renderer', () => {
@@ -834,12 +830,12 @@ test('cockpit tray badge shows confirm plus blocked and the menu item opens the 
   const pulse = cockpit.trayPulse({ counts: { confirm: 21, blocked: 2 } });
   assert.deepEqual(pulse, {
     confirm: 21, blocked: 2, total: 23,
-    label: '21 项等你确认 · 2 项卡住', tooltip: 'AI 桌宠 · 21 项等你确认 · 2 项卡住',
+    label: '21 项等你确认 · 2 项卡住', tooltip: 'Spectretta · 21 项等你确认 · 2 项卡住',
   });
   const clean = cockpit.trayPulse({ counts: { confirm: 0, blocked: 0 } });
   assert.equal(clean.total, 0);
   assert.equal(clean.label, '');
-  assert.equal(clean.tooltip, 'AI 桌宠');
+  assert.equal(clean.tooltip, 'Spectretta');
   assert.equal(cockpit.trayPulse(null).total, 0);
   // 复用角色值守条的雷达轮询结果；不新增第二个定时器。
   assert.match(mainSource, /applyTeamPulse\(radar\)/);
@@ -881,7 +877,7 @@ test('panel exposes Claude Code project candidates and external-session cards', 
   assert.match(mainSource, /claudeDirs: transcriptDirs\('claude'\)/);
 });
 
-test('charrail shows active Claude Code sessions as external entries, not fake tickets', () => {
+test('a recent Claude Code conversation alone does not create an executor', () => {
   const now = Date.parse('2026-12-03T08:00:00.000Z');
   const radar = teamRadar.buildRadar({
     projectRoot: 'D:/ai-pet',
@@ -896,17 +892,11 @@ test('charrail shows active Claude Code sessions as external entries, not fake t
     }],
   });
   const model = charrail.buildRail({ radar, now });
-  const entry = model.entries.find((item) => item.host === 'claude');
-  assert.ok(entry, 'active Claude session must produce a host=claude entry');
-  assert.equal(entry.external, true);
-  assert.equal(entry.stateLabel, '外部会话');
-  assert.equal(entry.externalSessions[0].title, 'Claude Code 建会话方式疑问');
-  assert.equal(entry.linkedTicketCount, 1);
-  assert.equal(entry.tickets.length, 0, '项目内工单不能冒充分配给该会话的 ticket');
-  assert.match(charRailJs, /entry\.external/);
-  assert.match(charRailJs, /kind: 'external'/);
-  assert.match(charRailCss, /\.ticket\.session/);
-  assert.match(charRailCss, /\.list \.linked/);
+  assert.equal(model.entries.length, 0);
+  const executing = charrail.buildRail({ radar, now, runningHosts: ['claude'] }).entries[0];
+  assert.equal(executing.host, 'claude');
+  assert.deepEqual(executing.tickets, []);
+  assert.equal(executing.project, '');
 
   const staleRadar = teamRadar.buildRadar({
     projectRoot: 'D:/ai-pet',
@@ -949,7 +939,8 @@ test('alerts default to quiet: inactive hosts only update badges, active or inte
     ['confirm', [railItem({ id: 'T-801', host: 'zcode', character: 'zcode', lane: 'confirm', needsHuman: true })]],
   ], [hostFact({ host: 'zcode', label: 'Zcode', character: 'zcode', state: 'low', headroom: 0.2 })]);
   const model = charrail.buildRail({ radar, now: NOW });
-  assert.equal(model.entries[0].pendingCount, 1);
+  assert.equal(model.entries.length, 0);
+  assert.equal(model.totals.confirm, 1);
   const planned = charrail.planBubbles({ events: [], ledger: charrail.emptyLedger(), now: NOW });
   assert.equal(planned.added.length, 0);
 });
@@ -1076,10 +1067,11 @@ test('inactive exhausted relays stay out of the rail; active or ticketed hosts s
   });
   assert.deepEqual(withTicket.entries.map((entry) => entry.host), ['claude']);
   const active = charrail.buildRail({ radar: railRadar([], [relay, cursor]), activeHosts: ['cursor'], now: NOW });
-  assert.deepEqual(active.entries.map((entry) => entry.host), ['cursor']);
-  // 当前活动工具也算「正在用」，即使没有工单。
+  assert.deepEqual(active.entries, []);
+  // 前台窗口只表明用户在看；执行事件可独立点亮该工具。
   const current = charrail.buildRail({ radar: railRadar([], [relay, cursor]), currentHost: 'claude', now: NOW });
-  assert.deepEqual(current.entries.map((entry) => entry.host), ['claude']);
+  assert.deepEqual(current.entries, []);
+  assert.deepEqual(charrail.buildRail({ radar: railRadar([], [relay]), now: NOW, runningHosts: ['claude'] }).entries.map(e => e.host), ['claude']);
   assert.equal(alertPolicy.gate({ mode: 'quiet', host: 'claude', hostActive: false, interacting: false, now: NOW, policy: alertPolicy.emptyPolicy() }).allow, false);
   assert.equal(alertPolicy.gate({ mode: 'quiet', host: 'claude', hostActive: true, interacting: false, now: NOW, policy: alertPolicy.emptyPolicy() }).allow, true);
   // 额度通知即使选了 toast/bubble，不活跃的中转站也不弹。
@@ -1116,13 +1108,13 @@ test('cursor hosts never inherit the PM grok mapping and follow the local compos
   const claude = { ok: true, auto: false, model: 'claude-opus-4-7', label: 'Claude Opus 4.7', character: 'claude' };
   const known = charrail.buildRail({
     radar: railRadar([], cursorModel.applyHostFields(radar.hosts, claude)),
-    currentHost: 'cursor', now: NOW,
+    currentHost: 'cursor', runningHosts: ['cursor'], now: NOW,
   }).entries.find((entry) => entry.host === 'cursor');
   assert.equal(known.character, 'claude', 'Cursor 用 Claude 时值守条显示 Claude');
   assert.equal(known.quota.model, 'claude-opus-4-7');
   const unknown = charrail.buildRail({
     radar: railRadar([], cursorModel.applyHostFields(radar.hosts, { ok: false, auto: true, character: null })),
-    currentHost: 'cursor', now: NOW,
+    currentHost: 'cursor', runningHosts: ['cursor'], now: NOW,
   }).entries.find((entry) => entry.host === 'cursor');
   assert.notEqual(unknown.character, 'grok');
   assert.notEqual(unknown.character, 'claude');
@@ -1147,19 +1139,15 @@ test('host model reads are bounded, cached and fail closed', async () => {
 const KNOWN_CHARACTERS = ['deepseek', 'zcode', 'codex', 'grok', 'gemini', 'kimi', 'qwen', 'mimo', 'hy', 'minimax', 'seed']
   .map((id) => ({ character: id, label: id }));
 
-test('summon roster lists at least six known characters, deduped and capped at 10 + N', () => {
+test('summon roster starts empty and groups running tools using the same character', () => {
   const model = charrail.buildRail({ radar: railRadar([], []), knownCharacters: KNOWN_CHARACTERS, now: NOW });
-  assert.ok(model.roster.length >= 6, '花名册不能只剩一两个');
-  assert.equal(model.roster.length, 10);
-  assert.equal(model.rosterMore, 1);
-  assert.equal(new Set(model.roster.map((entry) => entry.character)).size, model.roster.length, '按角色去重');
-  assert.ok(!model.roster.some((entry) => entry.character === 'claude'), 'relay/Claude 不出现');
-  assert.ok(model.roster.every((entry) => entry.state === 'idle' && entry.quota.state === 'unknown'));
+  assert.deepEqual(model.roster, []);
+  assert.equal(model.rosterMore, 0);
   // 同一角色多宿主只留一格，工单合并。
   const merged = charrail.buildRail({
     radar: railRadar([
       ['working', [railItem({ id: 'T-A', host: 'zcode', character: 'deepseek' })]],
-      ['confirm', [railItem({ id: 'T-B', host: 'dsh', character: 'deepseek', lane: 'confirm', needsHuman: true })]],
+      ['working', [railItem({ id: 'T-B', host: 'dsh', character: 'deepseek' })]],
     ], [
       hostFact({ host: 'zcode', character: 'deepseek', provider: '', state: 'unknown', headroom: null, percent: null }),
       hostFact({ host: 'dsh', character: 'deepseek', provider: 'other-account', amountLabel: '¥31' }),
@@ -1172,10 +1160,11 @@ test('summon roster lists at least six known characters, deduped and capped at 1
   assert.equal(deepseek.length, 1);
   assert.equal(deepseek[0].tickets.length, 2);
   assert.equal(deepseek[0].state, 'working');
-  assert.equal(deepseek[0].host, 'zcode');
-  assert.equal(deepseek[0].quota.state, 'unknown');
-  assert.equal(deepseek[0].quota.percent, null);
-  assert.equal(deepseek[0].quota.amountLabel, '');
+  assert.equal(deepseek[0].host, 'dsh');
+  const zcode = merged.entries.find(entry => entry.host === 'zcode');
+  assert.equal(zcode.quota.state, 'unknown');
+  assert.equal(zcode.quota.percent, null);
+  assert.equal(zcode.quota.amountLabel, '');
 });
 
 test('disabled relay hosts disappear before rail and cockpit render', () => {
@@ -1225,11 +1214,11 @@ test('rail tooltips are hoverable, dwell before switching and never share the ma
   assert.match(charRailJs, /target\.closest\('#tip'\)/);
   assert.doesNotMatch(charRailJs, /bubbleBox\.firstElementChild\)\s*\{\s*hideTipNow\(\)/,
     '主泡存在时不再把悬停卡藏起来');
-  assert.match(charRailJs, /function resizeNow\(\)[\s\S]*?if \(key === lastSizeKey\) return;/);
+  assert.match(charRailJs, /function resizeNow\(geo\)[\s\S]*?if \(key === lastSizeKey\) return;/);
   assert.doesNotMatch(charRailJs, /(?:node|button)\.title *=[^=]/);
   assert.match(charRailJs, /node\.setAttribute\('aria-describedby', 'tip'\)/);
   assert.match(charRailJs, /function tipQuota\(entry\)/);
-  assert.match(charRailJs, /return quota\.availability \|\| '未匹配额度源';/);
+  assert.doesNotMatch(charRailJs, /return quota\.availability \|\| '未匹配额度源';/);
   assert.match(preloadSource, /summon: \(\) => ipcRenderer\.send\('charrail:summon'\)/);
   // 悬停卡收放触发 resize 时只更新位置，不重新 show/重播入场。
   assert.doesNotMatch(mainSource, /ipcMain\.on\('charrail:resize'[\s\S]{0,600}applyCharRailVisibility\('resize'\)/);
@@ -1245,26 +1234,17 @@ test('recent ZCode activity stays distinct from the DeepSeek account and expires
     ], ZCODE_DB_MAPPING));
   const active = charrail.buildRail({ radar, now: NOW, currentHost: 'codex',
     activityByHost: { zcode: NOW - 2 * 60000 } });
-  const fish = active.relevant.find((entry) => entry.host === 'zcode');
+  assert.deepEqual(active.relevant, []);
+  assert.equal(active.totals.confirm, 1);
+  const running = charrail.buildRail({ radar, now: NOW, runningHosts: ['zcode'] });
+  const fish = running.relevant[0];
   assert.equal(fish.character, 'deepseek');
-  assert.equal(fish.state, 'idle', '无工单不误报为在做');
-  assert.equal(fish.stateLabel, '最近活跃');
-  assert.equal(fish.recentActivityLabel, '2 分钟前');
-  assert.equal(fish.quota.availability, '未绑定额度源');
   assert.equal(fish.quota.percent, null);
   assert.equal(fish.quota.amountLabel, '');
-  assert.equal(active.relevant.find((entry) => entry.host === 'codex').chip.title, title);
-
+  assert.equal(fish.quotaSource, '');
   const expired = charrail.buildRail({ radar, now: NOW,
     activeHosts: ['zcode'], activityByHost: { zcode: NOW - 16 * 60000 } });
-  const idleFish = expired.relevant.find((entry) => entry.host === 'zcode');
-  assert.equal(idleFish.stateLabel, '空闲');
-  assert.equal(idleFish.recentActivityLabel, '');
-  assert.equal(idleFish.quota.availability, '未绑定额度源');
-  const hidden = charrail.buildRail({ radar, now: NOW,
-    activityByHost: { zcode: NOW - 16 * 60000 }, knownCharacters: KNOWN_CHARACTERS });
-  assert.ok(!hidden.relevant.some((entry) => entry.host === 'zcode'));
-  assert.equal(hidden.roster.find((entry) => entry.character === 'deepseek').stateLabel, '未检测到活动');
+  assert.deepEqual(expired.roster, []);
 });
 
 test('background quota/task changes go to the tray menu, not the pet bubble', () => {
@@ -1286,8 +1266,8 @@ test('summon shows only relevant characters and folds the rest behind +N', () =>
   const model = charrail.buildRail({ radar, currentHost: 'zcode', knownCharacters: KNOWN_CHARACTERS, now: NOW });
   assert.equal(model.relevant.length, 1, '只有 1 个相关角色时只出 1 个');
   assert.equal(model.relevant[0].character, 'deepseek');
-  assert.equal(model.relevantMore, 10, '其余角色折叠进 +N');
-  assert.ok(model.roster.length >= 10);
+  assert.equal(model.relevantMore, 0, '无工作时不补头像');
+  assert.equal(model.roster.length, 1);
   const empty = charrail.buildRail({ radar: railRadar([], []), knownCharacters: KNOWN_CHARACTERS, now: NOW });
   assert.equal(empty.relevant.length, 0);
   assert.match(mainSource, /charRailRelevant > 0/);
@@ -1430,8 +1410,8 @@ test('folded disabled provider cards show only name and enable toggle', () => {
 
 test('rail cards and confirmation bubbles carry host and project identity', () => {
   const radar = railRadar([
-    ['confirm', [railItem({
-      id: 'T-056', title: '子 Agent 确认入口', lane: 'confirm', needsHuman: true,
+    ['working', [railItem({
+      id: 'T-056', title: '子 Agent 确认入口', lane: 'working',
       host: 'zcode', hostLabel: 'Zcode（智谱 GLM）', character: 'deepseek',
     })]],
   ], [hostFact({ host: 'zcode', label: 'Zcode（智谱 GLM）', character: 'deepseek', provider: 'zhipu' })]);
@@ -1457,7 +1437,7 @@ test('rail cards and confirmation bubbles carry host and project identity', () =
 
   assert.match(charRailJs, /who\.textContent = \[entry\.label, projectName, entry\.tickets\.length \+ ' 张工单'\]/);
   assert.match(charRailJs, /button\.dataset\.host = entry\.host/);
-  assert.match(charRailJs, /button\.dataset\.project = projectName/);
+  assert.match(charRailJs, /button\.dataset\.project = ticket\.project \|\| projectName/);
   assert.match(charRailJs, /lane: ticket\.lane/);
   assert.match(charRailJs, /message\.hostLabel \|\| message\.host/);
   assert.match(charRailJs, /lane: message\.lane/);
@@ -1590,9 +1570,9 @@ test('main, preload and renderers wire card visibility to main-bubble yielding',
 
   // 悬停卡信息层级压缩：任务标题最多两行，Harness/模型/额度源合并为一行，关键字段仍在；
   // T-058：宿主与额度源各带一个小徽标，不能只写一个「额度源」。
-  assert.match(charRailCss, /\.tip-task \{[^}]*-webkit-line-clamp: 2/);
+  assert.match(charRailCss, /\.tip-task \{[^}]*overflow-wrap: anywhere/);
   assert.match(charRailCss, /\.tip-reason \{[^}]*-webkit-line-clamp: 2/);
-  assert.match(charRailJs, /modelLine\(harness, entry\.harnessKind, modelText[\s\S]*?source, entry\.quotaSourceKind\)/);
+  assert.match(charRailJs, /modelLine\(harness, entry\.harnessKind,[\s\S]*?source, entry\.quotaSourceKind\)/);
   assert.match(charRailJs, /badgeNode\(harnessKindValue === 'exclusive' \? 'official'/);
   assert.match(charRailJs, /badgeNode\(sourceKind\)/);
   assert.match(charRailJs, /tipPart\('div', 'tip-task', \[entry\.chip\.id, entry\.chip\.title\]/);
@@ -1639,7 +1619,7 @@ test('quota source badges are static chips in the rail and panel', () => {
     for (const rule of badgeRules) assert.doesNotMatch(rule, /animation|\binfinite\b/, name + ' badge must stay static');
   }
   assert.match(charRailJs, /BADGE_LABEL = \{ official: '官方', api: 'API', relay: '中转', open: '通用' \}/);
-  assert.match(charRailJs, /entry\.harnessKind === 'exclusive' \? '仅官方' : '可接 API'/);
+  assert.doesNotMatch(charRailJs, /仅官方|可接 API/);
   assert.match(panelJs, /const familyKind = \(family\) =>/);
   assert.match(panelJs, /d\.providerFamilyById\[p\.id\] : families\[p\.type\]/);
   assert.match(read('pet.js'), /function sourceBadgeText\(family\)/);
@@ -1700,12 +1680,13 @@ test('current host live route overrides PM radar quota source and harness label'
   assert.equal(kimi.observedModel, 'kimi-k2', '非当前宿主的观察模型不能被 live 覆盖');
   assert.equal(kimi.observedModelLabel, 'Kimi K2');
 
-  // 同角色合并组的主条目必须是当前宿主，live 信息不能被并到别的 Harness 上。
+  // 稳定头像对应同一宿主，各个 Harness 继续保留自己的模型和额度源。
   const merged = model.roster.find((entry) => entry.character === 'kimi');
-  assert.equal(merged.host, 'zcode');
-  assert.equal(merged.harnessLabel, 'ZCode');
-  assert.equal(merged.quotaSourceKind, 'api');
-  assert.equal(merged.quota.amountLabel, '¥56.00');
+  assert.equal(merged.host, 'kimi');
+  const liveHarness = merged.harnesses.find(item => item.host === 'zcode');
+  assert.equal(liveHarness.harnessLabel, 'ZCode');
+  assert.equal(liveHarness.quotaSourceKind, 'api');
+  assert.equal(liveHarness.quotaSource, 'kimi-api');
 });
 
 test('live model label without a model id clears the stale radar id instead of mixing', () => {
@@ -1948,9 +1929,9 @@ test('main, preload and renderers wire card visibility to main-bubble yielding',
 
   // 悬停卡信息层级压缩：任务标题最多两行，Harness/模型/额度源合并为一行，关键字段仍在；
   // T-058：宿主与额度源各带一个小徽标，不能只写一个「额度源」。
-  assert.match(charRailCss, /\.tip-task \{[^}]*-webkit-line-clamp: 2/);
+  assert.match(charRailCss, /\.tip-task \{[^}]*overflow-wrap: anywhere/);
   assert.match(charRailCss, /\.tip-reason \{[^}]*-webkit-line-clamp: 2/);
-  assert.match(charRailJs, /modelLine\(harness, entry\.harnessKind, modelText[\s\S]*?source, entry\.quotaSourceKind\)/);
+  assert.match(charRailJs, /modelLine\(harness, entry\.harnessKind,[\s\S]*?source, entry\.quotaSourceKind\)/);
   assert.match(charRailJs, /badgeNode\(harnessKindValue === 'exclusive' \? 'official'/);
   assert.match(charRailJs, /badgeNode\(sourceKind\)/);
   assert.match(charRailJs, /tipPart\('div', 'tip-task', \[entry\.chip\.id, entry\.chip\.title\]/);
@@ -1997,7 +1978,7 @@ test('quota source badges are static chips in the rail and panel', () => {
     for (const rule of badgeRules) assert.doesNotMatch(rule, /animation|\binfinite\b/, name + ' badge must stay static');
   }
   assert.match(charRailJs, /BADGE_LABEL = \{ official: '官方', api: 'API', relay: '中转', open: '通用' \}/);
-  assert.match(charRailJs, /entry\.harnessKind === 'exclusive' \? '仅官方' : '可接 API'/);
+  assert.doesNotMatch(charRailJs, /仅官方|可接 API/);
   assert.match(panelJs, /const familyKind = \(family\) =>/);
   assert.match(panelJs, /d\.providerFamilyById\[p\.id\] : families\[p\.type\]/);
   assert.match(read('pet.js'), /function sourceBadgeText\(family\)/);
@@ -2058,12 +2039,13 @@ test('current host live route overrides PM radar quota source and harness label'
   assert.equal(kimi.observedModel, 'kimi-k2', '非当前宿主的观察模型不能被 live 覆盖');
   assert.equal(kimi.observedModelLabel, 'Kimi K2');
 
-  // 同角色合并组的主条目必须是当前宿主，live 信息不能被并到别的 Harness 上。
+  // 稳定头像对应同一宿主，各个 Harness 继续保留自己的模型和额度源。
   const merged = model.roster.find((entry) => entry.character === 'kimi');
-  assert.equal(merged.host, 'zcode');
-  assert.equal(merged.harnessLabel, 'ZCode');
-  assert.equal(merged.quotaSourceKind, 'api');
-  assert.equal(merged.quota.amountLabel, '¥56.00');
+  assert.equal(merged.host, 'kimi');
+  const liveHarness = merged.harnesses.find(item => item.host === 'zcode');
+  assert.equal(liveHarness.harnessLabel, 'ZCode');
+  assert.equal(liveHarness.quotaSourceKind, 'api');
+  assert.equal(liveHarness.quotaSource, 'kimi-api');
 });
 
 test('live model label without a model id clears the stale radar id instead of mixing', () => {
@@ -2640,6 +2622,34 @@ function t072KeyframeBodies(css) {
   }
   return out;
 }
+
+test('project approval button reports the real IPC result for its project', async () => {
+  const vm = require('node:vm');
+  const source = read('moduletree.js');
+  const begin = source.indexOf('  async function openTarget(');
+  const end = source.indexOf('  function paint(', begin);
+  const statuses = [];
+  const target = 'D:/fixture';
+  let outcome;
+  const seen = [];
+  const open = vm.runInNewContext(source.slice(begin, end) + '\nopenTarget', {
+    setStatus: (text, error = false) => statuses.push([text, error]),
+    window: { pet: { invoke: async (channel, request) => {
+      seen.push([channel, request.kind, request.target]);
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    } } },
+  });
+  for (const [result, message, error] of [
+    [true, '已打开验收入口。', false], [false, '未能打开验收入口。', true],
+    [new Error('项目目录不存在'), '打不开：项目目录不存在', true],
+  ]) {
+    outcome = result;
+    await open('manager', target);
+    assert.deepEqual(seen.at(-1), ['module-tree:open', 'manager', target]);
+    assert.deepEqual(statuses.at(-1), [message, error]);
+  }
+});
 
 test('T-072 module tree and agent map pages run no infinite animation and no box-shadow animation', () => {
   for (const [name, css, html] of [['moduletree', moduleCss, moduleHtml], ['agentmap', agentCss, agentHtml]]) {
