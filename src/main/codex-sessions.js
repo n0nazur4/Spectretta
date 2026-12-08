@@ -22,11 +22,17 @@ const TAIL_BYTES = 1024 * 1024;
 const PEEK_BYTES = 64 * 1024;
 const META_READ_MAX = 1024 * 1024;
 const MAX_SESSIONS = 6;
+const TICKET_CACHE_MS = 15_000;
 const DESKTOP_ORIGIN = /^(?:Codex Desktop|codex_work_desktop)$/i;
 const ACTIVITY_TYPES = /^(?:task_started|agent_message|agent_reasoning|token_count|exec_command_begin|exec_command_end|patch_apply_begin|patch_apply_end)$/;
+const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const CODEX_TICKET_PATH_RE = /^codex_ticket_(\d+)$/i;
+const FALLBACK_TITLE = '子会话';
 
 /** size+mtime 缓存：未变文件不重复读盘；Windows 可能冻住 LastWriteTimeUtc，仍以事件时间为准。 */
 const turnCache = new Map();
+/** projectRoot → { at, byId, bySession }；只读 .team/tickets.json，不做模糊猜票。 */
+const ticketCache = new Map();
 
 function oneLine(value, max) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -107,11 +113,17 @@ function desktopSubagentMeta(record) {
   const nickname = oneLine(spawn && spawn.agent_nickname, 40);
   const agentPath = oneLine(spawn && spawn.agent_path, 120);
   const cwd = typeof payload.cwd === 'string' ? payload.cwd : '';
+  // Codex 偶发写入的会话标题；slug/UUID 不能当标题，后面再筛。
+  const sessionTitle = oneLine(
+    payload.title || payload.session_title || payload.name || (spawn && (spawn.title || spawn.session_title)),
+    80,
+  );
   return {
     id,
     parentSession: parent,
     nickname,
     agentPath,
+    sessionTitle,
     cwd,
     depth: Number.isFinite(spawn && spawn.depth) ? spawn.depth : null,
   };
@@ -228,16 +240,162 @@ function turnState(file, stat, seedCwd = '') {
   return result;
 }
 
-function titleOf(meta) {
-  const nick = meta.nickname || '子 Agent';
-  const leaf = meta.agentPath ? path.posix.basename(meta.agentPath.replace(/\\/g, '/')) : '';
-  return leaf ? `${nick} · ${leaf}` : nick;
+/** slug / UUID / 下划线标识不能当用户可见标题。 */
+function isOpaqueLabel(value) {
+  const text = String(value || '').trim();
+  if (!text) return true;
+  if (UUID_RE.test(text)) return true;
+  if (CODEX_TICKET_PATH_RE.test(text)) return true;
+  if (/^t-\d+$/i.test(text)) return true;
+  // spectretta_router / codex_work_desktop 一类路径叶
+  if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/i.test(text) && !/[\u4e00-\u9fff]/.test(text)) return true;
+  return false;
+}
+
+function stripDupPrefix(title, prefix) {
+  const text = oneLine(title, 120);
+  const head = oneLine(prefix, 80);
+  if (!text || !head) return text;
+  const escaped = head.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return oneLine(text.replace(new RegExp(`^(?:${escaped}\\s*[·•|:：\\-/]+\\s*)+`, 'i'), ''), 120) || text;
+}
+
+function pushSessionBinding(bySession, sidRaw, entry) {
+  const sid = oneLine(sidRaw, 80).toLowerCase();
+  if (!UUID_RE.test(sid) || !entry) return;
+  if (!bySession.has(sid)) bySession.set(sid, []);
+  const bucket = bySession.get(sid);
+  if (!bucket.some((hit) => hit && hit.id === entry.id)) bucket.push(entry);
+}
+
+/** 只收录完整 UUID 的显式绑定：ticket/assignment/launch/ledger.lastSessionId。 */
+function indexTicketRecord(raw, byId, bySession) {
+  if (!raw || typeof raw !== 'object') return;
+  const id = oneLine(raw.id || raw.ticketId, 40);
+  if (!/^T-\d+$/i.test(id)) return;
+  const title = oneLine(raw.title || raw.sessionLabel, 80);
+  const entry = byId.get(id.toUpperCase()) || { id: id.toUpperCase(), title: '' };
+  if (title && !isOpaqueLabel(title)) entry.title = title;
+  else if (!entry.title) entry.title = title;
+  byId.set(entry.id, entry);
+
+  for (const key of ['sessionId', 'session_id', 'lastSessionId']) {
+    pushSessionBinding(bySession, raw[key], entry);
+  }
+  const assignment = asObject(raw.assignment) || {};
+  const launch = asObject(raw.launch) || {};
+  for (const sid of [
+    assignment.sessionId, launch.sessionId,
+    asObject(launch.headless) && launch.headless.sessionId,
+  ]) {
+    pushSessionBinding(bySession, sid, entry);
+  }
+}
+
+/** 只读 `.team/ledgers/T-*.json` 的 lastSessionId；不猜票号、不读路径叶名。 */
+function attachLedgerBindings(projectRoot, byId, bySession) {
+  const root = projectRoot ? path.resolve(String(projectRoot)) : '';
+  if (!root) return;
+  const dir = path.join(root, '.team', 'ledgers');
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_) { return; }
+  for (const name of names) {
+    if (!/^T-\d+\.json$/i.test(name)) continue;
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+    } catch (_) { continue; }
+    const ticketId = oneLine((data && data.ticketId) || name.replace(/\.json$/i, ''), 40);
+    indexTicketRecord({
+      id: ticketId,
+      title: (byId.get(ticketId.toUpperCase()) || {}).title || '',
+      lastSessionId: data && data.lastSessionId,
+    }, byId, bySession);
+  }
+}
+
+function readTicketIndex(projectRoot, now = Date.now(), injected = null) {
+  if (injected && typeof injected === 'object') {
+    const byId = new Map();
+    const bySession = new Map();
+    const list = Array.isArray(injected) ? injected
+      : (Array.isArray(injected.tickets) ? injected.tickets : Object.values(injected));
+    for (const raw of list) indexTicketRecord(raw, byId, bySession);
+    return { byId, bySession };
+  }
+  const root = projectRoot ? path.resolve(String(projectRoot)) : '';
+  if (!root) return { byId: new Map(), bySession: new Map() };
+  const cacheKey = root.toLowerCase();
+  const cached = ticketCache.get(cacheKey);
+  if (cached && now - cached.at < TICKET_CACHE_MS) return cached;
+  let tickets = [];
+  try {
+    const raw = fs.readFileSync(path.join(root, '.team', 'tickets.json'), 'utf8');
+    const data = JSON.parse(raw);
+    if (Array.isArray(data.tickets)) tickets = data.tickets;
+  } catch (_) {
+    tickets = [];
+  }
+  const index = readTicketIndex(null, now, tickets);
+  attachLedgerBindings(root, index.byId, index.bySession);
+  ticketCache.set(cacheKey, { ...index, at: now });
+  if (ticketCache.size > 16) ticketCache.delete(ticketCache.keys().next().value);
+  return index;
+}
+
+/**
+ * 只做精确关联：唯一完整 sessionId（含 ledger.lastSessionId 显式绑定）。
+ * 禁止用 agent_path / codex_ticket_N / 同名 / 同 slug 猜票。
+ */
+function resolveLinkedTicket(meta, index) {
+  const bySession = index && index.bySession instanceof Map ? index.bySession : new Map();
+  const sid = oneLine(meta && meta.id, 80).toLowerCase();
+  if (!UUID_RE.test(sid)) return null;
+  const hits = bySession.get(sid) || [];
+  const unique = [];
+  const seen = new Set();
+  for (const hit of hits) {
+    if (!hit || seen.has(hit.id)) continue;
+    seen.add(hit.id);
+    unique.push(hit);
+  }
+  if (unique.length !== 1) return null; // 0 或多票：禁止模糊猜
+  const only = unique[0];
+  return only.title && !isOpaqueLabel(only.title) ? only : { id: only.id, title: '' };
+}
+
+/**
+ * 可见标题：精确关联优先真实票名；否则真实会话标题；再否则简明本地化回退。
+ * 不用 slug/UUID；去掉与昵称/票号重复的前缀。
+ */
+function titleOf(meta, linked = null) {
+  const nick = oneLine(meta && meta.nickname, 40);
+  if (linked && linked.title && !isOpaqueLabel(linked.title)) {
+    let title = stripDupPrefix(linked.title, linked.id);
+    title = stripDupPrefix(title, nick);
+    return title || linked.title;
+  }
+  const sessionTitle = oneLine(meta && meta.sessionTitle, 80);
+  if (sessionTitle && !isOpaqueLabel(sessionTitle)) {
+    return stripDupPrefix(sessionTitle, nick) || sessionTitle;
+  }
+  // 未关联：昵称本身可读就用昵称；否则「子会话」。不把 agent_path 叶名当标题。
+  if (nick && !isOpaqueLabel(nick)) return nick;
+  return FALLBACK_TITLE;
+}
+
+/**
+ * 列表/悬停会直接展示 id：关联票用 T-N；无票用人话标题，禁止 UUID 短前缀。
+ */
+function itemIdOf(meta, linked) {
+  if (linked && linked.id) return linked.id;
+  return titleOf(meta, null);
 }
 
 /**
  * @returns {Array<{id:string,source:string,title:string,host:string,hostLabel:string,character:string,
- *   lane:string,sessionLabel:string,parentSession:string,sessionId:string,worktree:string,
- *   lastActivityAt:string,run:object}>}
+ *   lane:string,sessionLabel:string,parentSession:string,sessionId:string,ticketId?:string,
+ *   worktree:string,lastActivityAt:string,run:object}>}
  */
 function ticketItems(options = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now();
@@ -245,6 +403,7 @@ function ticketItems(options = {}) {
   const projectRoot = options.projectRoot ? String(options.projectRoot) : '';
   const idleMs = Number.isFinite(options.idleMs) ? options.idleMs : IDLE_MS;
   const limit = Number.isFinite(options.limit) ? options.limit : MAX_SESSIONS;
+  const index = readTicketIndex(projectRoot, now, options.tickets || null);
   const out = [];
   const seen = new Set();
 
@@ -266,12 +425,19 @@ function ticketItems(options = {}) {
     if (projectRoot && !sameOrInside(projectRoot, cwd)) continue;
     seen.add(meta.id.toLowerCase());
     const idleSec = Math.max(0, Math.round((now - turn.at) / 1000));
-    const label = meta.nickname || oneLine(meta.id, 12);
+    const linked = resolveLinkedTicket(meta, index);
+    const label = (meta.nickname && !isOpaqueLabel(meta.nickname))
+      ? meta.nickname
+      : (linked ? linked.id : FALLBACK_TITLE);
+    const id = itemIdOf(meta, linked);
+    let title = titleOf(meta, linked);
+    // 悬停/chip 会拼 id · title；无票且两者相同只留一侧，避免「Cicero · Cicero」。
+    if (!linked && title && id === title) title = '';
     out.push({
-      // 列表里用短 id；打开线程只认 sessionId（完整 UUID）。
-      id: `${label}:${meta.id.slice(0, 8)}`,
+      // 精确关联时用票号；打开线程仍只认 sessionId（完整 UUID）。
+      id,
       source: 'codex',
-      title: titleOf(meta),
+      title,
       host: 'codex',
       hostLabel: 'Codex',
       character: 'codex',
@@ -279,6 +445,7 @@ function ticketItems(options = {}) {
       sessionLabel: label,
       parentSession: meta.parentSession,
       sessionId: meta.id,
+      ticketId: linked ? linked.id : '',
       worktree: cwd,
       lastActivityAt: new Date(turn.at).toISOString(),
       run: { running: true, stale: false, idleSec },
@@ -293,6 +460,7 @@ module.exports = {
   IDLE_MS,
   MAX_SESSIONS,
   PEEK_BYTES,
+  FALLBACK_TITLE,
   readFirstRecord,
   desktopSubagentMeta,
   sameOrInside,
@@ -300,4 +468,8 @@ module.exports = {
   turnState,
   ticketItems,
   titleOf,
+  itemIdOf,
+  isOpaqueLabel,
+  resolveLinkedTicket,
+  readTicketIndex,
 };
