@@ -289,8 +289,9 @@ function writePmCliPayload(root, workspace, appVersion) {
   }
   const pkgFile = path.join(source, 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
-  if (pkg.name !== 'schlenk' || !/^0\.4\.\d+(?:[-+].*)?$/.test(pkg.version)) {
-    throw new Error('Expected Schlenk 0.4.x in ' + source);
+  // T-249/T-252：打包接受已落地的 Schlenk 0.4/0.5（0.5 含 Codex GPT 工单元数据与双 CLI 桥接）。
+  if (pkg.name !== 'schlenk' || !/^0\.[45]\.\d+(?:[-+].*)?$/.test(pkg.version)) {
+    throw new Error('Expected Schlenk 0.4.x or 0.5.x in ' + source);
   }
   const version = pkg.version;
   const target = path.join(workspace, 'pm-cli');
@@ -300,8 +301,47 @@ function writePmCliPayload(root, workspace, appVersion) {
     if (fs.existsSync(path.join(source, name))) fs.cpSync(path.join(source, name), path.join(target, name), { recursive: true });
   }
   fs.copyFileSync(pkgFile, path.join(target, 'package.json'));
+  sanitizeBundledPmCli(target);
   writeJson(path.join(target, 'pm-cli.json'), { schema: 1, appVersion, source: 'schlenk', version });
   return version;
+}
+
+// 发行包内的 Schlenk payload 去掉 docs/scripts 与本机绝对路径，避免把开发机信息打进安装器。
+function sanitizeBundledPmCli(target) {
+  const localPath = /[A-Z]:[\\/](?:Users|01_Projects)[\\/][^\s"'<>`]*/gi;
+  for (const drop of ['docs', 'scripts']) {
+    fs.rmSync(path.join(target, drop), { recursive: true, force: true });
+  }
+  function hasLocalPath(text) {
+    localPath.lastIndex = 0;
+    return localPath.test(text);
+  }
+  function walk(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === '.team' || ent.name === 'node_modules') {
+          fs.rmSync(file, { recursive: true, force: true });
+          continue;
+        }
+        walk(file);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (/\.(?:md|txt)$/i.test(ent.name) || /(?:^|[/\\])(?:team-auto|_gen-|install-dsh|smoke-)/i.test(file)) {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      if (!/\.(?:mjs|js|ps1|json|yml|yaml|cmd)$/i.test(ent.name)) continue;
+      const original = fs.readFileSync(file, 'utf8');
+      if (!hasLocalPath(original)) continue;
+      localPath.lastIndex = 0;
+      const cleaned = original.replace(localPath, '<local-projects>/…');
+      fs.writeFileSync(file, cleaned);
+      if (hasLocalPath(cleaned)) throw new Error('Bundled Schlenk still has machine paths: ' + path.relative(target, file));
+    }
+  }
+  walk(target);
 }
 
 function writeExtension(root, workspace, output, catalog, id) {
@@ -428,4 +468,4 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
   }
 }
 
-module.exports = { verifyPackagedUpdater, stageLinkedApp, componentCatalog, extensionOnlyFiles, installationName, installerConfig, promoteEditions, stageRelease, sha256, KOFFI_NATIVE, verifyKoffiNative, PM_CLI_DIRS, PM_CLI_REQUIRED, pmSourceDir, writePmCliPayload };
+module.exports = { verifyPackagedUpdater, stageLinkedApp, componentCatalog, extensionOnlyFiles, installationName, installerConfig, promoteEditions, stageRelease, sha256, KOFFI_NATIVE, verifyKoffiNative, PM_CLI_DIRS, PM_CLI_REQUIRED, pmSourceDir, writePmCliPayload, sanitizeBundledPmCli };

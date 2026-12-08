@@ -8587,6 +8587,11 @@ test('T-113 构建侧：writePmCliPayload 复制 payload 并写 pm-cli.json，�
   assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'skill', 'scripts', 'team.mjs'), 'utf8'), 'skill team');
   const meta = JSON.parse(fs.readFileSync(path.join(workspace, 'pm-cli', 'pm-cli.json'), 'utf8'));
   assert.deepEqual(meta, { schema: 1, appVersion: '9.9.9', source: 'schlenk', version: '0.4.0' });
+  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.5.1' }));
+  assert.equal(writePmCliPayload(source, workspace, '9.9.9'), '0.5.1', 'T-252 接受 Schlenk 0.5.x');
+  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.3.1' }));
+  assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /Expected Schlenk 0\.4\.x or 0\.5\.x/, '拒绝过旧 Schlenk');
+  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.4.0' }));
   fs.rmSync(path.join(source, 'src', 'board.mjs'));
   assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /missing src\/board\.mjs/, '源缺关键文件时构建失败');
 });
