@@ -30,11 +30,12 @@ const PROVIDER_HOST = Object.freeze({
   'claude-oauth': 'claude',
   claude: 'claude',
   gemini: 'gemini',
+  antigravity: 'antigravity',
   kimi: 'kimi',
 });
 const TOOL_HOST = Object.freeze({
   codex: 'codex', cursor: 'cursor', zcode: 'zcode', dsh: 'dsh', deepseek: 'dsh',
-  claude: 'claude', gemini: 'gemini', kimi: 'kimi',
+  claude: 'claude', gemini: 'gemini', antigravity: 'antigravity', kimi: 'kimi',
 });
 
 function normalizeMode(value) {
