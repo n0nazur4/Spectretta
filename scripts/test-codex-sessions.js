@@ -12,7 +12,7 @@ const {
   sameOrInside,
   ticketItems,
   titleOf,
-  ticketIdFromAgentPath,
+  itemIdOf,
   isOpaqueLabel,
   resolveLinkedTicket,
   readTicketIndex,
@@ -61,9 +61,11 @@ test('Codex Desktop 子 Agent meta：长 session_meta 可完整解析，父用�
   assert.equal(meta.id, childMeta.id);
   assert.equal(meta.nickname, 'Cicero');
   assert.equal(meta.parentSession, childMeta.parent_thread_id);
-  assert.equal(ticketIdFromAgentPath(meta.agentPath), '');
   assert.equal(isOpaqueLabel('spectretta_router'), true);
+  assert.equal(isOpaqueLabel('codex_ticket_248'), true);
   assert.equal(titleOf(meta), 'Cicero');
+  assert.equal(itemIdOf(meta, null), 'Cicero');
+  assert.ok(!/01a2557b|spectretta_router/i.test(itemIdOf(meta, null)));
 
   const parentFile = writeRollout(day, 'rollout-parent.jsonl', {
     id: '01a253aa-777a-7333-a77b-493998ac88ec',
@@ -129,9 +131,14 @@ test('只收本项目仍在执行的子会话；外项目与已结束线程不�
   assert.equal(items[0].host, 'codex');
   assert.equal(items[0].lane, 'working');
   assert.equal(items[0].run.running, true);
-  assert.equal(items[0].title, 'Cicero');
+  // 无票管理会话：chip/悬停只留人类文案，不带 UUID 短前缀或路径叶名。
+  assert.equal(items[0].id, 'Cicero');
+  assert.equal(items[0].title, '');
+  assert.equal(items[0].sessionLabel, 'Cicero');
   assert.equal(items[0].ticketId, '');
-  assert.ok(!/spectretta_router|codex_ticket_|[a-f0-9-]{36}/i.test(items[0].title));
+  assert.ok(!/spectretta_router|codex_ticket_|01a2557b|[a-f0-9-]{36}/i.test(
+    [items[0].id, items[0].title].filter(Boolean).join(' · '),
+  ));
   assert.equal(items[0].parentSession, '01a253aa-777a-7333-a77b-493998ac88ec');
   assert.equal(sameOrInside(project, path.join(project, 'flask')), true);
   assert.equal(sameOrInside(project, other), false);
@@ -230,7 +237,7 @@ test('值守条把 Codex 子会话收成芯片，其它宿主不受影响；点�
   assert.equal(cursor.tickets[0].id, 'T-245');
 });
 
-test('T-255：精确关联用真实票名；同名多票不猜；未关联不落 slug/UUID', () => {
+test('T-255：仅唯一 sessionId/ledger 绑定用真实票名；路径尾号与同名不猜', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-title-'));
   const day = path.join(home, 'sessions', '2026', '12', '08');
   fs.mkdirSync(day, { recursive: true });
@@ -238,17 +245,18 @@ test('T-255：精确关联用真实票名；同名多票不猜；未关联不落
   const stamp = (ms) => new Date(now - ms).toISOString();
   const project = 'D:\\proj\\Spectretta';
   const parent = '01a253aa-777a-7333-a77b-493998ac88ec';
+  const boyleSid = '01a2564f-68cb-7462-a8f8-09ae501c87ab';
 
   writeRollout(day, 'rollout-boyle.jsonl', subagentMeta(
-    '01a2564f-68cb-7462-a8f8-09ae501c87ab', project, 'Boyle', parent, '/root/codex_ticket_248',
+    boyleSid, project, 'Boyle', parent, '/root/codex_ticket_248',
   ), [
     { timestamp: stamp(2000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-b' } },
     { timestamp: stamp(1000), type: 'event_msg', payload: { type: 'token_count' } },
   ]);
 
-  // 同昵称、另一未关联会话：标题回退，id 用短前缀区分，不用路径叶名。
+  // 同昵称、同 slug/票号路径、另一 session：禁止因路径尾号或同名命中 T-248。
   writeRollout(day, 'rollout-boyle-2.jsonl', subagentMeta(
-    '01a25650-1111-7222-8333-444455556666', project, 'Boyle', parent, '/root/orphan_agent',
+    '01a25650-1111-7222-8333-444455556666', project, 'Boyle', parent, '/root/codex_ticket_248',
   ), [
     { timestamp: stamp(1800), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-b2' } },
     { timestamp: stamp(900), type: 'event_msg', payload: { type: 'agent_message' } },
@@ -262,8 +270,17 @@ test('T-255：精确关联用真实票名；同名多票不猜；未关联不落
   ]);
 
   const tickets = [
-    { id: 'T-248', title: 'T-248 · 实票验证 Codex GPT 子会话的可见证据' },
-    { id: 'T-249', title: '验证安装版实票并安全发布 Spectretta' },
+    // 官方绑定：完整 sessionId（ledger.lastSessionId 同形），不是路径尾号。
+    {
+      id: 'T-248',
+      title: 'T-248 · 实票验证 Codex GPT 子会话的可见证据',
+      lastSessionId: boyleSid,
+    },
+    {
+      id: 'T-249',
+      title: '验证安装版实票并安全发布 Spectretta',
+      sessionId: '01a25651-aaaa-7bbb-8ccc-ddddeeeeffff',
+    },
     // 同名票标题故意撞车，但未挂 sessionId；不得因同名去猜。
     { id: 'T-300', title: '实票验证 Codex GPT 子会话的可见证据' },
   ];
@@ -271,37 +288,72 @@ test('T-255：精确关联用真实票名；同名多票不猜；未关联不落
   const items = ticketItems({ home, projectRoot: project, now, tickets });
   assert.equal(items.length, 3);
 
-  const boyle = items.find((item) => item.sessionId === '01a2564f-68cb-7462-a8f8-09ae501c87ab');
+  const boyle = items.find((item) => item.sessionId === boyleSid);
   assert.ok(boyle);
   assert.equal(boyle.id, 'T-248');
   assert.equal(boyle.ticketId, 'T-248');
   assert.equal(boyle.title, '实票验证 Codex GPT 子会话的可见证据');
   assert.ok(!/T-248|codex_ticket_248|01a2564f/i.test(boyle.title));
 
-  const orphan = items.find((item) => item.sessionId === '01a25650-1111-7222-8333-444455556666');
-  assert.ok(orphan);
-  assert.equal(orphan.ticketId, '');
-  assert.equal(orphan.title, 'Boyle');
-  assert.match(orphan.id, /^Boyle:/);
-  assert.ok(!/orphan_agent|codex_ticket_/i.test(orphan.title));
+  const twin = items.find((item) => item.sessionId === '01a25650-1111-7222-8333-444455556666');
+  assert.ok(twin);
+  assert.equal(twin.ticketId, '');
+  assert.equal(twin.id, 'Boyle');
+  assert.equal(twin.title, '');
+  assert.ok(!/orphan_agent|codex_ticket_|01a25650|T-248/i.test(
+    [twin.id, twin.title].filter(Boolean).join(' · '),
+  ));
 
   const ada = items.find((item) => item.sessionId === '01a25651-aaaa-7bbb-8ccc-ddddeeeeffff');
   assert.ok(ada);
   assert.equal(ada.id, 'T-249');
   assert.equal(ada.title, '验证安装版实票并安全发布 Spectretta');
 
+  // 仅有 codex_ticket_N 路径、无 session 绑定：不关联。
+  assert.equal(resolveLinkedTicket(
+    { id: '01a25650-1111-7222-8333-444455556666', agentPath: '/root/codex_ticket_248', nickname: 'Boyle' },
+    readTicketIndex(null, now, tickets),
+  ), null);
+
   // sessionId 命中多票：不猜。
   const amb = resolveLinkedTicket(
-    { id: '01a2564f-68cb-7462-a8f8-09ae501c87ab', agentPath: '/root/other' },
+    { id: boyleSid, agentPath: '/root/other' },
     readTicketIndex(null, now, [
-      { id: 'T-1', title: '甲', sessionId: '01a2564f-68cb-7462-a8f8-09ae501c87ab' },
-      { id: 'T-2', title: '乙', sessionId: '01a2564f-68cb-7462-a8f8-09ae501c87ab' },
+      { id: 'T-1', title: '甲', sessionId: boyleSid },
+      { id: 'T-2', title: '乙', sessionId: boyleSid },
     ]),
   );
   assert.equal(amb, null);
 
   assert.equal(titleOf({ nickname: '', agentPath: '/root/codex_ticket_1' }), FALLBACK_TITLE);
-  assert.equal(ticketIdFromAgentPath('/root/codex_ticket_248'), 'T-248');
+});
+
+test('T-255：主仓 ledger.lastSessionId 可精确命中 T-248 实票全名', () => {
+  const spectretta = 'D:\\01_Projects\\Active\\Spectretta';
+  const ledgerPath = path.join(spectretta, '.team', 'ledgers', 'T-248.json');
+  assert.ok(fs.existsSync(ledgerPath), '主仓应有 T-248 ledger');
+  const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  assert.equal(ledger.lastSessionId, '01a2564f-68cb-7462-a8f8-09ae501c87ab');
+
+  const index = readTicketIndex(spectretta);
+  const linked = resolveLinkedTicket(
+    { id: ledger.lastSessionId, agentPath: '/root/codex_ticket_248', nickname: 'Boyle' },
+    index,
+  );
+  assert.ok(linked);
+  assert.equal(linked.id, 'T-248');
+  assert.equal(linked.title, '实票验证 Codex GPT 子会话的可见证据');
+
+  // 同路径尾号、不同 session：不得命中。
+  assert.equal(resolveLinkedTicket(
+    { id: '01a25650-1111-7222-8333-444455556666', agentPath: '/root/codex_ticket_248', nickname: 'Boyle' },
+    index,
+  ), null);
+
+  assert.equal(
+    titleOf({ nickname: 'Boyle', agentPath: '/root/codex_ticket_248' }, linked),
+    '实票验证 Codex GPT 子会话的可见证据',
+  );
 });
 
 test('Codex 工单点击走线程深链，非法 id 不打开', async () => {

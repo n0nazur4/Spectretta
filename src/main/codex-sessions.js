@@ -240,13 +240,6 @@ function turnState(file, stat, seedCwd = '') {
   return result;
 }
 
-/** agent_path 叶名 `codex_ticket_248` → `T-248`；其它路径不算精确关联。 */
-function ticketIdFromAgentPath(agentPath) {
-  const leaf = path.posix.basename(String(agentPath || '').replace(/\\/g, '/'));
-  const match = leaf.match(CODEX_TICKET_PATH_RE);
-  return match ? `T-${match[1]}` : '';
-}
-
 /** slug / UUID / 下划线标识不能当用户可见标题。 */
 function isOpaqueLabel(value) {
   const text = String(value || '').trim();
@@ -267,38 +260,67 @@ function stripDupPrefix(title, prefix) {
   return oneLine(text.replace(new RegExp(`^(?:${escaped}\\s*[·•|:：\\-/]+\\s*)+`, 'i'), ''), 120) || text;
 }
 
+function pushSessionBinding(bySession, sidRaw, entry) {
+  const sid = oneLine(sidRaw, 80).toLowerCase();
+  if (!UUID_RE.test(sid) || !entry) return;
+  if (!bySession.has(sid)) bySession.set(sid, []);
+  const bucket = bySession.get(sid);
+  if (!bucket.some((hit) => hit && hit.id === entry.id)) bucket.push(entry);
+}
+
+/** 只收录完整 UUID 的显式绑定：ticket/assignment/launch/ledger.lastSessionId。 */
+function indexTicketRecord(raw, byId, bySession) {
+  if (!raw || typeof raw !== 'object') return;
+  const id = oneLine(raw.id || raw.ticketId, 40);
+  if (!/^T-\d+$/i.test(id)) return;
+  const title = oneLine(raw.title || raw.sessionLabel, 80);
+  const entry = byId.get(id.toUpperCase()) || { id: id.toUpperCase(), title: '' };
+  if (title && !isOpaqueLabel(title)) entry.title = title;
+  else if (!entry.title) entry.title = title;
+  byId.set(entry.id, entry);
+
+  for (const key of ['sessionId', 'session_id', 'lastSessionId']) {
+    pushSessionBinding(bySession, raw[key], entry);
+  }
+  const assignment = asObject(raw.assignment) || {};
+  const launch = asObject(raw.launch) || {};
+  for (const sid of [
+    assignment.sessionId, launch.sessionId,
+    asObject(launch.headless) && launch.headless.sessionId,
+  ]) {
+    pushSessionBinding(bySession, sid, entry);
+  }
+}
+
+/** 只读 `.team/ledgers/T-*.json` 的 lastSessionId；不猜票号、不读路径叶名。 */
+function attachLedgerBindings(projectRoot, byId, bySession) {
+  const root = projectRoot ? path.resolve(String(projectRoot)) : '';
+  if (!root) return;
+  const dir = path.join(root, '.team', 'ledgers');
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_) { return; }
+  for (const name of names) {
+    if (!/^T-\d+\.json$/i.test(name)) continue;
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+    } catch (_) { continue; }
+    const ticketId = oneLine((data && data.ticketId) || name.replace(/\.json$/i, ''), 40);
+    indexTicketRecord({
+      id: ticketId,
+      title: (byId.get(ticketId.toUpperCase()) || {}).title || '',
+      lastSessionId: data && data.lastSessionId,
+    }, byId, bySession);
+  }
+}
+
 function readTicketIndex(projectRoot, now = Date.now(), injected = null) {
   if (injected && typeof injected === 'object') {
     const byId = new Map();
     const bySession = new Map();
     const list = Array.isArray(injected) ? injected
       : (Array.isArray(injected.tickets) ? injected.tickets : Object.values(injected));
-    for (const raw of list) {
-      if (!raw || typeof raw !== 'object') continue;
-      const id = oneLine(raw.id, 40);
-      if (!/^T-\d+$/i.test(id)) continue;
-      const title = oneLine(raw.title || raw.sessionLabel, 80);
-      const entry = { id: id.toUpperCase(), title };
-      byId.set(entry.id, entry);
-      for (const key of ['sessionId', 'session_id']) {
-        const sid = oneLine(raw[key], 80).toLowerCase();
-        if (UUID_RE.test(sid)) {
-          if (!bySession.has(sid)) bySession.set(sid, []);
-          bySession.get(sid).push(entry);
-        }
-      }
-      const assignment = asObject(raw.assignment) || {};
-      const launch = asObject(raw.launch) || {};
-      for (const sid of [
-        assignment.sessionId, launch.sessionId,
-        asObject(launch.headless) && launch.headless.sessionId,
-      ]) {
-        const key = oneLine(sid, 80).toLowerCase();
-        if (!UUID_RE.test(key)) continue;
-        if (!bySession.has(key)) bySession.set(key, []);
-        bySession.get(key).push(entry);
-      }
-    }
+    for (const raw of list) indexTicketRecord(raw, byId, bySession);
     return { byId, bySession };
   }
   const root = projectRoot ? path.resolve(String(projectRoot)) : '';
@@ -315,25 +337,18 @@ function readTicketIndex(projectRoot, now = Date.now(), injected = null) {
     tickets = [];
   }
   const index = readTicketIndex(null, now, tickets);
+  attachLedgerBindings(root, index.byId, index.bySession);
   ticketCache.set(cacheKey, { ...index, at: now });
   if (ticketCache.size > 16) ticketCache.delete(ticketCache.keys().next().value);
   return index;
 }
 
 /**
- * 只做精确关联：agent_path 的 codex_ticket_N，或唯一 sessionId 命中。
- * 同名多票、多 session 命中一律不猜。
+ * 只做精确关联：唯一完整 sessionId（含 ledger.lastSessionId 显式绑定）。
+ * 禁止用 agent_path / codex_ticket_N / 同名 / 同 slug 猜票。
  */
 function resolveLinkedTicket(meta, index) {
-  const byId = index && index.byId instanceof Map ? index.byId : new Map();
   const bySession = index && index.bySession instanceof Map ? index.bySession : new Map();
-  const fromPath = ticketIdFromAgentPath(meta && meta.agentPath);
-  if (fromPath) {
-    const hit = byId.get(fromPath.toUpperCase());
-    if (hit && hit.title && !isOpaqueLabel(hit.title)) return hit;
-    // 路径已精确指向票号，但 PM 缺标题：仍返回 id，标题走本地化回退。
-    if (fromPath) return hit || { id: fromPath.toUpperCase(), title: '' };
-  }
   const sid = oneLine(meta && meta.id, 80).toLowerCase();
   if (!UUID_RE.test(sid)) return null;
   const hits = bySession.get(sid) || [];
@@ -369,10 +384,12 @@ function titleOf(meta, linked = null) {
   return FALLBACK_TITLE;
 }
 
+/**
+ * 列表/悬停会直接展示 id：关联票用 T-N；无票用人话标题，禁止 UUID 短前缀。
+ */
 function itemIdOf(meta, linked) {
   if (linked && linked.id) return linked.id;
-  const label = oneLine(meta && meta.nickname, 40) || '子Agent';
-  return `${label}:${String(meta.id || '').slice(0, 8)}`;
+  return titleOf(meta, null);
 }
 
 /**
@@ -409,12 +426,18 @@ function ticketItems(options = {}) {
     seen.add(meta.id.toLowerCase());
     const idleSec = Math.max(0, Math.round((now - turn.at) / 1000));
     const linked = resolveLinkedTicket(meta, index);
-    const label = meta.nickname || (linked ? linked.id : oneLine(meta.id, 12));
+    const label = (meta.nickname && !isOpaqueLabel(meta.nickname))
+      ? meta.nickname
+      : (linked ? linked.id : FALLBACK_TITLE);
+    const id = itemIdOf(meta, linked);
+    let title = titleOf(meta, linked);
+    // 悬停/chip 会拼 id · title；无票且两者相同只留一侧，避免「Cicero · Cicero」。
+    if (!linked && title && id === title) title = '';
     out.push({
       // 精确关联时用票号；打开线程仍只认 sessionId（完整 UUID）。
-      id: itemIdOf(meta, linked),
+      id,
       source: 'codex',
-      title: titleOf(meta, linked),
+      title,
       host: 'codex',
       hostLabel: 'Codex',
       character: 'codex',
@@ -445,7 +468,7 @@ module.exports = {
   turnState,
   ticketItems,
   titleOf,
-  ticketIdFromAgentPath,
+  itemIdOf,
   isOpaqueLabel,
   resolveLinkedTicket,
   readTicketIndex,
