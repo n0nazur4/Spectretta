@@ -139,11 +139,17 @@ function verifyPackagedUpdater(resources) {
   }
 }
 
-// npm list reports incomplete dependency paths when node_modules is a junction.
-// Give electron-builder a physical production tree with the lockfile's layout.
+// npm list / electron-builder 在 junction 布局下会丢传递依赖路径：
+// 既可能是整个 node_modules 软链，也可能是工作树里每个包各自的 junction。
+// 此时给 electron-builder 一份按 lockfile 落盘的物理生产树。
 function stageLinkedApp(root, workspace, config) {
   const modules = path.join(root, 'node_modules');
-  if (!fs.lstatSync(modules).isSymbolicLink()) return;
+  let linked = false;
+  try { linked = fs.lstatSync(modules).isSymbolicLink(); } catch (_) { linked = false; }
+  if (!linked) {
+    try { linked = fs.lstatSync(path.join(modules, 'electron-updater')).isSymbolicLink(); } catch (_) { linked = false; }
+  }
+  if (!linked) return;
   const app = path.join(workspace, 'app');
   fs.mkdirSync(app);
   for (const folder of ['src', 'assets']) {
@@ -160,8 +166,10 @@ function stageLinkedApp(root, workspace, config) {
     if (metadata.optional && !fs.existsSync(source)) continue;
     const installed = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
     if (installed.version !== metadata.version) throw new Error('Installed version differs from lockfile for ' + name);
-    fs.cpSync(source, path.join(app, name), { recursive: true,
-      filter: file => file === source || path.basename(file) !== 'node_modules' });
+    // 包级 junction 必须解引用，否则 dest 仍指向 Active，嵌套 lock 条目会 src=dest。
+    const real = fs.realpathSync(source);
+    fs.cpSync(real, path.join(app, name), { recursive: true,
+      filter: file => file === real || path.basename(file) !== 'node_modules' });
   }
   config.directories = { ...config.directories, app };
 }
@@ -289,8 +297,9 @@ function writePmCliPayload(root, workspace, appVersion) {
   }
   const pkgFile = path.join(source, 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
-  if (pkg.name !== 'schlenk' || !/^0\.4\.\d+(?:[-+].*)?$/.test(pkg.version)) {
-    throw new Error('Expected Schlenk 0.4.x in ' + source);
+  // T-249/T-252：打包接受已落地的 Schlenk 0.4/0.5（0.5 含 Codex GPT 工单元数据与双 CLI 桥接）。
+  if (pkg.name !== 'schlenk' || !/^0\.[45]\.\d+(?:[-+].*)?$/.test(pkg.version)) {
+    throw new Error('Expected Schlenk 0.4.x or 0.5.x in ' + source);
   }
   const version = pkg.version;
   const target = path.join(workspace, 'pm-cli');
@@ -300,8 +309,47 @@ function writePmCliPayload(root, workspace, appVersion) {
     if (fs.existsSync(path.join(source, name))) fs.cpSync(path.join(source, name), path.join(target, name), { recursive: true });
   }
   fs.copyFileSync(pkgFile, path.join(target, 'package.json'));
+  sanitizeBundledPmCli(target);
   writeJson(path.join(target, 'pm-cli.json'), { schema: 1, appVersion, source: 'schlenk', version });
   return version;
+}
+
+// 发行包内的 Schlenk payload 去掉 docs/scripts 与本机绝对路径，避免把开发机信息打进安装器。
+function sanitizeBundledPmCli(target) {
+  const localPath = /[A-Z]:[\\/](?:Users|01_Projects)[\\/][^\s"'<>`]*/gi;
+  for (const drop of ['docs', 'scripts']) {
+    fs.rmSync(path.join(target, drop), { recursive: true, force: true });
+  }
+  function hasLocalPath(text) {
+    localPath.lastIndex = 0;
+    return localPath.test(text);
+  }
+  function walk(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === '.team' || ent.name === 'node_modules') {
+          fs.rmSync(file, { recursive: true, force: true });
+          continue;
+        }
+        walk(file);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (/\.(?:md|txt)$/i.test(ent.name) || /(?:^|[/\\])(?:team-auto|_gen-|install-dsh|smoke-)/i.test(file)) {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      if (!/\.(?:mjs|js|ps1|json|yml|yaml|cmd)$/i.test(ent.name)) continue;
+      const original = fs.readFileSync(file, 'utf8');
+      if (!hasLocalPath(original)) continue;
+      localPath.lastIndex = 0;
+      const cleaned = original.replace(localPath, '<local-projects>/…');
+      fs.writeFileSync(file, cleaned);
+      if (hasLocalPath(cleaned)) throw new Error('Bundled Schlenk still has machine paths: ' + path.relative(target, file));
+    }
+  }
+  walk(target);
 }
 
 function writeExtension(root, workspace, output, catalog, id) {
@@ -428,4 +476,4 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
   }
 }
 
-module.exports = { verifyPackagedUpdater, stageLinkedApp, componentCatalog, extensionOnlyFiles, installationName, installerConfig, promoteEditions, stageRelease, sha256, KOFFI_NATIVE, verifyKoffiNative, PM_CLI_DIRS, PM_CLI_REQUIRED, pmSourceDir, writePmCliPayload };
+module.exports = { verifyPackagedUpdater, stageLinkedApp, componentCatalog, extensionOnlyFiles, installationName, installerConfig, promoteEditions, stageRelease, sha256, KOFFI_NATIVE, verifyKoffiNative, PM_CLI_DIRS, PM_CLI_REQUIRED, pmSourceDir, writePmCliPayload, sanitizeBundledPmCli };
