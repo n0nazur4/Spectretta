@@ -1,7 +1,7 @@
 'use strict';
 (function () {
   const $ = (s) => document.querySelector(s);
-  const fmtMoney = (v, cur) => (v === null || v === undefined || !Number.isFinite(v)) ? '—' : (cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : '') + (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toFixed(2));
+  const fmtMoney = (v, cur) => (v === null || v === undefined || !Number.isFinite(v)) ? '—' : (cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : (/^[A-Z]{3}$/.test(cur) ? cur + ' ' : '')) + (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toFixed(2));
   const fmtLeft = (sec) => { if (!Number.isFinite(sec)) return ''; const s = Math.max(0, sec); const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}天${h}h` : h ? `${h}h${m}m` : `${m}m`; };
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   // 额度源徽标：官方 harness / 模型 API / 中转。只做静态 chip，颜色来自 tokens.css。
@@ -21,7 +21,7 @@
     const official = p.type === 'gemini' && !s.relay && s.windows?.length;
     if (!official && window.PetUsage.isRelay(p, s)) return [];
     if (s.balance !== null && s.balance !== undefined) return [];
-    return (official && s.geminiModelWindows?.length ? s.geminiModelWindows : s.windows) || [];
+    return (official && s.geminiModelWindows?.length ? s.geminiModelWindows : window.PetUsage.quotaWindows(p, s)) || [];
   };
   const tokenColor = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const projectView = $('#project-view');
@@ -1649,7 +1649,7 @@
   // 丢文本选区、把 #info 滚动位置归零。改成按稳定 key 复用行节点，只补丁真正变化的字段：
   // 数据一字未改就完全不碰 DOM，行集合增删时才增删节点。
   // role / tabindex 让「点击领取」整行可聚焦（panel.html 里那条 .info .row.claim:focus-visible 规则随之生效）。
-  const INFO_ATTRS = ['data-claim', 'title', 'role', 'tabindex'];
+  const INFO_ATTRS = ['data-claim', 'data-detail', 'aria-expanded', 'title', 'role', 'tabindex'];
   const infoRow = (key, cls, k, v, attrs) => ({ key, cls, attrs: attrs || {}, k, v: v || null });
   const attrText = (attrs) => INFO_ATTRS
     .filter((name) => attrs && attrs[name] !== undefined)
@@ -1711,7 +1711,11 @@
     for (const row of rows) {
       let node = live.get(row.key);
       // 同一 key 的行结构变了（有/无 .v）：换新节点。
-      if (node && !!node.__v !== !!row.v) { container.removeChild(node); node = null; }
+      if (node && !!node.__v !== !!row.v) {
+        if (node === ref) ref = node.nextElementSibling;
+        container.removeChild(node);
+        node = null;
+      }
       if (node) patchInfoRow(node, row); else node = createInfoRow(row);
       if (node === ref) ref = ref.nextElementSibling;
       else container.insertBefore(node, ref);
@@ -1732,20 +1736,122 @@
     if (touched === next) { userTouched.delete(key); return false; }
     return true;
   };
+  const expandedQuota = new Set();
+  let latestPanelData = null;
+  function disclosure(key) {
+    return { 'data-detail': key, 'aria-expanded': String(expandedQuota.has(key)), role: 'button', tabindex: '0' };
+  }
+  function openQuotaDetail(key) {
+    if (!latestPanelData) return;
+    if (expandedQuota.has(key)) expandedQuota.delete(key);
+    else expandedQuota.add(key);
+    markDirty();
+    render(latestPanelData);
+  }
+  function snapshotDetail(s) {
+    return s?.stale ? ' <span class="k">' + esc(window.PetUsage.recordTime(s)) + '</span>' : '';
+  }
+  // 只折叠同一约束下的时间窗。各模型、各资源池和独立赠送额度保留自己的行。
+  function windowScope(p, w) {
+    if (p.type === 'codex' && ['primary', 'secondary'].includes(w.key)) return 'codex';
+    if (p.type === 'minimax' && ['5h', 'weekly'].includes(w.key)) return 'plan';
+    if (p.type === 'zhipu' && w.windowMinutes) return /(?:积分|Token|MCP|额度)$/i.exec(w.label)?.[0] || '';
+    return '';
+  }
+  function quotaWindowGroups(p, windows) {
+    const groups = new Map();
+    for (const [i, w] of windows.entries()) {
+      const scope = windowScope(p, w) || 'window:' + i;
+      if (!groups.has(scope)) groups.set(scope, []);
+      groups.get(scope).push({ w, i });
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => {
+        const used = window.PetUsage;
+        if (used.windowUnavailable(a.w) && used.windowUnavailable(b.w)) {
+          const until = (b.w.resetsAt || 0) - (a.w.resetsAt || 0);
+          if (until) return until;
+        }
+        return (used.remainingPercent(a.w) ?? Infinity) - (used.remainingPercent(b.w) ?? Infinity)
+          || (b.w.windowMinutes || 0) - (a.w.windowMinutes || 0);
+      });
+    }
+    return groups;
+  }
+  function relayRows(sources, d, origin) {
+    const usage = window.PetUsage;
+    const first = sources[0];
+    const name = usage.relayOrigin(first).replace(/^https?:\/\//, '') || first.name;
+    const key = 'site:' + (origin || first.id);
+    const accounts = new Map();
+    for (const p of sources) {
+      const id = usage.walletIdentity(p, d.snapshots[p.id]) || 'route:' + p.id;
+      if (!accounts.has(id)) accounts.set(id, []);
+      accounts.get(id).push(p);
+    }
+    const rows = [];
+    function walletRow(routes, rowKey, summary, label) {
+      // 同一钱包优先取最近成功值。每条线路的错误仍可在设置中检查。
+      const ranked = routes.slice().sort((a, b) => {
+        const aSnap = d.snapshots[a.id], bSnap = d.snapshots[b.id];
+        const rank = s => s?.ok ? (s.stale ? 1 : 2) : 0;
+        return rank(bSnap) - rank(aSnap) || (bSnap?.at || 0) - (aSnap?.at || 0);
+      });
+      const p = ranked[0], s = d.snapshots[p.id];
+      const metric = usage.relayMetric(s);
+      const showAmount = metric.kind === 'balance';
+      const error = s && !s.ok && !s.stale ? usage.errorKind(s.error) : null;
+      const state = error ? 'q-' + error.kind : !s ? 'q-loading' : s.stale ? 'q-stale'
+        : !showAmount ? 'q-missing' : metric.value <= 0 ? 'q-empty' : 'q-ok';
+      const detailKey = summary ? key : rowKey;
+      const canExpand = metric.kind === 'used' || (summary && sources.length > 1);
+      const attrs = canExpand ? disclosure(detailKey) : {};
+      if (error) attrs.title = error.advice;
+      else if (s?.stale) attrs.title = usage.staleNote(s, p);
+      else if (metric.hint) attrs.title = metric.hint;
+      const value = error ? error.label : !s ? '…' : showAmount
+        ? (metric.value === 0 ? '余额为零' : '余额 ' + fmtMoney(metric.value, metric.currency)) : '余额未知';
+      rows.push(infoRow(rowKey, 'row ' + state, (summary ? srcBadge('relay') : '') + esc(label),
+        { cls: error ? 'v err' : 'v', html: esc(value) + snapshotDetail(s) }, attrs));
+      if (expandedQuota.has(detailKey) && metric.kind === 'used') {
+        rows.push(infoRow(rowKey + ':spent', 'row q-detail', '累计已用',
+          { cls: 'v', html: esc(fmtMoney(metric.value, metric.currency)) }));
+      }
+    }
+    const routeLabel = (p) => {
+      const tools = Object.entries(d.quotaRoutes || {}).filter(([, route]) => route?.id === p.id && route.mode === 'matched').map(([tool]) => tool);
+      const name = tools.join('、') || p.name;
+      return name && (tools.length || sources.filter(source => source.name === name).length === 1)
+        ? name : '线路 ' + (sources.indexOf(p) + 1);
+    };
+    if (accounts.size === 1) {
+      walletRow(sources, key, true, name);
+      if (sources.length > 1 && expandedQuota.has(key)) {
+        rows.push(infoRow(key + ':routes', 'row q-detail', esc(sources.map(routeLabel).join('、'))));
+      }
+    } else {
+      rows.push(infoRow(key, 'row q-group', srcBadge('relay') + esc(name),
+        { cls: 'v', html: sources.length + ' 条线路' }, disclosure(key)));
+      if (expandedQuota.has(key)) {
+        for (const routes of accounts.values()) walletRow(routes, key + ':' + routes[0].id, false, routes.map(routeLabel).join('、'));
+      }
+    }
+    return rows;
+  }
   function render(d) {
+    latestPanelData = d;
     const ap = d.config.appearance; const rows = [];
     const pal = d.colors || ['--color-primary', '--color-text', '--color-hint'].map(tokenColor);
     // 三个根变量是整文档样式失效：值没变就不写。
     setRootVar('--line', pal[0]); setRootVar('--text', pal[1]); setRootVar('--hint', pal[2]);
-    const cur = (d.characters || []).find((c) => c.id === d.character);
-    // 当前宿主的 harness 类型：排他只认官方源，通用可接 API/中转（轻量文字，不抢徽标位置）。
-    const harness = d.currentHarness;
+    // 快捷面板只留当前活动，已匹配的来源放进悬停说明。
     const bound = d.quotaRoute?.mode === 'matched' && (d.config.providers || []).find(p => p.enabled && p.id === d.quotaRoute.id);
-    const harnessHint = bound ? ' · 额度 ' + (bound.name || bound.id)
-      : harness ? (harness.kind === 'exclusive' ? ' · 仅官方' : ' · 可接 API') : '';
-    setText($('#why'), (cur ? cur.name : (d.character || '')) + (d.why ? ' · ' + d.why : '') + harnessHint);
+    const why = String(d.why || '').replace(/^最近用过 /, '最近使用 ').replace(/^前台是 /, '当前窗口 ');
+    setText($('#why'), why);
+    $('#why').title = bound ? '额度来源 ' + (bound.name || bound.id) : '';
     const families = d.providerFamilies || {};
-    const badgeFor = (p) => srcBadge(familyKind(families[p.type]));
+    const badgeFor = (p) => srcBadge(familyKind(d.providerFamilyById && p.id in d.providerFamilyById
+      ? d.providerFamilyById[p.id] : families[p.type]));
     const nowSec = Date.now() / 1000;
     // 送额度待领取 / 额度卡住的出路提示：点一下标记已读，停止重复提醒
     // 卡住提示与常规额度行指向同一个源时不再单起一行（同一个源两行、口径还会打架）；
@@ -1779,7 +1885,23 @@
     if (d.quotaRoute?.mode === 'direct') {
       rows.push(infoRow('route:direct', 'row q-missing', 'Gemini CLI · API Key 直连', { cls: 'v stale', html: '额度不可查询' }));
     }
-    for (const p of (d.config.providers || []).filter((x) => d.quotaProviderIds ? d.quotaProviderIds.includes(x.id) : x.enabled)) {
+    const visible = (d.config.providers || []).filter(p => d.quotaProviderIds ? d.quotaProviderIds.includes(p.id) : p.enabled);
+    const sites = new Map();
+    for (const p of visible) {
+      if (!window.PetUsage.isRelay(p, d.snapshots[p.id])) continue;
+      const site = window.PetUsage.relayOrigin(p) || p.id;
+      if (!sites.has(site)) sites.set(site, []);
+      sites.get(site).push(p);
+    }
+    for (const p of visible) {
+      if (window.PetUsage.isRelay(p, d.snapshots[p.id])) {
+        const site = window.PetUsage.relayOrigin(p) || p.id;
+        const sources = sites.get(site);
+        if (sources) rows.push(...relayRows(sources, d, site));
+        sites.delete(site);
+        continue;
+      }
+      if (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, d.snapshots[p.id]).length) continue;
       const s = d.snapshots[p.id]; const led = d.ledgers[p.id];
       const badge = badgeFor(p);
       const rowKey = 'p:' + p.id;
@@ -1788,44 +1910,65 @@
         rows.push(infoRow(rowKey, 'row q-missing', badge + esc(p.name) + ' · API Key 直连', { cls: 'v stale', html: '额度不可查询' }));
         continue;
       }
-      if (!s.ok && !s.stale) { const ek = window.PetUsage.errorKind(s.error); const stateClass = s.unconfigured ? 'q-missing' : 'q-' + ek.kind; rows.push(infoRow(rowKey, 'row ' + stateClass, badge + esc(p.name), { cls: s.unconfigured ? 'v stale' : 'v err', attrs: { title: String(s.error ?? '') }, html: s.unconfigured ? '未配置' : esc(ek.label + (ek.advice ? ' · ' + ek.advice : '')) })); continue; }
-      const geminiOfficial = p.type === 'gemini' && !s.relay && s.windows?.length;
-      if (!geminiOfficial && window.PetUsage.isRelay(p, s)) {
-        const metric = window.PetUsage.relayMetric(s, led);
-        const known = Number.isFinite(metric.value);
-        const used = metric.kind === 'used';
-        const detail = used ? window.PetUsage.providerHostname(p) : '';
-        rows.push(infoRow(rowKey, 'row ' + (s.stale ? 'q-stale' : 'q-ok'), badge + esc(p.name), { cls: s.stale ? 'v stale' : 'v', attrs: { title: String(metric.hint ?? '') }, html: (known ? `${metric.label} ${fmtMoney(metric.value, metric.currency)}` : '余额不可查询') + (detail ? ` <span class="k">${esc(detail)}</span>` : '') }));
+      if (!s.ok && !s.stale) {
+        const error = window.PetUsage.errorKind(s.error);
+        if (!s.unconfigured) rows.push(infoRow(rowKey, 'row q-' + error.kind, badge + esc(p.name),
+          { cls: 'v err', html: esc(error.label) }, { title: error.advice }));
+        continue;
       }
-      else if (s.balance !== null && s.balance !== undefined) rows.push(infoRow(rowKey, 'row ' + (s.stale ? 'q-stale' : 'q-ok'), badge + esc(p.name), { cls: s.stale ? 'v stale' : 'v', html: fmtMoney(s.balance, s.currency) + (led && led.todayUsage ? ` <span class="k">今 -${fmtMoney(led.todayUsage, s.currency)}</span>` : '') }));
-      else {
-        const windows = (geminiOfficial && s.geminiModelWindows?.length ? s.geminiModelWindows : s.windows) || [];
-        for (let i = 0; i < windows.length; i++) {
-          const w = windows[i];
-          const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()} · ` : '';
-          const reset = w.resetsAt ? `${fmtLeft(w.resetsAt - nowSec)}后${w.resetsAtLabel || '重置'}` : '';
-          const hot = w.usedPercent >= (Number(p.warnPercent) || 90);
-          // usedPercent 是「已用」口径，裸百分比会被读成「剩余」，因此补前缀。
-          const percent = geminiOfficial ? `剩 ${Math.round(100 - w.usedPercent)}%` : `已用 ${Math.round(w.usedPercent)}%`;
-          // 出路提示合并进来的这行自己就是「标记已读」入口：点一下停止提醒，键盘 Enter/Space 同价。
+      if (Number.isFinite(s.balance)) {
+        const state = s.stale ? 'q-stale' : s.balance <= 0 ? 'q-empty' : 'q-ok';
+        const value = s.balance === 0 ? '余额为零' : fmtMoney(s.balance, s.currency);
+        rows.push(infoRow(rowKey, 'row ' + state, badge + esc(p.name), { cls: 'v', html: esc(value) + snapshotDetail(s)
+          + (led?.todayUsage ? ' <span class="k">今日消耗 ' + esc(fmtMoney(led.todayUsage, s.currency)) + '</span>' : '') },
+          s.stale ? { title: window.PetUsage.staleNote(s, p) } : {}));
+        continue;
+      }
+      const windows = quotaWindowRows(d, p.id);
+      const geminiOfficial = p.type === 'gemini' && !s.relay;
+      const packs = p.type === 'qoder' ? (s.extra?.dedicated || []).filter(q => q?.available && Number.isFinite(q.remaining)) : [];
+      if (p.type === 'qoder' && s.extra?.addOn?.available && Number.isFinite(s.extra.addOn.remaining)) {
+        packs.unshift({ ...s.extra.addOn, name: '加量包' });
+      }
+      for (const [scope, group] of quotaWindowGroups(p, windows)) {
+        const detailKey = rowKey + ':' + scope;
+        const canExpand = group.length > 1 || packs.length > 0;
+        const open = expandedQuota.has(detailKey);
+        for (const [position, item] of group.entries()) {
+          const { w, i } = item;
+          if (position && !open) continue;
+          const left = window.PetUsage.remainingPercent(w);
+          if (left === null) continue;
+          const exhausted = window.PetUsage.windowUnavailable(w);
+          const hot = !exhausted && 100 - left >= (Number(p.warnPercent) || 90);
+          const state = s.stale ? 'q-stale' : exhausted ? 'q-empty' : hot ? 'q-hot' : 'q-ok';
+          const pct = geminiOfficial ? '剩 ' + Math.round(left) + '%' : '已用 ' + Math.round(100 - left) + '%';
+          const value = exhausted ? (left === 0 ? '已用尽' : '不可用') : pct;
+          const recovery = w.resetsAt > nowSec ? fmtLeft(w.resetsAt - nowSec) + '后' + (w.resetsAtLabel || '重置') : '';
           const entry = stuckClaim.get(p.id + '|' + (w.key || w.group || ''));
-          // 同组多行时只有 usedPercent 最高的那一行是「标记已读」入口，其余同组行只留出路文案。
-          const claim = entry && entry.idx === i ? entry.claim : null;
-          const tip = [Number.isFinite(w.remaining) ? `剩余 ${w.remaining.toLocaleString()}` : '', percent, w.resetsAt ? `重置/过期 ${new Date(w.resetsAt * 1000).toLocaleString()}` : '', entry && entry.claim.advice].filter(Boolean).join(' · ');
-          const rowAttrs = claim ? { 'data-claim': claim.key, title: tip + ' · 点一下标记已读，停止提醒', role: 'button', tabindex: '0' } : (entry ? { title: tip } : {});
-          rows.push(infoRow(rowKey + ':w' + i, 'row ' + (s.stale ? 'q-stale' : hot ? 'q-hot' : 'q-ok'), badge + esc(p.name) + ' ' + esc(w.label), { cls: 'v' + (s.stale ? ' stale' : '') + (hot ? ' hot' : ''), attrs: entry ? {} : (tip ? { title: tip } : {}), html: percent + ` <span class="k">${rem}${reset}</span>` }, rowAttrs));
+          const claim = entry?.idx === i ? entry.claim : null;
+          const tip = [pct, Number.isFinite(w.remaining) ? '剩余 ' + w.remaining.toLocaleString() : '',
+            entry?.claim.advice, s.stale ? window.PetUsage.staleNote(s, p) : ''].filter(Boolean).join(' · ');
+          const attrs = !position && canExpand ? disclosure(detailKey) : {};
+          if (tip) attrs.title = tip;
+          let action = '';
+          if (claim) {
+            const actionText = '点一下标记已读，停止提醒';
+            if (attrs['data-detail']) {
+              if (open) action = '<button type="button" data-claim="' + esc(claim.key) + '">标记已读</button>';
+            } else {
+              Object.assign(attrs, { 'data-claim': claim.key, role: 'button', tabindex: '0', title: tip + ' · ' + actionText });
+            }
+          }
+          const detail = [!s.stale && Number.isFinite(w.remaining) && !exhausted ? '剩 ' + w.remaining.toLocaleString() : '',
+            s.stale ? window.PetUsage.recordTime(s) : recovery].filter(Boolean).join(' · ');
+          const windowKey = canExpand && !position ? detailKey + ':summary' : rowKey + ':w' + i;
+          rows.push(infoRow(windowKey, 'row ' + state, (position ? '' : badge + esc(p.name) + ' ') + esc(w.label),
+            { cls: 'v' + (exhausted ? ' exhausted' : hot ? ' hot' : ''), html: esc(value) + (detail ? ' <span class="k">' + esc(detail) + '</span>' : '') }, attrs));
+          if (action) rows.push(infoRow(rowKey + ':ack:' + i, 'row q-detail', action));
         }
-      }
-      // 快照只是变旧时给出截至时间；刷新失败（无数据或带错误）仍显示失败并沿用最近值。
-      const staleNote = s.stale ? window.PetUsage.staleNote(s, p) : null;
-      if (staleNote) {
-        const failed = !s.ok || !!s.error;
-        const noteClass = failed ? 'q-' + window.PetUsage.errorKind(s.error).kind : 'q-stale';
-        rows.push(infoRow(rowKey + ':stale', 'row ' + noteClass, badge + esc(p.name), {
-          cls: 'v' + (failed ? ' err' : ' stale'),
-          html: esc(staleNote),
-          attrs: failed && s.error ? { title: String(s.error) } : {},
-        }));
+        if (open) packs.forEach((q, i) => rows.push(infoRow(rowKey + ':pack:' + i, 'row q-detail',
+          esc(q.name || '专属包'), { cls: 'v', html: '剩 ' + q.remaining.toLocaleString() })));
       }
     }
     syncInfo($('#info'), rows.length ? rows : [infoRow('empty', 'row', '还没有启用的数据源', null)]);
@@ -1833,7 +1976,7 @@
     // auto 永远在列；选中的角色被隐藏时下拉安全回落到「自动」（配置回退由主进程统一完成）。
     const availChars = d.availableCharacters || d.characters || [];
     const sel = $('[data-cfg=character]');
-    const charOptions = '<option value="auto">自动（跟随 agent）</option>' + availChars.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
+    const charOptions = '<option value="auto">自动（跟随工具）</option>' + availChars.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
     // 可选项集合没变就不重建（展开中的下拉框不被合上）；选中值单独同步，值也没变就完全不碰。
     if (charOptions !== charSync.html) { sel.innerHTML = charOptions; charSync.html = charOptions; }
     const wantChar = (!ap.character || ap.character === 'auto' || availChars.some((c) => c.id === ap.character)) ? (ap.character || 'auto') : 'auto';
@@ -1905,7 +2048,7 @@
     if (quitBtn) {
       setText(quitBtn, quitArmed ? '确认退出' : '退出');
       if (quitBtn.classList) quitBtn.classList.toggle('quit-armed', quitArmed);
-      quitBtn.setAttribute('aria-label', quitArmed ? '确认退出 ToolPerch' : '退出 ToolPerch');
+      quitBtn.setAttribute('aria-label', quitArmed ? '确认退出 Spectretta' : '退出 Spectretta');
     }
     if (quitCancel) quitCancel.hidden = !quitArmed;
   }
@@ -1932,14 +2075,24 @@
     if (a && (a.dataset.act === 'quit' || a.dataset.act === 'quit-cancel')) return;
     setQuitArmed(false);
   });
-  document.addEventListener('click', (e) => { const c = e.target.closest('[data-claim]'); if (!c) return; window.pet.send('gift:claim', c.dataset.claim); });
+  document.addEventListener('click', (e) => {
+    const claim = e.target.closest('[data-claim]');
+    if (claim) { window.pet.send('gift:claim', claim.dataset.claim); return; }
+    const toggle = e.target.closest('[data-detail]');
+    if (toggle) openQuotaDetail(toggle.dataset.detail);
+  });
   // 「点击领取」整行是 role=button：键盘 Enter / Space 与点击等价。
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
-    const c = e.target && e.target.closest ? e.target.closest('[data-claim]') : null;
-    if (!c || c.getAttribute('role') !== 'button') return;
-    e.preventDefault();
-    window.pet.send('gift:claim', c.dataset.claim);
+    const c = e.target?.closest?.('[data-claim]');
+    const toggle = e.target?.closest?.('[data-detail]');
+    if (c?.getAttribute('role') === 'button') {
+      e.preventDefault();
+      window.pet.send('gift:claim', c.dataset.claim);
+    } else if (toggle) {
+      e.preventDefault();
+      openQuotaDetail(toggle.dataset.detail);
+    }
   });
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape') { setQuitArmed(false); window.pet.send('panel:close'); } });
   window.pet.on('data', render);

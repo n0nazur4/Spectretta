@@ -46,8 +46,6 @@ function rateLimited(dir) {
       if (j && (j.paywallTrigger === 'work_rate_limit_exceeded' || /rate_limit/.test(String(j.paywallTrigger || '')))) return true;
     }
   }
-  const st = readJson(path.join(dir, 'conversation-statuses.json'));
-  for (const v of Object.values(st || {})) if (v === 'blocked') return true;
   return false;
 }
 function safeParse(s) { try { return JSON.parse(s); } catch (_) { return null; } }
@@ -79,8 +77,8 @@ async function fetchSnapshot(p) {
   if (!fs.existsSync(dir)) { s.error = '没找到 Kimi 桌面版数据（未安装，或还没打开过 Kimi）'; return s; }
 
   const models = readModels(dir);
-  const usageKey = latestConversation(readJson(path.join(dir, 'conversation-context-usage.json')));
   const usageAll = readJson(path.join(dir, 'conversation-context-usage.json')) || {};
+  const usageKey = latestConversation(usageAll);
   const usage = usageKey ? usageAll[usageKey] : null;
   const modelAll = readJson(path.join(dir, 'conversation-kimi-work-models.json')) || {};
   const modelKey = (usageKey && modelAll[usageKey] && modelAll[usageKey].modelKey) || (Object.values(modelAll)[0] || {}).modelKey || null;
@@ -93,22 +91,22 @@ async function fetchSnapshot(p) {
   if (models.length) s.models = models.map((m) => m.name);
 
   const used = num(usage && usage.contextUsage, null);
-  if (used !== null) s.windows.push({ key: 'context', label: '上下文', usedPercent: Math.round(used * 1000) / 10, resetsAt: null });
+  if (used !== null) s.extra.contextUsedPercent = Math.round(used * 1000) / 10;
   const wall = rateLimited(dir);
-  if (wall) s.windows.push({ key: 'work', label: 'Work 额度', usedPercent: 100, resetsAt: null });
+  if (wall) s.extra.pastLimit = true;
 
   const level = membershipLevel(path.dirname(dir));
   if (level !== null) { s.plan = '会员 L' + level; s.extra.membershipLevel = level; }
 
   s.ok = true;
   s.source = 'local';
-  s.at = statMtime(path.join(dir, 'conversation-context-usage.json')) || Date.now();
-  s.fraction = used !== null ? Math.max(0, Math.min(1, 1 - used)) : null;
+  s.at = Date.parse(usage?.updatedAt) || statMtime(path.join(dir, 'conversation-context-usage.json')) || Date.now();
+  s.fraction = null;
   s.lines = [];
   if (used !== null || modelName) {
     s.lines.push(modelName ? `Kimi Work · ${modelName}${tl ? `（推理${tl}）` : ''}` : 'Kimi Work 未选模型');
-    if (used !== null) s.lines.push(`上下文已用 ${Math.round(used * 100)}% · 剩 ${Math.round((num(usage.remainingContextTokens) || 0) / 1000)}k tokens`);
-    s.lines.push(wall ? 'Work 额度已用完，等下个周期刷新' : '最近没撞额度墙');
+    if (used !== null) s.lines.push('上次会话上下文已用 ' + Math.round(used * 100) + '%');
+    if (wall) s.lines.push('会话曾报告限流');
   } else {
     s.lines.push('还没开过 Kimi Work 会话');
   }

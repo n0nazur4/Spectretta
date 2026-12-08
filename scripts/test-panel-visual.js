@@ -170,8 +170,8 @@ test('quota error kinds keep the five-state copy', () => {
   for (const [error, kind, label, advice] of cases) {
     assert.deepEqual(usage.errorKind(error), { kind, label, advice });
   }
-  assert.match(panelJs, /stateClass = s\.unconfigured \? 'q-missing' : 'q-' \+ ek\.kind/);
-  for (const state of ['q-ok', 'q-stale', 'q-hot', 'q-missing', 'q-auth', 'q-rate', 'q-network', 'q-unknown', 'q-loading']) {
+  assert.match(panelJs, /if \(!s\.unconfigured\) rows\.push\(infoRow\(rowKey, 'row q-' \+ error\.kind/);
+  for (const state of ['q-ok', 'q-stale', 'q-hot', 'q-missing', 'q-auth', 'q-rate', 'q-network', 'q-unknown', 'q-loading', 'q-empty']) {
     assert.match(panelCss, new RegExp('\\.info \\.row\\.' + state), state + ' presentation class missing');
   }
 });
@@ -1641,7 +1641,7 @@ test('quota source badges are static chips in the rail and panel', () => {
   assert.match(charRailJs, /BADGE_LABEL = \{ official: '官方', api: 'API', relay: '中转', open: '通用' \}/);
   assert.match(charRailJs, /entry\.harnessKind === 'exclusive' \? '仅官方' : '可接 API'/);
   assert.match(panelJs, /const familyKind = \(family\) =>/);
-  assert.match(panelJs, /const badgeFor = \(p\) => srcBadge\(familyKind\(families\[p\.type\]\)\)/);
+  assert.match(panelJs, /d\.providerFamilyById\[p\.id\] : families\[p\.type\]/);
   assert.match(read('pet.js'), /function sourceBadgeText\(family\)/);
   assert.match(read('pet.js'), /官方额度不可读/);
   assert.match(read('settings.js'), /data-harness-kind=/);
@@ -1999,7 +1999,7 @@ test('quota source badges are static chips in the rail and panel', () => {
   assert.match(charRailJs, /BADGE_LABEL = \{ official: '官方', api: 'API', relay: '中转', open: '通用' \}/);
   assert.match(charRailJs, /entry\.harnessKind === 'exclusive' \? '仅官方' : '可接 API'/);
   assert.match(panelJs, /const familyKind = \(family\) =>/);
-  assert.match(panelJs, /const badgeFor = \(p\) => srcBadge\(familyKind\(families\[p\.type\]\)\)/);
+  assert.match(panelJs, /d\.providerFamilyById\[p\.id\] : families\[p\.type\]/);
   assert.match(read('pet.js'), /function sourceBadgeText\(family\)/);
   assert.match(read('pet.js'), /官方额度不可读/);
   assert.match(read('settings.js'), /data-harness-kind=/);

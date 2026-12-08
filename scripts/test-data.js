@@ -3768,7 +3768,7 @@ test('panel character dropdown shares the tray caliber: absent characters vanish
   });
   dataHandler(payload('kimi'));
   const sel = query('[data-cfg=character]');
-  assert.match(sel.innerHTML, /<option value="auto">自动（跟随 agent）<\/option>/, 'auto 永远在列');
+  assert.match(sel.innerHTML, /<option value="auto">自动（跟随工具）<\/option>/, 'auto 永远在列');
   assert.match(sel.innerHTML, /Grok 娘 · xAI/);
   assert.match(sel.innerHTML, /Trae/);
   assert.doesNotMatch(sel.innerHTML, /Kimi 娘/, '未安装工具的角色不进下拉（与托盘子菜单同口径）');
@@ -3836,7 +3836,9 @@ test('relay quota card falls back to cumulative usage with the source host, and 
 
   // unlimited 中转站：显示累计已用 + 来源域名 + 该站不提供剩余余额，不能只剩空值。
   let html = card({ ok: true, currency: 'USD', balance: null, usedTotal: 1766.16, extra: { unlimited: true, used: 1766.16 } });
-  assert.match(html, /累计已用 \$1766/);
+  assert.match(html, /余额未知/);
+  assert.doesNotMatch(html, /累计已用 \$1766/);
+  assert.match(html, /aria-expanded="false"/);
   assert.match(html, /chat\.ekti\.cc/);
   // 「该站不提供剩余余额」只在悬停提示里：主行不得出现该串
   assert.doesNotMatch(html.replace(/ title="[^"]*"/g, ''), /该站不提供剩余余额/, '主行不写余额口径');
@@ -3850,7 +3852,7 @@ test('relay quota card falls back to cumulative usage with the source host, and 
 
   // 没有 usedTotal：保持中性不可查询，并带上配置提示。
   html = card({ ok: true, currency: 'USD', balance: null });
-  assert.match(html, /余额不可查询/);
+  assert.match(html, /余额未知/);
   assert.match(html, /需配置系统访问令牌/);
 
   // 网络失败：仍走 q-network，不把失败伪装成不可查询。
@@ -4555,17 +4557,16 @@ test('Kimi Work reports context usage, rate-limit wall, current model and member
     const r = await impl.fetchSnapshot({ id: 'kimi', type: 'kimi', name: 'Kimi', agentDir: dir });
     assert.equal(r.ok, true);
     assert.equal(r.source, 'local');
-    assert.equal(r.windows[0].key, 'context');
-    assert.equal(r.windows[0].usedPercent, 14.9);
-    assert.equal(r.windows[1].key, 'work');
-    assert.equal(r.windows[1].usedPercent, 100);
+    assert.deepEqual(r.windows, []);
+    assert.equal(r.extra.contextUsedPercent, 14.9);
+    assert.equal(r.extra.pastLimit, true);
     assert.equal(r.extra.model, 'K3.1 Pro');
     assert.equal(r.extra.thinking, '高');
     assert.deepEqual(r.models, ['K3.1 Pro', 'K2.8 Preview']);
     assert.equal(r.plan, '会员 L10');
     assert.match(r.lines.join(' '), /K3\.1 Pro（推理高）/);
-    assert.match(r.lines.join(' '), /额度已用完/);
-    assert.equal(r.fraction, 1 - 0.14867782592773438);
+    assert.match(r.lines.join(' '), /曾报告限流/);
+    assert.equal(r.fraction, null);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -4575,8 +4576,9 @@ test('Kimi without a rate-limit hit shows a healthy wall line; never-used instal
     const impl = require('../src/main/providers/kimi');
     const r = await impl.fetchSnapshot({ id: 'kimi', type: 'kimi', name: 'Kimi', agentDir: dir });
     assert.equal(r.ok, true);
-    assert.equal(r.windows.length, 1);
-    assert.match(r.lines.join(' '), /最近没撞额度墙/);
+    assert.equal(r.windows.length, 0);
+    assert.equal(r.extra.pastLimit, undefined);
+    assert.doesNotMatch(r.lines.join(' '), /额度已用完|最近没撞额度墙/);
     const empty = path.join(root, 'empty-agent');
     fs.mkdirSync(empty);
     const r2 = await impl.fetchSnapshot({ id: 'kimi', type: 'kimi', name: 'Kimi', agentDir: empty });
