@@ -2,12 +2,12 @@
 // 统一的 HTTP 请求：优先用 Electron net（走 Chromium 网络栈、系统代理），失败/不可用时退回 Node fetch
 const { net } = require('electron');
 
-async function request(url, { method = 'GET', headers = {}, body, timeoutMs = 20000, json = true, useNode = false } = {}) {
+async function request(url, { method = 'GET', headers = {}, body, timeoutMs = 20000, json = true, useNode = false, redirect = 'follow' } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const f = (!useNode && net && net.fetch) ? net.fetch.bind(net) : fetch;
-    const res = await f(url, { method, headers, body, signal: ctrl.signal, redirect: 'follow' });
+    const res = await f(url, { method, headers, body, signal: ctrl.signal, redirect });
     const text = await res.text();
     let data = null;
     if (json) { try { data = JSON.parse(text); } catch (_) { data = null; } }

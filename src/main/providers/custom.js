@@ -12,6 +12,7 @@ function parse(p, d) {
 }
 
 async function fetchSnapshot(p) {
+  if (p.adapter === 'ccswitch-usage') return require('./relay-usage').fetchSnapshot(p);
   if (p.adapter === 'codeswitch0011') return require('./codeswitch0011').fetchSnapshot(p);
   const { request } = require('../http');
   const s = base(p);

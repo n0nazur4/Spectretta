@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { AGENT_PRESETS, defaultConfig } = require('./config');
+const ccUsage = require('./cc-switch-usage');
 
 const HOME = process.env.USERPROFILE || '';
 function readText(p) { try { return fs.readFileSync(p, 'utf8'); } catch (_) { return ''; } }
@@ -38,25 +39,6 @@ function claudeSettingsCandidates() {
     }
   }
   return out;
-}
-
-// cc-switch 的 sqlite 里 settings_config 是明文 JSON，直接扫字符串找 BASE_URL / TOKEN 对
-function ccSwitchCandidates() {
-  const f = path.join(HOME, '.cc-switch', 'cc-switch.db');
-  if (!exists(f)) return [];
-  let buf;
-  try { buf = fs.readFileSync(f); } catch (_) { return []; }
-  const text = buf.toString('latin1');
-  const out = [];
-  const re = /"ANTHROPIC_BASE_URL"\s*:\s*"([^"]+)"[^{}]{0,400}?"(?:ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)"\s*:\s*"([^"]+)"/g;
-  let m;
-  while ((m = re.exec(text))) out.push({ baseUrl: m[1], apiKey: m[2], from: 'cc-switch (claude)' });
-  const re2 = /"(?:ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)"\s*:\s*"([^"]+)"[^{}]{0,400}?"ANTHROPIC_BASE_URL"\s*:\s*"([^"]+)"/g;
-  while ((m = re2.exec(text))) out.push({ baseUrl: m[2], apiKey: m[1], from: 'cc-switch (claude)' });
-  const re3 = /"OPENAI_API_KEY"\s*:\s*"([^"]+)"[\s\S]{0,600}?base_url\s*=\s*\\?"([^"\\]+)/g;
-  while ((m = re3.exec(text))) out.push({ baseUrl: m[2], apiKey: m[1], from: 'cc-switch (codex)' });
-  const seen = new Set();
-  return out.filter((c) => { const k = c.baseUrl + '|' + c.apiKey; if (seen.has(k)) return false; seen.add(k); return true; });
 }
 
 // ZCode（智谱桌面 agent）自己的 provider 配置里有 Z.ai / bigmodel 的 API Key
@@ -114,10 +96,13 @@ function classify(baseUrl) {
 }
 
 function scan() {
-  const relays = [...claudeSettingsCandidates(), ...ccSwitchCandidates()];
+  const ccRows = ccUsage.discover(HOME);
+  const configuredUsage = ccRows.filter((r) => r.adapter === ccUsage.ADAPTER);
+  const relays = [...claudeSettingsCandidates(), ...ccRows.filter((r) => !r.adapter)];
   return {
     deepseek: findDeepSeekKey(),
     relays: [
+      ...configuredUsage,
       ...relays.map((r) => ({ ...r, type: classify(r.baseUrl) })),
       ...zcodeCandidates().map((r) => ({ ...r, type: 'zhipu' })),
       ...geminiCandidates().map((r) => ({ ...r, type: 'gemini' })),
@@ -168,6 +153,15 @@ function keyAccountMatches(p, payload) {
   return !!p && p.type === payload.type
     && (!payload.baseUrl || !p.baseUrl || p.baseUrl === payload.baseUrl)
     && (!payload.auth || !p.auth || p.auth === payload.auth);
+}
+
+function configuredUsageMatch(providers, seed) {
+  const matches = providers.filter((provider) => provider && ccUsage.sameAccount(provider, seed));
+  const imported = matches.find((provider) => provider.type === 'custom' && provider.adapter === ccUsage.ADAPTER);
+  if (imported) return imported;
+  const legacy = matches.filter((provider) => ['newapi', 'openai'].includes(provider.type)
+    && !provider.adapter && !provider.accessToken && !provider.userId);
+  return legacy.length === 1 ? legacy[0] : null;
 }
 
 function loginAccountPath(type, p) {
@@ -241,6 +235,7 @@ function collect(cfg, opts = {}) {
   const data = cfg && cfg.data ? cfg.data : (cfg || {});
   const providers = Array.isArray(data.providers) ? data.providers : [];
   const seen = Array.isArray(data.providersSeen) ? data.providersSeen : [];
+  const off = new Set(Array.isArray(data.providersOff) ? data.providersOff : []);
   const agentList = Array.isArray(data.agents) ? data.agents : [];
   const scanned = opts.scan || scan();
   const presets = Array.isArray(opts.presets) ? opts.presets : AGENT_PRESETS;
@@ -261,7 +256,28 @@ function collect(cfg, opts = {}) {
   for (const d of scanned.deepseek || []) {
     keySeeds.push({ type: 'deepseek', baseUrl: '', apiKey: d.key, auth: '', source: d.from || '本机' });
   }
+  const configuredUsage = (scanned.relays || []).filter((r) => r.adapter === ccUsage.ADAPTER
+    && ccUsage.validEndpoint(r.baseUrl, r.usageUrl));
+  const usageAccountIds = new Set();
+  for (const seed of configuredUsage) {
+    const id = planId('key', ccUsage.ADAPTER, new URL(seed.usageUrl).href, seed.apiKey);
+    if (usedIds.has(id)) continue;
+    const match = configuredUsageMatch(providers, seed);
+    const stableId = 'ccswitch-' + id;
+    const target = match ? match.id : stableId;
+    if (!match && (removed(stableId) || off.has(stableId))) continue;
+    // Preserve an existing route URL when adding a query to that same account.
+    const baseUrl = match?.baseUrl || seed.baseUrl;
+    const apply = { type: 'custom', adapter: ccUsage.ADAPTER, baseUrl, apiKey: seed.apiKey, usageUrl: seed.usageUrl };
+    const state = match && (!match.enabled || off.has(match.id)) ? 'off'
+      : (match && match.adapter === apply.adapter && match.usageUrl === apply.usageUrl ? 'imported' : 'importable');
+    usageAccountIds.add(target);
+    push({ id, kind: 'key', type: 'custom', name: '中转站余额 · ' + new URL(baseUrl).hostname,
+      source: 'CC Switch', state, providerId: target, note: stateNote(state) }, apply);
+  }
+
   for (const r of scanned.relays || []) {
+    if (r.adapter || configuredUsage.some((seed) => ccUsage.sameAccount(seed, r))) continue;
     const type = r.type === 'official' ? 'newapi' : r.type;
     keySeeds.push({ type, baseUrl: r.baseUrl || '', apiKey: r.apiKey || '', auth: r.auth || '', source: r.from || '本机' });
   }
@@ -270,6 +286,7 @@ function collect(cfg, opts = {}) {
     if (usedIds.has(id)) continue;
     const match = providers.find((p) => keyAccountMatches(p, seed)) || null;
     const target = match ? match.id : defaultProviderId(seed);
+    if (usageAccountIds.has(target) && match && ccUsage.sameAccount(match, seed)) continue;
     if (!match && removed(target)) continue;
     const holds = !!match && String(match.apiKey || '') === String(seed.apiKey || '');
     // 同一槽位（同类型、同地址或一方为空）已经是另一个 Key：不是「可导入」，是冲突。
@@ -368,6 +385,22 @@ function applyPlan(ids, opts = {}) {
       continue;
     }
 
+    if (payload.adapter === ccUsage.ADAPTER) {
+      if (item.state === 'off') continue;
+      const target = configuredUsageMatch(providers, payload);
+      if (target) {
+        Object.assign(target, payload);
+        updated.push(target.id);
+      } else {
+        const account = { id: item.providerId, name: item.name, enabled: true, character: meta.custom?.defaultCharacter,
+          lowBalance: 1, warnPercent: 90, ...payload };
+        providers.push(account);
+        added.push(account.id);
+      }
+      data.providersSeen = [...new Set([...(Array.isArray(data.providersSeen) ? data.providersSeen : []), 'ccswitch-' + id])];
+      continue;
+    }
+
     // key：与设置页「填入」同一套合并规则
     let target = providers.find((p) => keyAccountMatches(p, payload)) || null;
     if (target && !overwrite && String(target.apiKey || '') && String(target.apiKey) !== String(payload.apiKey || '')) { skipped.push(item.id); continue; }
@@ -396,6 +429,16 @@ function applyPlan(ids, opts = {}) {
   return { added, updated, skipped };
 }
 
+// 升级时仅补种已明确配置的 CC Switch 余额查询，沿用导入计划的防重与停用规则。
+function importConfiguredUsage(config, opts = {}) {
+  const relays = (opts.relays || ccUsage.discover(HOME)).filter((row) => row.adapter === ccUsage.ADAPTER);
+  if (!relays.length) return { added: [], updated: [], skipped: [] };
+  const planOptions = { config, scan: { relays }, presets: [] };
+  const ids = buildPlan(config, planOptions)
+    .filter((item) => item.type === 'custom' && item.state === 'importable').map((item) => item.id);
+  return applyPlan(ids, planOptions);
+}
+
 // 设置页「导入」tab 用的摘要：{ at, autoImport, accounts, tools }，只含元信息。
 function summary(cfg, opts = {}) {
   const data = cfg && cfg.data ? cfg.data : (cfg || {});
@@ -408,4 +451,4 @@ function summary(cfg, opts = {}) {
   };
 }
 
-module.exports = { scan, classify, buildPlan, applyPlan, summary };
+module.exports = { scan, classify, buildPlan, applyPlan, importConfiguredUsage, summary };
