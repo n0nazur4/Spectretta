@@ -23,7 +23,7 @@ const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-teamboard-shot-'));
 const PRELOAD = path.join(PROFILE, 'mock-preload.js');
 
 const NOW = new Date().toISOString();
-const GOAL = '优化 AI 桌宠消息气泡文字排版与操作小气泡的整体观感';
+const GOAL = '优化 Spectretta消息气泡文字排版与操作小气泡的整体观感';
 
 const TREE = (completed, total) => ({
   kind: 'goal', id: 'project', title: GOAL, label: '项目目标', statusLabel: '进行中',

@@ -6,21 +6,20 @@ const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const COMPONENT_IDS = ['model-api', 'handoff'];
-const SHARED_FILES = new Set(['src/renderer/tokens.css']);
+const SHARED_FILES = new Set(['src/renderer/tokens.css', 'src/renderer/tooltip.css', 'src/renderer/tooltip.js']);
 // koffi 3.x 的原生模块在可选的平台包里，主包不带它；asar 里的 koffi 找不到 .node 会让
 // winsnap 整体退化为不可用：前台窗口识别不了（Cursor 等所有工具），一键交接也取不到来源。
 // 发布时把平台原生模块放进 resources/koffi/<triplet>，koffi 自己会从 resourcesPath 找到它。
 const KOFFI_NATIVE = Object.freeze({ from: path.join('node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64'), to: path.join('koffi', 'win32_x64') });
-// 内置 PM 命令行：project-team-pm 是零依赖纯 JS CLI，随基础包离线内置。
-// 源目录默认 ai-pet 仓库的兄弟目录 project-team-pm（TEAM_PM_SRC 可覆盖）；payload 进 resources/pm-cli，不进 asar。
-const PM_CLI_DIRS = Object.freeze(['bin', 'skill', 'src', 'adapters', 'templates']);
-const PM_CLI_REQUIRED = Object.freeze(['bin/team.mjs', 'skill/scripts/team.mjs', 'src/board.mjs']);
+// Schlenk 运行于项目工作目录，包内始终保留旧调用方使用的 bin/team.mjs。
+const PM_CLI_DIRS = Object.freeze(['bin', 'skill', 'src', 'adapters', 'templates', 'scripts', 'services', 'docs']);
+const PM_CLI_REQUIRED = Object.freeze(['src/board.mjs', 'bin/team.mjs', 'bin/schlenk.mjs', 'skill/scripts/team.mjs', 'skill/pm-rules.json']);
 
 function pmSourceDir(root) {
-  if (process.env.TEAM_PM_SRC) return process.env.TEAM_PM_SRC;
-  const schlenkDir = path.resolve(root, '..', 'schlenk');
-  if (fs.existsSync(schlenkDir)) return schlenkDir;
-  return path.resolve(root, '..', 'project-team-pm');
+  if (process.env.TEAM_PM_SRC) return path.resolve(process.env.TEAM_PM_SRC);
+  const candidates = [path.resolve(root, '..', 'schlenk')];
+  if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', 'schlenk'));
+  return candidates.find(dir => fs.existsSync(path.join(dir, 'bin', 'schlenk.mjs'))) || candidates[0];
 }
 
 function sha256(file) {
@@ -209,6 +208,21 @@ function verifyBase(output, catalog, { directoryOnly = false } = {}) {
   if (!pmCliMeta || pmCliMeta.appVersion !== catalog.appVersion) {
     throw new Error('Bundled PM CLI version does not match the release');
   }
+  // Exercise the executable from the installed payload with no source checkout or live board as cwd.
+  const project = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'spectretta-schlenk-'));
+  try {
+    const cli = path.join(pmCli, 'bin', 'schlenk.mjs');
+    const env = { ...process.env, USERPROFILE: project, APPDATA: project, LOCALAPPDATA: project };
+    delete env.NODE_PATH;
+    delete env.NODE_OPTIONS;
+    const opts = { cwd: project, env, encoding: 'utf8', timeout: 20000, windowsHide: true, stdio: 'pipe' };
+    execFileSync(process.execPath, [cli, 'init'], opts);
+    const board = JSON.parse(execFileSync(process.execPath, [cli, 'status', '--json'], opts));
+    if (!Array.isArray(board.workers) || !Array.isArray(board.hosts)) throw new Error('Invalid bundled Schlenk board');
+    console.log('Bundled Schlenk ' + pmCliMeta.version + ' returned a project board');
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
   const { listPackage } = require('@electron/asar');
   const appArchive = path.join(resources, 'app.asar');
   const asarFiles = new Set(listPackage(appArchive).map(name => name.replace(/\\/g, '/').replace(/^\//, '')));
@@ -258,7 +272,7 @@ function writeComponentPayload(root, workspace, catalog, id) {
   return payload;
 }
 
-// 把 project-team-pm 的 CLI payload 落到 workspace/pm-cli：这是基础包 extraResources 的打包来源。
+// 把 Schlenk 的 CLI payload 落到 workspace/pm-cli：这是基础包 extraResources 的打包来源。
 // 源缺关键文件就构建失败（不静默跳过），否则打出的包 PM 不可用。
 function writePmCliPayload(root, workspace, appVersion) {
   const source = pmSourceDir(root);
@@ -266,20 +280,22 @@ function writePmCliPayload(root, workspace, appVersion) {
     const file = path.join(source, name);
     let ok = false;
     try { ok = fs.lstatSync(file).isFile(); } catch (_) { ok = false; }
-    if (!ok) throw new Error('project-team-pm CLI source missing ' + name + ' (set TEAM_PM_SRC to its checkout): ' + file);
+    if (!ok) throw new Error('Schlenk CLI source missing ' + name + ' (set TEAM_PM_SRC to its checkout): ' + file);
   }
   const pkgFile = path.join(source, 'package.json');
-  let version = '';
-  try { version = String(JSON.parse(fs.readFileSync(pkgFile, 'utf8')).version || ''); } catch (_) { /* 下面统一报错 */ }
-  if (!version) throw new Error('project-team-pm package.json missing or has no version: ' + pkgFile);
+  const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+  if (pkg.name !== 'schlenk' || !/^0\.4\.\d+(?:[-+].*)?$/.test(pkg.version)) {
+    throw new Error('Expected Schlenk 0.4.x in ' + source);
+  }
+  const version = pkg.version;
   const target = path.join(workspace, 'pm-cli');
   fs.rmSync(target, { recursive: true, force: true });
   fs.mkdirSync(target, { recursive: true });
   for (const name of PM_CLI_DIRS) {
-    fs.cpSync(path.join(source, name), path.join(target, name), { recursive: true });
+    if (fs.existsSync(path.join(source, name))) fs.cpSync(path.join(source, name), path.join(target, name), { recursive: true });
   }
   fs.copyFileSync(pkgFile, path.join(target, 'package.json'));
-  writeJson(path.join(target, 'pm-cli.json'), { schema: 1, appVersion, source: 'project-team-pm', version });
+  writeJson(path.join(target, 'pm-cli.json'), { schema: 1, appVersion, source: 'schlenk', version });
   return version;
 }
 
@@ -291,12 +307,12 @@ function writeExtension(root, workspace, output, catalog, id) {
   fs.writeFileSync(path.join(stage, 'Install.cmd'), commandFor('Install'));
   fs.writeFileSync(path.join(stage, 'Uninstall.cmd'), commandFor('Uninstall'));
   fs.writeFileSync(path.join(stage, 'README.txt'),
-    'ToolPerch ' + catalog.appVersion + ' / ' + id + '\r\n\r\n' +
-    'Install the matching ToolPerch base first. Extract the entire ZIP, open Install.cmd,\r\n' +
-    'then restart ToolPerch and enable the component in Settings.\r\n' +
-    'To remove it, open Uninstall.cmd and restart ToolPerch. Your settings are kept.\r\n');
-  const label = id === 'model-api' ? 'Model-API' : 'Handoff';
-  const name = 'ToolPerch-' + label + '-' + catalog.appVersion + '.zip';
+    (id === 'handoff' ? 'Spectretta Relay ' : 'Spectretta Model API ') + catalog.appVersion + '\r\n\r\n' +
+    'Install the matching Spectretta base first. Extract the entire ZIP, open Install.cmd,\r\n' +
+    'then restart Spectretta and enable the component in Settings.\r\n' +
+    'To remove it, open Uninstall.cmd and restart Spectretta. Your settings are kept.\r\n');
+  const label = id === 'model-api' ? 'Model-API' : 'Relay';
+  const name = 'Spectretta-' + label + '-' + catalog.appVersion + '.zip';
   archiveDirectory(stage, path.join(output, name));
   return name;
 }
@@ -350,7 +366,7 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
     stageLinkedApp(root, workspace, config);
     writeJson(configPath, config);
     execFileSync(process.execPath, [require.resolve('electron-builder/out/cli/cli.js'), '--config', configPath,
-      '--win', directoryOnly ? '--dir' : 'nsis'], { cwd: root, stdio: 'inherit', windowsHide: true });
+      '--win', directoryOnly ? '--dir' : 'nsis', '--publish', 'never'], { cwd: root, stdio: 'inherit', windowsHide: true });
     verifyBase(output, catalog, { directoryOnly });
     if (directoryOnly) return { version: pkg.version, resources: path.join(output, 'win-unpacked', 'resources') };
 
@@ -368,6 +384,17 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
     fs.copyFileSync(basePath, path.join(staged, baseName));
     fs.copyFileSync(basePath, path.join(staged, 'setup.exe'));
     const extensions = COMPONENT_IDS.map(id => writeExtension(root, workspace, staged, catalog, id));
+    // Older clients read latest.yml from the same release. Ship its named installer and differential map together.
+    const latest = require('js-yaml').load(fs.readFileSync(path.join(output, 'latest.yml'), 'utf8'));
+    if (latest.version !== pkg.version || latest.path !== baseName || !latest.files?.some(file => file.url === baseName && file.sha512 === latest.sha512)) {
+      throw new Error('Update feed does not point to the versioned Spectretta installer');
+    }
+    const sha512 = createHash('sha512').update(fs.readFileSync(basePath)).digest('base64');
+    if (latest.sha512 !== sha512) throw new Error('Update feed installer checksum mismatch');
+    for (const name of ['latest.yml', baseName + '.blockmap']) {
+      fs.copyFileSync(path.join(output, name), path.join(staged, name));
+      extensions.push(name);
+    }
     const extensionEntries = extensions.map(name => {
       const file = path.join(staged, name);
       return { name, bytes: fs.statSync(file).size, sha256: sha256(file) };

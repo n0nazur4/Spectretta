@@ -67,7 +67,7 @@ function Assert-Payload([string]$Directory, $Files) {
 
     $actual = @(Get-PayloadPaths -Directory $Directory)
     if ($actual.Count -ne $expected.Count -or @($actual | Where-Object { !$expected.ContainsKey($_) }).Count) {
-        throw 'Component contents do not match the installed ToolPerch catalog.'
+        throw 'Component contents do not match the installed Spectretta catalog.'
     }
     foreach ($file in $Files.PSObject.Properties) {
         $digest = [Security.Cryptography.SHA256]::Create()
@@ -102,7 +102,7 @@ function Find-InstallRoot([string]$ExplicitRoot) {
             } finally { $baseKey.Dispose() }
         }
     }
-    throw 'Install the ToolPerch base application before adding a component.'
+    throw 'Install the Spectretta base application before adding a component.'
 }
 
 function Remove-ComponentTree([string]$Directory, [string]$ComponentRoot) {
@@ -126,7 +126,7 @@ $manifest = Read-JsonFile (Join-Path $PSScriptRoot 'component.json')
 $id = $manifest.id
 if ($manifest.schema -ne 1 -or $id -cnotin @('model-api', 'handoff') -or
     $manifest.appVersion -cnotmatch '^\d+\.\d+\.\d+$') {
-    throw 'This is not a ToolPerch component package.'
+    throw 'This is not a Spectretta component package.'
 }
 
 # Retain the application data path from the original release. Keep the script ASCII for Windows PowerShell 5.1.
@@ -140,7 +140,7 @@ $locked = $false
 try {
     try { $locked = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
     catch [Threading.AbandonedMutexException] { $locked = $true }
-    if (!$locked) { throw 'Another ToolPerch component operation is in progress.' }
+    if (!$locked) { throw 'Another Spectretta component operation is in progress.' }
     Assert-PlainPath $destination
     Assert-PlainPath $backup
 
@@ -151,20 +151,20 @@ try {
                 Remove-ComponentTree -Directory $directory -ComponentRoot $componentRoot
             }
         }
-        Write-Host "Removed $id. Restart ToolPerch. Your settings were kept."
+        Write-Host "Removed $id. Restart Spectretta. Your settings were kept."
         return
     }
 
     $basePath = Find-InstallRoot $InstallRoot
     $baseArchive = Join-Path $basePath 'resources\app.asar'
     Assert-PlainPath $baseArchive
-    if (![IO.File]::Exists($baseArchive)) { throw 'ToolPerch base application files were not found.' }
+    if (![IO.File]::Exists($baseArchive)) { throw 'Spectretta base application files were not found.' }
     $catalog = Read-JsonFile (Join-Path $basePath 'resources\component-catalog.json')
     if ($catalog.schema -ne 1 -or $catalog.appVersion -cne $manifest.appVersion) {
-        throw "Install the component that matches ToolPerch $($catalog.appVersion)."
+        throw "Install the component that matches Spectretta $($catalog.appVersion)."
     }
     $entry = $catalog.components.PSObject.Properties[$id]
-    if (!$entry) { throw "Component is not supported by the installed ToolPerch: $id" }
+    if (!$entry) { throw "Component is not supported by the installed Spectretta: $id" }
     $files = $entry.Value.files
     $payload = Join-Path $PSScriptRoot 'payload'
     Assert-Payload -Directory $payload -Files $files
@@ -200,7 +200,7 @@ try {
         }
     }
 
-    Write-Host "Installed $id for ToolPerch $($catalog.appVersion). Restart ToolPerch and enable it in Settings."
+    Write-Host "Installed $id for Spectretta $($catalog.appVersion). Restart Spectretta and enable it in Settings."
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

@@ -81,7 +81,7 @@ async function createPetWindow(bounds, character) {
   const win = new BrowserWindow({
     x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
     show: false, frame: false, transparent: false, backgroundColor: BG, hasShadow: false,
-    resizable: false, skipTaskbar: true, title: 'ToolPerch · 证据桌宠',
+    resizable: false, skipTaskbar: true, title: 'Spectretta · 证据桌宠',
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false },
   });
   win.setMenu(null);
@@ -98,7 +98,7 @@ async function createMenuWindow(kind, character) {
   const win = new BrowserWindow({
     width: 320, height: 420, x: 0, y: 0,
     show: false, frame: false, transparent: false, backgroundColor: BG, hasShadow: false,
-    resizable: false, skipTaskbar: true, title: 'ToolPerch · 证据菜单',
+    resizable: false, skipTaskbar: true, title: 'Spectretta · 证据菜单',
     webPreferences: { contextIsolation: false, nodeIntegration: false, sandbox: false, backgroundThrottling: false },
   });
   win.setMenu(null);
@@ -157,7 +157,7 @@ async function capture(kind, file, character = 'deepseek') {
     stageWin = new BrowserWindow({
       x: workArea.x + 20, y: workArea.y + 20, width: region.width, height: region.height,
       show: false, frame: false, transparent: false, backgroundColor: BG, hasShadow: false,
-      resizable: false, skipTaskbar: true, title: 'ToolPerch · 证据合成',
+      resizable: false, skipTaskbar: true, title: 'Spectretta · 证据合成',
       webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: false, backgroundThrottling: false },
     });
     stageWin.setMenu(null);

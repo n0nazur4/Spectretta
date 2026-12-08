@@ -3,7 +3,7 @@ name: handoff
 description: 用 Git 现场和简短 HANDOFF.md 交接当前任务，保留原始上下文入口供按需检索。用户说交接、handoff、换个 AI 继续时使用。
 ---
 
-# 轻量交接
+# Spectretta Relay · 交接
 
 桌宠日常跨工具转接使用本机会话指针和按需工作树导航。用户明确选择文档交接时运行本技能。Git 管代码事实，HANDOFF.md 只补当前意图、约束和下一步。普通任务不创建 state/、快照、租约或额外日志，不为交接自动 commit、push、stash 或清理工作区。
 

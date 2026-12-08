@@ -59,10 +59,10 @@ test('base build preserves the Windows identity and excludes component files', (
   const config = installerConfig(pkg, catalog, 'catalog.json');
 
   assert.equal(config.appId, 'com.akane503.aipet');
-  assert.equal(config.executableName, 'AI桌宠');
+  assert.equal(config.executableName, 'Spectretta');
   assert.equal(config.nsis.guid, '4e8f21a6-32eb-5d8a-a88a-d78b212439d6');
   assert.equal(config.nsis.deleteAppDataOnUninstall, false);
-  assert.equal(installationName(pkg), 'ToolPerch-Base-' + pkg.version + '.exe');
+  assert.equal(installationName(pkg), 'Spectretta-Base-' + pkg.version + '.exe');
   assert.deepEqual(config.extraResources, [
     { from: 'catalog.json', to: 'component-catalog.json' },
     { from: KOFFI_NATIVE.from, to: KOFFI_NATIVE.to },
@@ -252,4 +252,91 @@ test('junction builds stage locked production packages including nested versions
   assert.equal(JSON.parse(fs.readFileSync(path.join(staged, 'sub/package.json'))).version, '2.0.0');
   assert.equal(fs.existsSync(path.join(staged, 'dev-only')), false);
   assert.equal(config.directories.output, 'dist');
+});
+test('Windows upgrade migrates only owned shortcuts and preserves the startup choice', { skip: process.platform !== 'win32' }, t => {
+  const { execFileSync } = require('node:child_process');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-links-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const helper = path.resolve(__dirname, 'install-shortcuts.ps1');
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$root = $env:SPECTRETTA_LINK_FIXTURE",
+    "$app = Join-Path $root 'Installed app'",
+    "$other = Join-Path $root 'Other app'",
+    "$desktop = Join-Path $root 'Desktop'",
+    "$programs = Join-Path $root 'Programs'",
+    "$startup = Join-Path $root 'Startup'",
+    "foreach ($dir in @($app, $other, $desktop, $programs, $startup)) { [void][IO.Directory]::CreateDirectory($dir) }",
+    "$old = Join-Path $app 'AI桌宠.exe'",
+    "$new = Join-Path $app 'Spectretta.exe'",
+    "$foreign = Join-Path $other 'AI桌宠.exe'",
+    "foreach ($exe in @($old, $new, $foreign)) { [IO.File]::WriteAllText($exe, 'fixture') }",
+    "$ws = New-Object -ComObject WScript.Shell",
+    "function Make-Link($dir,$name,$target,$argsText='') { $lnk=$ws.CreateShortcut((Join-Path $dir ($name+'.lnk'))); $lnk.TargetPath=$target; $lnk.Arguments=$argsText; $lnk.Save() }",
+    "$params = @{ InstallRoot=$app; Desktop=$desktop; Programs=$programs; Startup=$startup }",
+    "Make-Link $desktop 'ToolPerch' $old",
+    "Make-Link $desktop 'AI 桌宠' $foreign",
+    "Make-Link $desktop 'Spectretta' $new",
+    "Make-Link $programs 'ToolPerch' $old",
+    "Make-Link $programs 'AI 桌宠' $old",
+    "Make-Link $programs 'Spectretta' $new",
+    "Make-Link $startup 'AI 桌宠' $old '--startup'",
+    "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
+    "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
+    "foreach ($dir in @($desktop,$programs,$startup)) { $p=Join-Path $dir 'Spectretta.lnk'; if(!(Test-Path $p) -or $ws.CreateShortcut($p).TargetPath -ine $new){throw 'Missing new shortcut'} }",
+    "if ($ws.CreateShortcut((Join-Path $startup 'Spectretta.lnk')).Arguments -ne '--startup') { throw 'Lost startup arguments' }",
+    "if ((Get-ChildItem $programs).Count -ne 1 -or (Get-ChildItem $startup).Count -ne 1) { throw 'Duplicate legacy links' }",
+    "if ($ws.CreateShortcut((Join-Path $desktop 'AI 桌宠.lnk')).TargetPath -ine $foreign) { throw 'Foreign shortcut was modified' }",
+    "& $env:SPECTRETTA_LINK_HELPER -Mode Uninstall @params",
+    "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
+    "if ((Get-ChildItem $startup | Measure-Object).Count) { throw 'Startup should remain off' }",
+  ].join('\n');
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')], {
+    windowsHide: true, timeout: 15000, stdio: 'pipe',
+    env: { ...process.env, SPECTRETTA_LINK_FIXTURE: fixture, SPECTRETTA_LINK_HELPER: helper },
+  });
+});
+
+test('transfer component contains the shared scripts and styles referenced by its HTML', () => {
+  const { COMPONENT_FILES } = require('../src/main/components');
+  const html = fs.readFileSync(path.join(__dirname, '../src/renderer/transfer.html'), 'utf8');
+  for (const [, relative] of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+    const asset = path.posix.normalize(path.posix.join('src/renderer', relative));
+    assert.ok(COMPONENT_FILES.handoff.includes(asset), asset);
+  }
+});
+
+
+test('installer stops only legacy processes under its installation directory', { skip: process.platform !== 'win32' }, async t => {
+  const { spawn, execFileSync } = require('node:child_process');
+  const { once } = require('node:events');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-process-'));
+  const children = [];
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode) return;
+      const finished = once(child, 'exit');
+      child.kill();
+      await finished;
+    }));
+    fs.rmSync(fixture, { recursive: true, force: true });
+  });
+  for (const name of ['upgrade', 'unrelated']) {
+    const dir = path.join(fixture, name);
+    fs.mkdirSync(dir);
+    const file = path.join(dir, 'AI桌宠.exe');
+    fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'ping.exe'), file);
+    const child = spawn(file, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
+    children.push(child);
+    await once(child, 'spawn');
+  }
+  const stopped = once(children[0], 'exit');
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+    path.resolve(__dirname, 'install-shortcuts.ps1'), '-Mode', 'Stop', '-InstallRoot', path.join(fixture, 'upgrade')],
+  { windowsHide: true, timeout: 15000, stdio: 'pipe' });
+  // Resolves only when the matching process has actually exited.
+  assert.throws(() => process.kill(children[0].pid, 0), { code: 'ESRCH' });
+  await stopped;
+  assert.doesNotThrow(() => process.kill(children[1].pid, 0));
 });

@@ -58,7 +58,7 @@ const TICKET = (id, nodeId, status, rawStatus, title, extra = {}) => ({
 });
 
 const PROJECT = {
-  name: 'AI 桌宠',
+  name: 'Spectretta',
   goal: '让桌宠把额度、任务和进度一眼看清',
   root: 'C:/fixture/control',
   currentRoot: 'C:/fixture/control',
