@@ -268,21 +268,25 @@
     return row;
   }
 
+  // 真实绑定工单号（T-123）；昵称 / UUID / 旧短缀一律不算票。
+  function isBoundTicketId(id) {
+    return /^T-\d+$/i.test(String(id || ''));
+  }
+
   // T-078：「在干什么」一行 —— 用户最想先看到的信息，放在位置与时间之下、额度之上。
-  // 工单存在时才显示查看入口。
+  // 有票写票号+标题并可点；无票管理会话蓝行只写「打开管理会话」，不回填昵称/工单/UUID。
   function workRow(entry) {
     const row = document.createElement('div');
     row.className = 'tip-work';
     const chip = entry.chip || null;
     const ticket = chip || (Array.isArray(entry.tickets) ? entry.tickets[0] : null) || null;
-    if (chip) {
-      const task = tipPart('div', 'tip-task', [entry.chip.id, entry.chip.title].filter(Boolean).join(' · '));
-      watchTruncation(task, task.textContent, 'height');
-      row.append(task);
-    } else if (ticket) {
+    const bound = !!(ticket && isBoundTicketId(ticket.id));
+    if (bound) {
       const task = tipPart('div', 'tip-task', [ticket.id, ticket.title].filter(Boolean).join(' · '));
       watchTruncation(task, task.textContent, 'height');
       row.append(task);
+    } else if (ticket && ticket.id) {
+      row.append(tipPart('div', 'tip-task', '打开管理会话'));
     }
     const progress = progressText(entry);
     if (progress) row.append(tipPart('div', 'tip-progress', progress));
@@ -290,11 +294,14 @@
     // chip 只有 id/source/title：泳道从 tickets 里同一张工单取，保证与工单卡的载荷一致。
     const original = (entry.tickets || []).find(item => item.id === ticket.id && item.source === ticket.source) || ticket;
     const lane = original.lane;
-    return makeClickable(row, ['打开工单 ' + ticket.id, ticket.title, progress].filter(Boolean).join(' · '), {
+    const openLabel = bound
+      ? ['打开工单 ' + ticket.id, ticket.title, progress].filter(Boolean).join(' · ')
+      : '打开管理会话';
+    return makeClickable(row, openLabel, {
       kind: 'item', id: ticket.id, source: ticket.source, host: original.host || entry.host,
       character: original.character || entry.character, lane, project: original.project || entry.project || '',
-      sessionId: original.sessionId || '',
-      parentSession: original.parentSession || '',
+      sessionId: original.sessionId || entry.sessionId || '',
+      parentSession: original.parentSession || entry.parentSession || '',
     }, 'work');
   }
 
@@ -357,8 +364,10 @@
         // 项目、工单号、标题、模型、额度源、额度这些关键字段都保留，只是不再各占一整行。
         const workTicket = entry.chip || (Array.isArray(entry.tickets) ? entry.tickets[0] : null);
         const activity = entry.recentActivityLabel || entry.lastActivityLabel || '';
-        // 会话名常常就是工单号本身：工单号已经在「在干什么」行里，这里不再重复一遍。
-        const sessionText = workTicket && session === workTicket.id ? '' : session;
+        // 仅真实工单号与会话名相同时才省略；无票管理会话昵称留在灰行（项目 · 昵称 · 时间）。
+        const sessionText = workTicket && isBoundTicketId(workTicket.id) && session === workTicket.id
+          ? ''
+          : session;
         const where = [entry.project, sessionText, activity ? '最近活动 ' + activity : ''].filter(Boolean).join(' · ');
         if (where) tipBox.append(whereRow(entry, where));
         if (workTicket) tipBox.append(workRow(entry));
