@@ -253,3 +253,55 @@ test('Codex rail scopes the actual cwd and only dated execution can renew a live
   append('event_msg',{type:'token_count'},now);
   assert.equal(codexTurnActive(home,now,root),false);
 });
+
+test('large Codex rollout metadata selects the same relay account in the foreground, including junction projects', t => {
+  const model = require('../src/main/harness-model');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-codex-account-'));
+  t.after(() => { model.clearCache(); fs.rmSync(home, { recursive: true, force: true }); });
+  const project = path.join(home, 'project');
+  const sibling = path.join(home, 'other');
+  const alias = path.join(home, 'project-alias');
+  fs.mkdirSync(project);
+  fs.mkdirSync(sibling);
+  fs.symlinkSync(project, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const scope = process.platform === 'win32' ? alias.toUpperCase() : alias;
+  const dir = path.join(home, '.codex');
+  const now = new Date();
+  const sessions = path.join(dir, 'sessions', String(now.getFullYear()), String(now.getMonth()+1).padStart(2,'0'), String(now.getDate()).padStart(2,'0'));
+  fs.mkdirSync(sessions, { recursive: true });
+  function add(name, cwd, provider, padding) {
+    const file = path.join(sessions, 'rollout-' + name + '.jsonl');
+    const payload = {cwd, instructions:'大'.repeat(padding), model_provider:provider};
+    fs.writeFileSync(file, JSON.stringify({type:'session_meta',payload}) + '\n');
+    return file;
+  }
+  const large = add('large', project, 'custom', 9500);
+  fs.truncateSync(large, 65 * 1024 * 1024);
+  fs.appendFileSync(large,'\n'+JSON.stringify({type:'turn_context', payload:{model:'observed-large'}})+'\n');
+  add('sibling', sibling, 'other', 0);
+  const url = 'https://relay.invalid/v1';
+  fs.writeFileSync(path.join(dir,'config.toml'), 'model_provider="default"\n[model_providers.custom]\nbase_url="'+url+'"\nenv_key="FIXTURE_KEY"\n');
+  const env = {FIXTURE_KEY:'fixture-b'};
+  const providers = ['a','b'].map(id => ({id, type:'newapi', baseUrl:url, apiKey:'fixture-'+id,enabled:true}));
+  const routes = root => detectQuotaRoutes({providers}, {home,env,projectRoot:root});
+  const chosen = routes(scope);
+  assert.deepEqual(chosen.codex,{mode:'matched',id:'b'});
+  assert.equal(model.read({harness:'codex',home,projectRoot:scope}).model,'observed-large');
+  const first = mainSource.indexOf('function focusedQuotaRoute(');
+  const last = mainSource.indexOf('function launchCharacterFor(', first);
+  const focused = vm.runInNewContext(mainSource.slice(first,last) + "\nfocusedQuotaRoute('codex')", {
+    foreground:{tool:'codex',character:'codex'}, recent:{}, quotaRoutes:chosen, enabledProviders:()=>providers,
+  });
+  assert.deepEqual({...focused},{tool:'codex',mode:'matched',id:'b'});
+  assert.deepEqual(routes(null).codex,{mode:'unmatched'},'two recent projects selected different providers');
+  env.FIXTURE_KEY = 'no-account';
+  assert.deepEqual(routes(scope).codex,{mode:'unmatched'},'a matching endpoint alone cannot select a key');
+  env.FIXTURE_KEY = 'fixture-b';
+  const competing = add('competing', project, 'openai', 0);
+  assert.deepEqual(routes(scope).codex,{mode:'unmatched'},'concurrent providers in one project');
+  fs.unlinkSync(competing);
+  const invalid = add('oversize', project, 'openai', 200000);
+  assert.deepEqual(routes(scope).codex,{mode:'unmatched'},'unreadable recent metadata cannot fall back to a different provider');
+  fs.unlinkSync(invalid);
+  assert.deepEqual(routes(scope).codex,{mode:'matched',id:'b'});
+});
