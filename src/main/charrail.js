@@ -19,12 +19,11 @@ const path = require('node:path');
 
 const { diffRadar } = require('./team-radar');
 const harnessRegistry = require('../shared/harness-kind');
-const { errorKind } = require('../shared/usage');
+const { quotaWindows, remainingPercent, windowUnavailable } = require('../shared/usage');
 const { fmtMoney } = require('./providers/util');
 
 const COLLAPSED = 3;
 const EXPANDED = 6;
-const ROSTER_LIMIT = 10;
 const TEXT_MAX = 24;
 const BUBBLE_MS = 6000;
 const BUBBLE_DEDUPE_MS = 5 * 60 * 1000;
@@ -87,40 +86,25 @@ function modelOnly(label) {
  * 当前宿主的实时额度摘要。与 pet/panel 同口径：matched 源优先用它的余额/窗口，
  * 不能再用 PM radar 的旧 provider（否则模型是 Kimi K3、额度源却还是 zhipu）。
  */
-function liveQuota(live, host) {
+function liveQuota(live) {
   const snapshot = asObject(live.snapshot);
-  if (!snapshot) {
-    return { state: 'unknown', percent: null, amountLabel: '', availability: live.providerId ? '正在读取额度' : '' };
-  }
-  if (!snapshot.ok) {
-    return {
-      state: 'unknown', percent: null, amountLabel: '',
-      // 排他 harness 读不到官方数值时不暗示用户去配第三方 API。
-      availability: harnessRegistry.isExclusive(host) ? '官方额度不可读' : (errorKind(snapshot.error).label || '额度不可读'),
-    };
-  }
+  const unknown = { state: 'unknown', percent: null, amountLabel: '', availability: '' };
+  if (!snapshot?.ok || snapshot.stale || snapshot.error) return unknown;
   if (Number.isFinite(snapshot.balance)) {
-    const low = Number.isFinite(live.lowBalance) ? live.lowBalance : null;
+    const balance = snapshot.balance;
     return {
-      state: low !== null && snapshot.balance < low ? 'low' : 'ok',
-      percent: null,
-      amountLabel: fmtMoney(snapshot.balance, snapshot.currency),
-      availability: '',
+      state: balance <= 0 ? 'exhausted' : Number.isFinite(live.lowBalance) && balance < live.lowBalance ? 'low' : 'ok',
+      percent: null, amountLabel: fmtMoney(balance, snapshot.currency), availability: '',
     };
   }
-  const windows = (Array.isArray(snapshot.windows) ? snapshot.windows : [])
-    .filter((window) => window && Number.isFinite(window.usedPercent));
-  if (windows.length) {
-    const used = Math.max(...windows.map((window) => window.usedPercent));
-    const warn = Number.isFinite(live.warnPercent) ? live.warnPercent : 90;
-    return {
-      state: used >= 100 ? 'exhausted' : used >= warn ? 'low' : 'ok',
-      percent: Math.round(Math.max(0, Math.min(100, 100 - used))),
-      amountLabel: '',
-      availability: '',
-    };
-  }
-  return { state: 'unknown', percent: null, amountLabel: '', availability: '额度不可读' };
+  const windows = quotaWindows({ id: live.providerId, type: live.providerType || snapshot.type }, snapshot)
+    .filter((w) => remainingPercent(w) !== null || windowUnavailable(w));
+  if (!windows.length) return unknown;
+  const left = Math.min(...windows.map((window) => remainingPercent(window) ?? 0));
+  return {
+    state: windows.some(windowUnavailable) ? 'exhausted' : 100 - left >= (live.warnPercent || 90) ? 'low' : 'ok',
+    percent: Math.round(left), amountLabel: '', availability: '',
+  };
 }
 
 function iso(now) {
@@ -203,57 +187,12 @@ function compareTickets(a, b) {
   return String(a.id).localeCompare(String(b.id), 'zh-CN');
 }
 
-/** 召唤花名册里没有工单的角色也要有一格：灰状态、额度未知。 */
-function rosterPlaceholder(character, label) {
-  return {
-    host: character,
-    harness: character,
-    label: oneLine(label, 40) || character,
-    harnessLabel: oneLine(label, 40) || character,
-    harnessKind: harnessRegistry.harnessKind(character).kind,
-    character,
-    project: '',
-    session: '',
-    sessionLabel: '',
-    parentSession: '',
-    observedModel: '',
-    observedModelLabel: '未知',
-    observedModelSource: '',
-    observedAt: '',
-    harnessModel: '',
-    quotaSource: '',
-    quotaSourceLabel: '',
-    quotaSourceKind: null,
-    state: 'idle',
-    stateLabel: '未检测到活动',
-    placeholder: true,
-    reason: '',
-    count: 0,
-    extra: 0,
-    confirmCount: 0,
-    pendingCount: 0,
-    chip: null,
-    worktree: '',
-    lastActivityAt: '',
-    lastActivityLabel: '',
-    quota: {
-      state: 'unknown', percent: null, headroom: null, free: false,
-      note: '', model: '', modelLabel: '未知', observedModel: '', observedModelSource: '',
-      harnessModel: '', source: '', sourceLabel: '', sourceKind: null, ratePerHour: null, rateLabel: '', amountLabel: '', availability: '',
-    },
-    tickets: [],
-    workingCount: 0,
-    blockedCount: 0,
-    reviewCount: 0,
-  };
-}
-
 /**
  * 花名册按角色去重：同一模型可以被多个 Harness 使用（DSH、ZCode 都跑 DeepSeek），
  * 合并成一张头像但保留 harnesses[]，悬停卡里逐个列出 Harness / 观察模型 / 额度源，
  * 既不会把同一模型画成好几张脸，也不会把两个工具的信息串成一个。
  */
-function dedupeRoster(entries, currentHost = '') {
+function dedupeRoster(entries) {
   const groups = new Map();
   for (const entry of entries) {
     // 观察到了模型但映射不到角色（character 为空）时按 Harness 分开，不能把所有「未知」并成一张脸。
@@ -261,47 +200,20 @@ function dedupeRoster(entries, currentHost = '') {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(entry);
   }
-  const score = (entry) => (entry.host === currentHost ? 8 : 0) + (entry.recentActivity ? 5 : 0) + (entry.count > 0 ? 4 : 0)
-    + ((Number.isFinite(entry.quota.percent) || entry.quota.amountLabel) ? 2 : 0);
   const out = [];
   for (const list of groups.values()) {
-    // 同角色合并时当前宿主优先做主卡：它的 live 额度源/模型标签才是用户正在看的实时信息。
-    list.sort((a, b) => (Number(b.host === currentHost) - Number(a.host === currentHost)) || (score(b) - score(a)));
+    // 同角色的主要宿主随稳定的 host ID 排列，不随前台或余额波动。
     const primary = { ...list[0], quota: { ...list[0].quota }, tickets: [] };
     const tickets = [];
-    const linkedTickets = [];
-    const externalSessions = [];
     const seen = new Set();
-    const seenLinked = new Set();
-    const seenSessions = new Set();
     for (const entry of list) {
       for (const ticket of entry.tickets) {
-        const key = `${ticket.source}:${ticket.id}`;
-        if (seen.has(key)) continue;
+        const key = itemKey(ticket);
+        if (!seen.has(key)) tickets.push(ticket);
         seen.add(key);
-        tickets.push(ticket);
-      }
-      for (const ticket of (entry.linkedTickets || [])) {
-        const key = `${ticket.source}:${ticket.id}`;
-        if (seenLinked.has(key)) continue;
-        seenLinked.add(key);
-        linkedTickets.push(ticket);
-      }
-      for (const session of (entry.externalSessions || [])) {
-        const key = session.sessionId || session.id;
-        if (seenSessions.has(key)) continue;
-        seenSessions.add(key);
-        externalSessions.push(session);
       }
     }
     primary.tickets = tickets;
-    primary.linkedTickets = linkedTickets;
-    primary.linkedTicketCount = linkedTickets.length;
-    primary.externalSessions = externalSessions;
-    if (externalSessions.length) {
-      primary.external = true;
-      if (!primary.externalTitle && externalSessions[0].title) primary.externalTitle = externalSessions[0].title;
-    }
     primary.count = tickets.length;
     primary.extra = Math.max(0, tickets.length - 1);
     // 同模型多 Harness：头像可以共用，但每个 Harness 的观察模型/额度源/会话要各自保留。
@@ -321,15 +233,7 @@ function dedupeRoster(entries, currentHost = '') {
       state: entry.state,
       count: entry.count,
     }));
-    primary.confirmCount = tickets.filter((ticket) => ticket.lane === 'confirm').length;
-    primary.pendingCount = tickets.filter((ticket) => ticket.lane === 'confirm' || ticket.lane === 'review').length;
-    primary.workingCount = tickets.filter((ticket) => ticket.lane === 'working').length;
-    primary.blockedCount = tickets.filter((ticket) => ticket.lane === 'blocked').length;
-    primary.reviewCount = tickets.filter((ticket) => ticket.lane === 'review').length;
-    if (primary.blockedCount) { primary.state = 'blocked'; primary.stateLabel = '可能卡住'; }
-    else if (primary.workingCount) { primary.state = 'working'; primary.stateLabel = '在做'; }
-    else if (primary.confirmCount || primary.reviewCount) { primary.state = 'confirm'; primary.stateLabel = '等你确认'; }
-    else { primary.state = 'idle'; primary.stateLabel = primary.recentActivity ? '最近活跃' : '空闲'; }
+    primary.workingCount = tickets.length;
     out.push(primary);
   }
   return out;
@@ -396,33 +300,22 @@ function buildRail(options = {}) {
   const projectMode = options.projectMode === 'locked' ? 'locked' : 'auto';
   const projectLocked = projectMode === 'locked' || options.projectLocked === true;
   const hosts = hostFacts(radar);
-  const activityByHost = asObject(options.activityByHost) || {};
-  const recentHosts = new Map(Object.entries(activityByHost).filter(([, at]) =>
-    Number.isFinite(at) && at <= now && now - at <= HOST_ACTIVE_MS));
-  const activeHosts = [...recentHosts.keys(), ...(Array.isArray(options.activeHosts) ? options.activeHosts : [])];
+  const items = radarItems(radar);
   const grouped = new Map();
-  for (const item of radarItems(radar)) {
-    const host = oneLine(item.host, 24);
-    if (!ACTIVE_LANES.has(item.lane)) continue;
-    if (!grouped.has(host)) grouped.set(host, []);
-    grouped.get(host).push(item);
+  for (const item of items) {
+    // 工单所在的泳道和最近写盘时间都不能证明进程正在执行。
+    if (!item.host || item.lane !== 'working' || !item.run?.running || item.run.stale) continue;
+    if (Number.isFinite(item.run.idleSec) && item.run.idleSec > 300) continue;
+    if (!grouped.has(item.host)) grouped.set(item.host, []);
+    grouped.get(item.host).push(item);
   }
-  // 外部 Claude Code 会话按 host 聚合；只显示 30 分钟内仍有真人输入的会话。
-  const externalByHost = new Map();
-  for (const raw of (Array.isArray(radar.external) ? radar.external : [])) {
-    if (!asObject(raw) || !raw.host || !raw.active) continue;
-    const host = oneLine(raw.host, 24);
-    if (!host) continue;
-    if (!externalByHost.has(host)) externalByHost.set(host, []);
-    externalByHost.get(host).push(raw);
-  }
-  for (const list of externalByHost.values()) {
-    list.sort((a, b) => (Date.parse(b.lastActivityAt) || 0) - (Date.parse(a.lastActivityAt) || 0));
+  for (const host of (options.runningHosts || [])) {
+    if (typeof host === 'string' && host && !grouped.has(host)) grouped.set(host, []);
   }
   const projectName = oneLine(radar.project && radar.project.name, 80);
   const sourceLabels = asObject(options.sourceLabels) || {};
   const entries = [];
-  for (const [host, tickets] of grouped) if (host && !hosts.has(host)) {
+  for (const host of grouped.keys()) if (!hosts.has(host)) {
     hosts.set(host, {
       host, harness: host, label: host, harnessLabel: host, character: host, provider: '', quotaSource: '',
       state: 'unknown', headroom: null, percent: null, note: '', free: false, model: '', harnessModel: '',
@@ -430,69 +323,13 @@ function buildRail(options = {}) {
       costCny: null, amountLabel: '',
     });
   }
-  for (const [host, sessions] of externalByHost) if (host && !hosts.has(host)) {
-    const latest = sessions[0];
-    hosts.set(host, {
-      host, harness: host, label: oneLine(latest.hostLabel, 40) || 'Claude Code',
-      harnessLabel: oneLine(latest.hostLabel, 40) || 'Claude Code', character: oneLine(latest.character, 24) || 'claude',
-      provider: '', quotaSource: '', state: 'unknown', headroom: null, percent: null, note: '', free: false,
-      model: '', harnessModel: '', observedModel: '', observedModelLabel: '未知', observedModelSource: '',
-      observedAt: '', observedCharacter: '', costCny: null, amountLabel: '',
-    });
-  }
-  for (const host of hosts.values()) {
-    const tickets = (grouped.get(host.host) || []).slice().sort(compareTickets);
-    const externalSessions = (externalByHost.get(host.host) || []).slice(0, 6);
-    const latestExternal = externalSessions[0] || null;
-    const working = tickets.filter((item) => item.lane === 'working');
-    const blocked = tickets.filter((item) => item.lane === 'blocked');
-    const confirm = tickets.filter((item) => item.lane === 'confirm');
-    const review = tickets.filter((item) => item.lane === 'review');
-    let state = 'idle';
-    const recentAt = recentHosts.get(host.host);
-    const externalAt = latestExternal ? Date.parse(latestExternal.lastActivityAt) : 0;
-    const externalActive = !!latestExternal && (latestExternal.active
-      || (Number.isFinite(externalAt) && now - externalAt >= 0 && now - externalAt <= HOST_ACTIVE_MS));
-    const recentActivity = Number.isFinite(recentAt) || externalActive;
-    const activityAt = Math.max(Number.isFinite(recentAt) ? recentAt : 0, Number.isFinite(externalAt) ? externalAt : 0);
-    let stateLabel = recentActivity ? '最近活跃' : '空闲';
-    if (blocked.length) { state = 'blocked'; stateLabel = '可能卡住'; }
-    else if (working.length) { state = 'working'; stateLabel = '在做'; }
-    else if (confirm.length) { state = 'confirm'; stateLabel = '等你确认'; }
-    else if (review.length) { state = 'confirm'; stateLabel = '待验收'; }
-    else if (externalActive) { state = 'working'; stateLabel = '外部会话'; }
-    else if (latestExternal) stateLabel = '外部会话';
-    const first = tickets[0] || null;
-    const confirmCount = confirm.length;
-    const reason = blocked.length ? oneLine(blocked[0].gap || blocked[0].summary || blocked[0].title, 60)
-      : latestExternal ? oneLine(latestExternal.title, 80) : '';
-    const firstAt = Math.max(
-      tickets.map((item) => Date.parse(item.lastActivityAt))
-        .filter((ms) => Number.isFinite(ms))
-        .sort((a, b) => b - a)[0] || 0,
-      Number.isFinite(externalAt) ? externalAt : 0,
-    );
+  for (const [hostId, tickets] of grouped) {
+    const host = hosts.get(hostId);
+    tickets.sort(compareTickets);
+    const first = tickets[0];
+    const firstAt = Math.max(0, ...tickets.map((item) => Date.parse(item.lastActivityAt) || 0));
     const idleMinutes = firstAt ? Math.max(0, Math.round((now - firstAt) / 60000)) : null;
-    const linkedTickets = [];
-    const linkedSeen = new Set();
-    for (const session of externalSessions) {
-      for (const ticket of (Array.isArray(session.tickets) ? session.tickets : [])) {
-        if (!asObject(ticket) || !ticket.id) continue;
-        const key = `${ticket.source || 'pm'}:${ticket.id}`;
-        if (linkedSeen.has(key)) continue;
-        linkedSeen.add(key);
-        linkedTickets.push({
-          id: oneLine(ticket.id, 40),
-          title: oneLine(ticket.title, 80),
-          status: oneLine(ticket.status, 24),
-          source: ticket.source === 'legacy' ? 'legacy' : 'pm',
-          scope: ticket.scope === 'worktree' ? 'worktree' : 'project',
-          project: oneLine(session.project, 400),
-          projectName: oneLine(session.projectName, 80),
-        });
-      }
-    }
-    const rate = rateOf(rates, host.host);
+
     const quotaSourceLabel = host.quotaSource
       ? (oneLine(sourceLabels[host.quotaSource], 40) || host.quotaSource) : '';
     const quotaSourceKind = sourceKindOf(options.sourceKinds, host.quotaSource);
@@ -501,7 +338,7 @@ function buildRail(options = {}) {
     // 实际模型（如 ZCode · Kimi K3）matched 到 Kimi API 时，不能被旧的 zhipu 覆盖。
     const live = options.live && sameHost(options.live.host, host.host) ? options.live : null;
     const liveModel = live ? modelOnly(live.modelLabel) : '';
-    const liveHasSource = !!(live && live.providerId);
+    const liveHasSource = !!(live?.providerId && !['unmatched', 'direct', 'external'].includes(live.quotaMode));
     const unbound = ['unmatched', 'direct', 'external'].includes(live?.quotaMode) || (live?.quotaMode === 'matched' && !liveHasSource);
     const effectiveSource = liveHasSource ? live.providerId : (unbound ? '' : host.quotaSource || '');
     const effectiveSourceLabel = liveHasSource
@@ -519,8 +356,11 @@ function buildRail(options = {}) {
     const effectiveObservedModel = live
       ? (liveModel ? (oneLine(live.modelId, 80) || '') : (host.observedModel || ''))
       : (host.observedModel || '');
-    const liveQuotaFields = unbound ? { state: 'unknown', percent: null, amountLabel: '', availability: '未匹配额度源' }
-      : liveHasSource ? liveQuota(live, host.host) : null;
+    const missingQuota = unbound || !effectiveSource || (!liveHasSource && host.state === 'unknown' && !host.free);
+    const liveQuotaFields = missingQuota ? { state: 'unknown', percent: null, amountLabel: '', availability: '' }
+      : liveHasSource ? liveQuota(live) : null;
+    const rate = effectiveSource && effectiveSource === host.quotaSource && liveQuotaFields?.state !== 'unknown'
+      ? rateOf(rates, host.host) : null;
     const entry = {
       host: host.host,
       harness: host.harness || host.host,
@@ -529,10 +369,10 @@ function buildRail(options = {}) {
       // 排他/通用由共享注册表判定；渲染层只按这两个字段画徽标，不再自己维护宿主名单。
       harnessKind: hostKind.kind,
       character: host.character,
-      project: latestExternal && !tickets.length ? oneLine(latestExternal.projectName, 80) : projectName,
-      // 项目 / 会话 / Harness / 观察模型 / 额度源各自独立；没有证据就写「未知」，不互相顶替。
-      session: first ? oneLine(first.sessionLabel, 80) : oneLine(latestExternal && latestExternal.title, 80),
-      sessionLabel: first ? oneLine(first.sessionLabel, 80) : oneLine(latestExternal && latestExternal.title, 80),
+      project: first ? projectName : '',
+      // 会话 / Harness / 观察模型 / 额度源分别取自己的证据。
+      session: first ? oneLine(first.sessionLabel, 80) : '',
+      sessionLabel: first ? oneLine(first.sessionLabel, 80) : '',
       parentSession: first ? oneLine(first.parentSession || first.parentSessionId || '', 80) : '',
       observedModel: effectiveObservedModel,
       observedModelLabel: effectiveModelLabel,
@@ -542,41 +382,20 @@ function buildRail(options = {}) {
       quotaSource: effectiveSource,
       quotaSourceLabel: effectiveSourceLabel,
       quotaSourceKind: effectiveSourceKind,
-      state,
-      stateLabel,
-      recentActivity,
-      recentActivityLabel: recentActivity ? agoText((now - activityAt) / 60000) : '',
-      reason,
-      external: !!latestExternal,
-      externalTitle: oneLine(latestExternal && latestExternal.title, 100),
-      externalProject: oneLine(latestExternal && latestExternal.project, 400),
-      externalProjectName: oneLine(latestExternal && latestExternal.projectName, 80),
-      externalLastActivityAt: oneLine(latestExternal && latestExternal.lastActivityAt, 40),
-      externalDegraded: oneLine(latestExternal && latestExternal.degraded, 40),
-      externalSessions: externalSessions.map((session) => ({
-        id: oneLine(session.id, 80),
-        sessionId: oneLine(session.sessionId, 80),
-        title: oneLine(session.title, 100),
-        project: oneLine(session.project, 400),
-        projectName: oneLine(session.projectName, 80),
-        lastActivityAt: oneLine(session.lastActivityAt, 40),
-        idleMinutes: Number.isFinite(session.idleMinutes) ? session.idleMinutes : null,
-        active: !!session.active,
-        stale: !!session.stale,
-        degraded: oneLine(session.degraded, 40),
-      })),
-      linkedTickets,
-      linkedTicketCount: linkedTickets.length,
+      state: 'working',
+      stateLabel: '执行中',
+      recentActivity: true,
+      recentActivityLabel: agoText(idleMinutes),
       count: tickets.length,
       extra: Math.max(0, tickets.length - 1),
-      confirmCount,
-      pendingCount: confirm.length + review.length,
+      confirmCount: 0,
+      pendingCount: 0,
       chip: first ? { id: first.id, source: first.source, title: oneLine(first.title, 100) } : null,
       worktree: first ? worktreeLabel(first.worktree) : '',
       lastActivityAt: firstAt ? iso(firstAt) : '',
       lastActivityLabel: agoText(idleMinutes),
       quota: {
-        state: liveQuotaFields ? liveQuotaFields.state : host.state,
+        state: liveQuotaFields ? liveQuotaFields.state : (Number.isFinite(host.headroom) && host.headroom <= 0.01 ? 'exhausted' : host.state),
         percent: liveQuotaFields ? liveQuotaFields.percent : host.percent,
         headroom: liveQuotaFields
           ? (liveQuotaFields.percent === null ? null : liveQuotaFields.percent / 100)
@@ -621,42 +440,17 @@ function buildRail(options = {}) {
         worktree: worktreeLabel(item.worktree),
         lastActivityAt: item.lastActivityAt || '',
       })),
-      workingCount: working.length,
-      blockedCount: blocked.length,
-      reviewCount: review.length,
+      workingCount: tickets.length,
+      blockedCount: 0,
+      reviewCount: 0,
     };
     entries.push(entry);
   }
-  // 只显示活跃或有活儿的宿主；不活跃的耗尽源（claude/中转站、Cursor 等）不进条。
-  const keep = activeHostSet(radar, now, [options.currentHost, ...activeHosts]);
-  const visible = entries.filter((entry) => keep.has(entry.host));
-  entries.length = 0;
-  entries.push(...visible);
-  entries.sort((a, b) => {
-    const rank = (entry) => ((entry.workingCount || (entry.external && entry.recentActivity)) ? 0 : entry.blockedCount ? 1
-      : (entry.reviewCount || entry.confirmCount) ? 2
-        : (entry.quota.state === 'ok' || entry.quota.state === 'low') ? 3 : 4);
-    const diff = rank(a) - rank(b);
-    if (diff) return diff;
-    const percent = (b.quota.percent ?? -1) - (a.quota.percent ?? -1);
-    if (percent) return percent;
-    return a.label.localeCompare(b.label, 'zh-CN');
-  });
-  // 召唤第一屏只露「相关角色」；没被用到的角色折叠进 +N，点 +N 才展开完整花名册。
-  // live 指定了当前宿主时也以它为主卡，避免同角色合并时把实时信息并到别的 Harness 上。
-  const preferredHost = (options.live && options.live.host) || options.currentHost || '';
-  const relevant = dedupeRoster(entries, preferredHost);
-  const roster = dedupeRoster(entries, preferredHost);
-  const have = new Set(roster.map((entry) => entry.character));
-  for (const known of (Array.isArray(options.knownCharacters) ? options.knownCharacters : [])) {
-    const character = oneLine(known && known.character, 24);
-    if (!character || have.has(character)) continue;
-    have.add(character);
-    roster.push(rosterPlaceholder(character, known.label));
-  }
-  const relevantShown = relevant.slice(0, ROSTER_LIMIT);
+  entries.sort((a, b) => a.host.localeCompare(b.host));
+  const roster = dedupeRoster(entries);
+  const relevantShown = roster.slice(0, COLLAPSED);
   return {
-    generatedAt: radar.generatedAt || iso(options.now),
+    generatedAt: radar.generatedAt || iso(now),
     project: asObject(radar.project) ? radar.project : { name: '', goal: '' },
     projectMode,
     projectLocked,
@@ -669,14 +463,14 @@ function buildRail(options = {}) {
     },
     relevant: relevantShown,
     relevantMore: Math.max(0, roster.length - relevantShown.length),
-    roster: roster.slice(0, ROSTER_LIMIT),
-    rosterMore: Math.max(0, roster.length - ROSTER_LIMIT),
+    roster,
+    rosterMore: 0,
     totals: {
       hosts: entries.length,
-      working: entries.filter((entry) => entry.workingCount > 0).length,
-      blocked: entries.filter((entry) => entry.blockedCount > 0).length,
-      confirm: entries.reduce((sum, entry) => sum + entry.confirmCount, 0),
-      external: entries.filter((entry) => entry.external).length,
+      working: entries.length,
+      blocked: items.filter((item) => item.lane === 'blocked').length,
+      confirm: items.filter((item) => item.lane === 'confirm').length,
+      external: 0,
     },
   };
 }
@@ -982,7 +776,6 @@ function readEventLedgerSync(dir) {
 module.exports = {
   COLLAPSED,
   EXPANDED,
-  ROSTER_LIMIT,
   TEXT_MAX,
   BUBBLE_MS,
   BUBBLE_DEDUPE_MS,

@@ -39,8 +39,8 @@ const MODEL = {
   mode: 'always',
   entries: [
     ENTRY('codex', 'codex', 'working', 80),
-    ENTRY('zcode', 'zcode', 'confirm', 45),
-    ENTRY('dsh', 'deepseek', 'idle', 0),
+    ENTRY('zcode', 'zcode', 'working', 45),
+    ENTRY('dsh', 'deepseek', 'working', 0),
   ],
   collapsed: [], expanded: [], more: { collapsed: 0, expanded: 0 }, bubbles: [],
 };
@@ -76,8 +76,8 @@ app.whenReady().then(async () => {
 
   win.webContents.send('charrail:data', MODEL);
   await wait(700);
-  const sized = events.resize.find((size) => size.width > 100);
-  check('data render sent content resize while hidden', !!sized, JSON.stringify(sized || null));
+  const sized = events.resize.at(-1);
+  check('data render sent content resize while hidden', events.resize.length > 1 && sized.width > events.resize[0].width, JSON.stringify(sized || null));
   const hosts = await win.webContents.executeJavaScript("document.querySelectorAll('.host').length");
   check('data rendered three hosts', hosts === 3, 'hosts=' + hosts);
 
@@ -87,9 +87,37 @@ app.whenReady().then(async () => {
     await wait(200);
   }
   check('rail becomes visible after data + resize', win.isVisible(), 'visible=' + win.isVisible());
+  const send = async (entries) => {
+    win.webContents.send('charrail:data', { ...MODEL, mode: 'summon', entries, relevant: entries, roster: entries });
+    await win.webContents.executeJavaScript('true');
+  };
+  const [codex, zcode, dsh] = MODEL.entries;
+  await send([codex, zcode, dsh]);
+  win.hide();
+  win.webContents.debugger.attach('1.3');
+  await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await win.webContents.executeJavaScript("document.querySelector('#rail').dispatchEvent(new MouseEvent('mouseleave')); true");
+  const before = await win.webContents.executeJavaScript(`(() => {
+    const node = document.querySelector('[data-host="zcode"]');
+    node.focus();
+    return node.getBoundingClientRect().x;
+  })()`);
+  await send([dsh, zcode]);
+  const focused = await win.webContents.executeJavaScript(`(() => {
+    const node = document.activeElement;
+    return { host: node.dataset.host, x: node.getBoundingClientRect().x,
+      count: document.querySelectorAll('.host').length, gap: !!document.querySelector('.host-gap') };
+  })()`);
+  check('keyboard selection stays at the same position after a peer stops',
+    focused.host === 'zcode' && focused.x === before && focused.count === 2 && focused.gap, JSON.stringify(focused));
+  await win.webContents.executeJavaScript('document.activeElement.blur(); true');
+  const order = await win.webContents.executeJavaScript("[...document.querySelectorAll('.host')].map(node => node.dataset.host)");
+  check('releases ordering on blur', order.join(',') === 'dsh,zcode' &&
+    !await win.webContents.executeJavaScript("!!document.querySelector('.host-gap')"), order.join(','));
+  await send([]);
+  check('all stopped leaves no host or gap', await win.webContents.executeJavaScript("!document.querySelector('.host,.host-gap,.more')"));
   win.destroy();
-  app.quit();
-  process.exitCode = results.every((item) => item.ok) ? 0 : 1;
+  app.exit(results.every((item) => item.ok) ? 0 : 1);
 }).catch((error) => {
   console.error(error);
   app.exit(1);

@@ -335,8 +335,8 @@ function selectCharacter({ appearance, foreground = {}, recent = {}, activity = 
     return { character: appearance.favorite || 'deepseek', why: '网页认不出，不跟后台日志' };
   }
   if (recent.character && now - recent.at < 10000) return { character: recent.character, why: `最近${recent.reason === 'launch' ? '打开' : '用过'} ${recent.label || recent.character}` };
-  const working = Object.entries(activity.details || {}).filter(([, t]) => now - t >= 0 && now - t < 90000).sort((a, b) => b[1] - a[1]);
-  for (const [key] of working) { const character = charOf(key); if (character) return { character, why: `${key} 正在干活` }; }
+  const recentWrites = Object.entries(activity.details || {}).filter(([, t]) => now - t >= 0 && now - t < 90000).sort((a, b) => b[1] - a[1]);
+  for (const [key] of recentWrites) { const character = charOf(key); if (character) return { character, why: `${key} 最近有更新` }; }
   if (recent.character && now - recent.at < 10 * 60000) return { character: recent.character, why: `最近用过 ${recent.character}` };
   if (activity.active) { const character = charOf(activity.active); if (character) return { character, why: `最近活跃 ${activity.active}` }; }
   return { character: appearance.favorite || 'deepseek', why: '空闲，回落角色' };

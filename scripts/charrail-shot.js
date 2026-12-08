@@ -32,6 +32,7 @@ const NOW = Date.parse('2026-12-01T10:00:00.000Z');
 
 const HOSTS = {
   codex: { label: 'Codex', character: 'codex' },
+  hy: { label: 'HY', character: 'hy' },
   zcode: { label: 'Zcode（智谱 GLM）', character: 'zcode' },
   dsh: { label: 'DSH（DeepSeek）', character: 'deepseek' },
   cursor: { label: 'Cursor', character: 'grok' },
@@ -136,24 +137,11 @@ const TICKET_EVENTS = [
 ];
 const BUBBLE = model(WORKING.entries.slice(0, 3), planned(TICKET_EVENTS));
 
-const SUMMON = model(WORKING.entries.slice(0, 5), [], 'summon');
-// 召唤花名册：活跃角色彩色在前，其余已知角色补灰点；最多 10 + N。
-const PLACEHOLDER = (character) => ({
-  host: character, label: character, character, state: 'idle', stateLabel: '空闲', reason: '',
-  count: 0, extra: 0, confirmCount: 0, pendingCount: 0, chip: null, worktree: '',
-  lastActivityAt: '', lastActivityLabel: '', tickets: [], workingCount: 0, blockedCount: 0, reviewCount: 0,
-  quota: { state: 'unknown', percent: null, headroom: null, free: false, note: '', model: '', ratePerHour: null, rateLabel: '', amountLabel: '' },
-});
-const ACTIVE_ROSTER = WORKING.entries.filter((entry) => entry.character !== 'claude').slice(0, 4);
-const ROSTER = [...ACTIVE_ROSTER];
-for (const character of ['deepseek', 'codex', 'zcode', 'grok', 'gemini', 'kimi', 'qwen', 'mimo', 'hy', 'seed']) {
-  if (ROSTER.some((entry) => entry.character === character) || ROSTER.length >= 10) continue;
-  ROSTER.push(PLACEHOLDER(character));
-}
-SUMMON.relevant = ACTIVE_ROSTER.slice(0, 3);
-SUMMON.relevantMore = Math.max(0, ROSTER.length - SUMMON.relevant.length);
-SUMMON.roster = ROSTER;
-SUMMON.rosterMore = 1;
+const SUMMON = model([...WORKING.entries.slice(0, 3), ENTRY('hy')], [], 'summon');
+SUMMON.roster = SUMMON.entries;
+SUMMON.relevant = SUMMON.roster.slice(0, 3);
+SUMMON.relevantMore = SUMMON.roster.length - SUMMON.relevant.length;
+SUMMON.rosterMore = 0;
 const LEFT = { ...SUMMON, side: 'left', bubbles: planned([
   ...TICKET_EVENTS,
   event('dsh', 'blocked', 'T-017', { title: '工作树验证未通过，需要重新核对测试文件与最新提交' }),
@@ -498,8 +486,8 @@ async function main() {
       if (name === 'hover-codex') {
         assert.ok(info.text.includes(LONG_TITLE) && info.taskLines >= 2);
       } else if (name === 'hover-deepseek') {
-        assert.ok(info.text.includes('最近活跃') && info.text.includes('deepseek-flash') && info.text.includes('未绑定额度源'));
-        assert.ok(info.text.includes('Harness · ZCode') && info.text.includes('DeepSeek Flash'),
+        assert.ok(info.text.includes('DeepSeek Flash') && !/未知|未匹配|未绑定/.test(info.text));
+        assert.ok(info.text.includes('ZCode · DeepSeek') && info.text.includes('DeepSeek Flash'),
           'Harness 与真实观察模型分开显示：' + info.text);
         assert.equal(info.filter, 'none');
       } else {
@@ -567,9 +555,6 @@ async function main() {
   await win.webContents.executeJavaScript(`window.__push('left'); window.__resize.length = 0;
     document.querySelector('.host[data-host="codex"]').dispatchEvent(new MouseEvent('mouseenter')); true`);
   await wait(260);
-  const firstSize = await win.webContents.executeJavaScript(
-    '({ count: window.__resize.length, last: window.__resize.at(-1) || null })',
-  );
   const coexist = await win.webContents.executeJavaScript(`(() => {
     const tip = document.getElementById('tip');
     const bubble = document.querySelector('.bubble');
@@ -649,7 +634,7 @@ async function main() {
   const afterSize = await win.webContents.executeJavaScript(
     '({ count: window.__resize.length, last: window.__resize.at(-1) || null })',
   );
-  assert.equal(afterSize.count, wobbleBase.count, '相邻头像之间换卡不重复 resize 窗口');
+  assert.equal(afterSize.count, wobbleBase.count, '相邻头像之间换卡不重复 resize 窗口 ' + JSON.stringify({wobbleBase,afterSize}));
   assert.deepEqual(afterSize.last, wobbleBase.last);
 
   // 点击主泡：泡消失，卡片仍在，不互相取消。
@@ -666,13 +651,13 @@ async function main() {
     return { target: window.__clicks.at(-1), tipHidden: document.getElementById('tip').hidden,
       stayedDismissed: !document.querySelector('.bubble') };
   })()`);
-  assert.deepEqual(click.target, { kind: 'item', id: 'T-017', source: 'pm', host: 'dsh', character: 'deepseek', lane: '', providerId: '' });
+  assert.deepEqual(click.target, { kind: 'item', project: '', id: 'T-017', source: 'pm', host: 'dsh', character: 'deepseek', lane: '', providerId: '' });
   assert.ok(click.stayedDismissed && click.tipHidden, '点掉主泡不会重开悬停卡: ' + JSON.stringify(click));
 
   // 卡片所属头像被数据刷新移走，而指针已停到另一个头像上：新头像的卡要接上，不能悬空等不到。
   const withoutZcode = LEFT.relevant.filter((entry) => entry.host !== 'zcode');
   await win.webContents.executeJavaScript(`document.querySelector('.host[data-host="codex"]').dispatchEvent(new MouseEvent('mouseenter'));
-    window.__push('left', { relevant: ${JSON.stringify(withoutZcode)} }); true`);
+    window.__push('left', { relevant: ${JSON.stringify(withoutZcode)}, roster: ${JSON.stringify(LEFT.roster.filter(entry => entry.host !== 'zcode'))}, entries: ${JSON.stringify(LEFT.entries.filter(entry => entry.host !== 'zcode'))} }); true`);
   await wait(220);
   const handover = await win.webContents.executeJavaScript(`(() => {
     const tip = document.getElementById('tip');
@@ -691,7 +676,7 @@ async function main() {
     document.querySelector('.bubble').click();
     return window.__clicks.at(-1);
   })()`);
-  assert.deepEqual(quota, { kind: 'quota', id: '', source: 'quota', host: 'codex', character: 'codex', lane: '', providerId: 'codex-official' });
+  assert.deepEqual(quota, { kind: 'quota', project: '', id: '', source: 'quota', host: 'codex', character: 'codex', lane: '', providerId: 'codex-official' });
   const closeAndSwitch = await win.webContents.executeJavaScript(`(() => {
     const fixtures = 'bubble';
     window.__push(fixtures);
@@ -894,7 +879,10 @@ async function main() {
   assert.equal(await win.webContents.executeJavaScript(
     "document.activeElement.value === 'Codex 官方额度' && !document.getElementById('tab-providers').classList.contains('hidden')"
   ), true);
-  await win.webContents.executeJavaScript("window.__event('goto', 'providers?source=another'); true");
+  await win.webContents.executeJavaScript(`new Promise(resolve => {
+    window.addEventListener('hashchange', () => resolve(true), { once: true });
+    window.__event('goto', 'providers?source=another');
+  })`);
   assert.equal(await win.webContents.executeJavaScript('document.activeElement.value'), '另一个额度源');
   assert.deepEqual(consoleErrors, []);
   console.log(`${scenes.length} Electron scenes and ${LIST_CASES.length * 3} list DPI scenes passed, including hover cards and exact task and provider destinations.`);
