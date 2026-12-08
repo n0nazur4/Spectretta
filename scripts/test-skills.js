@@ -110,7 +110,7 @@ test('links owned by another manager are reported and never written through or d
 
   const removed = skills.remove({ home, tools: ['claude'] });
   assert.equal(removed.ok, false);
-  assert.match(removed.results[0].error, /Skills Manager/);
+  assert.match(removed.results[0].error, /外部工具管理/);
   assert.equal(fs.existsSync(path.join(managed, 'handoff', 'SKILL.md')), true, '链接目标不能被删');
   assert.equal(fs.lstatSync(path.join(home, '.claude', 'skills', 'handoff')).isSymbolicLink(), true);
 });
@@ -191,4 +191,102 @@ test('deploy does not backup when bundled and target content already match', (t)
   assert.equal(again.ok, true);
   assert.equal(again.results[0].backups, undefined);
   assert.ok(!fs.existsSync(backupRoot) || fs.readdirSync(backupRoot).length === 0);
+});
+
+test('a managed handoff and a missing takeover are handled independently', (t) => {
+  const { home, source, dir } = fixture(t);
+  const root = path.join(home, '.zcode', 'skills');
+  const thirdParty = path.join(dir, 'manager', 'handoff');
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(thirdParty, { recursive: true });
+  fs.writeFileSync(path.join(thirdParty, 'SKILL.md'), 'external version');
+  fs.symlinkSync(thirdParty, path.join(root, 'handoff'), 'junction');
+  const statuses = () => skills.list({ home, source }).find(r => r.id === 'zcode').skills.map(s => s.status);
+  assert.deepEqual(statuses(), ['managed', 'missing']);
+
+  const added = skills.deploy({ home, source, tools: ['zcode'] });
+  assert.equal(added.ok, true);
+  assert.equal(added.results[0].skills[0].skipped, true);
+  assert.deepEqual(statuses(), ['managed', 'current']);
+  assert.equal(skills.remove({ home, source, tools: ['zcode'], skills: ['takeover'] }).ok, true);
+  assert.deepEqual(statuses(), ['managed', 'missing']);
+  assert.equal(fs.readFileSync(path.join(thirdParty, 'SKILL.md'), 'utf8'), 'external version');
+});
+
+test('a dangling link is replaced only by an explicit single-skill repair and its original link is saved', (t) => {
+  const { home, source, dir } = fixture(t);
+  const root = path.join(home, '.zcode', 'skills');
+  const link = path.join(root, 'takeover');
+  const missingTarget = path.join(dir, 'manager', 'missing');
+  fs.mkdirSync(root, { recursive: true });
+  fs.symlinkSync(missingTarget, link, 'junction');
+  const original = fs.readlinkSync(link);
+  const options = { home, source, tools: ['zcode'], skills: ['takeover'] };
+  assert.equal(skills.list(options).find(t => t.id === 'zcode').skills[1].status, 'broken-link');
+  assert.equal(skills.deploy(options).ok, false);
+  assert.equal(skills.remove(options).ok, false);
+  assert.throws(() => skills.deploy({ ...options, skills: undefined, repairLink: true }), /单独/);
+  assert.equal(fs.readlinkSync(link), original);
+
+  const repaired = skills.deploy({ ...options, repairLink: true });
+  assert.ok(repaired.ok, JSON.stringify(repaired));
+  assert.equal(fs.readlinkSync(repaired.results[0].backups[0].path), original);
+  assert.equal(fs.existsSync(missingTarget), false);
+  assert.equal(fs.readFileSync(path.join(link, 'SKILL.md'), 'utf8'), '# takeover');
+  assert.equal(skills.deploy({ ...options, repairLink: true }).ok, false, 'stale UI cannot replace a now healthy skill');
+});
+
+test('an external skills root is read only, including its missing skills', (t) => {
+  const { home, source, dir } = fixture(t);
+  const tool = path.join(home, '.zcode');
+  const target = path.join(dir, 'shared');
+  fs.mkdirSync(tool);
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, path.join(tool, 'skills'), 'junction');
+  const options = { home, source, tools: ['zcode'] };
+  assert.deepEqual(skills.list(options).find(r => r.id === 'zcode').skills.map(s => s.status),
+    ['managed-incomplete', 'managed-incomplete']);
+  assert.equal(skills.deploy(options).ok, false);
+  assert.deepEqual(fs.readdirSync(target), []);
+});
+
+test('an unreadable skill stays intact while its sibling can deploy', (t) => {
+  const { home, source } = fixture(t);
+  const locked = path.join(home, '.codex', 'skills', 'handoff', 'SKILL.md');
+  fs.mkdirSync(path.dirname(locked), { recursive: true });
+  fs.writeFileSync(locked, 'private');
+  const original = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', function (file, ...args) {
+    if (file === locked) throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    return original.call(this, file, ...args);
+  });
+  const options = { home, source, tools: ['codex'] };
+  const row = skills.list(options).find(t => t.id === 'codex');
+  assert.equal(row.skills[0].status, 'blocked');
+  assert.match(row.skills[0].error, /无权/);
+  assert.equal(skills.deploy(options).ok, false);
+  assert.equal(skills.remove({ ...options, skills: ['handoff'] }).ok, false);
+  assert.equal(fs.readFileSync(locked, 'utf8'), 'private');
+  assert.equal(fs.readFileSync(path.join(home, '.codex', 'skills', 'takeover', 'SKILL.md'), 'utf8'), '# takeover');
+});
+
+test('a failed replacement restores the original and can be retried', (t) => {
+  const { home, source } = fixture(t);
+  const dest = path.join(home, '.codex', 'skills', 'handoff');
+  fs.mkdirSync(dest, { recursive: true });
+  fs.writeFileSync(path.join(dest, 'notes'), 'preserve me');
+  const original = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', function (from, to) {
+    if (path.basename(from) === 'next' && to === dest) throw new Error('write failed');
+    return original.call(this, from, to);
+  });
+  const options = { home, source, tools: ['codex'], skills: ['handoff'] };
+  assert.equal(skills.list(options).find(r => r.id === 'codex').skills[0].status, 'incomplete');
+  assert.equal(skills.deploy(options).ok, false);
+  assert.deepEqual(treeFiles(dest), { notes: 'preserve me' });
+  mock.mock.restore();
+  const retry = skills.deploy(options);
+  assert.equal(retry.ok, true);
+  assert.deepEqual(treeFiles(retry.results[0].backups[0].path), { notes: 'preserve me' });
+  assert.equal(fs.existsSync(path.join(path.dirname(dest), 'takeover')), false);
 });

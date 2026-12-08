@@ -3302,7 +3302,7 @@ function pushHandoff(j = handoffJob) {
   const srcLine = j.sourceLabel ? `\n读的是 ${j.sourceLabel}${j.sourceStale ? '（可能不是你正开着的对话）' : ''}` : '';
   const fromLine = j.fromLatest ? `\n用的是最近一次交接：${j.fromLatest}` : '';
   // 桌面目标已经开着时，指令会落进旧对话：粘之前必须新建会话，否则接手方会接着旧上下文
-  const paste = j.already && !j.returning ? `${j.already} 已开着：先在它里面新建会话，再 Ctrl+V（否则会接着旧对话）` : 'Ctrl+V 粘贴，再回车发送';
+  const paste = j.hinted && j.steps[3]?.d ? j.steps[3].d : j.already && !j.returning ? `在 ${j.already} 新建会话，Ctrl+V 后发送` : 'Ctrl+V 后发送';
   const detail = j.received ? '指令已发出，气泡马上收起' : j.done ? (j.cancelled ? '已停止后续操作，指令仍可复制' : failed ? j.note || '指令已保留，可复制后手动继续' : j.cli ? `已发送给新终端，等待 AI 接手${replaced}${srcLine}${fromLine}` : `${shortProject ? `工作区：${shortProject}\n` : ''}${j.returning ? (j.prefilled ? '增量指令已预填，确认后发送' : '增量交接已复制，请在原会话粘贴发送') : j.prefilled ? '指令已预填，剪贴板也留了一份' : j.draftPresent ? '保留原草稿，指令在剪贴板' : paste}${replaced}${srcLine}${fromLine}`) : j.manualSource ? '请在原 AI 对话粘贴并发送指令' : i === 1 ? `${j.sourceLabel ? `读的是 ${j.sourceLabel}${j.sourceStale ? '（可能不是你正开着的对话）' : ''}；` : ''}${cur && cur.d || '写好后会自动打开目标工具'}` : i === 2 ? (shortProject ? `工作区：${shortProject}` : '正在唤起目标工具') : (j.fallback && beforeAnyOk) ? `${j.fallback}，改让原 AI 写交接（会耗来源额度）` : '连按两下 Esc 可取消';
   const view = { id: j.id, target: j.target, heading, detail, project: j.project || '', step: Math.max(1, i + 1), steps: j.steps.map((x) => x.s), done: j.done, cancelled: j.cancelled, failed, manualSource: !!j.manualSource, canCopy: !!j.text,
     progress: j.done ? undefined : j.progress, autoCloseMs: j.received || (j.cli && j.sent) ? 4000 : j.watching ? 30 * 60000 : undefined };
@@ -3556,7 +3556,7 @@ function watchReceived(job, targetId, spec) {
     // 必须主动告诉用户出路（新建会话），而不是静默等到 30 分钟超时
     if (!hit && !job.hinted && Date.now() - t0 > 2 * 60000) {
       job.hinted = true;
-      job.steps[3].d = kind === 'zcode' ? '没等到发送：若 ZCode 提示「发送失败」，点 + 新建会话再 Ctrl+V' : '还没等到发送，请确认指令已发出';
+      job.steps[3].d = kind === 'zcode' ? '若发送失败，点 + 新建会话，再粘贴发送' : '还没等到发送，请确认指令已发出';
       pushHandoff(job);
     }
     if (hit || handoffJob || lastHandoffJob !== job || job.closed || Date.now() - t0 > 30 * 60000) clearInterval(timer);
@@ -4453,8 +4453,10 @@ ipcMain.handle('skills:set', (e, patch) => {
   const source = path.join(componentRoots.handoff, 'skills');
   const tools = Array.isArray(patch && patch.tools) ? patch.tools.filter((id) => typeof id === 'string') : [];
   if (!tools.length) throw new Error('请先选择要部署技能的工具');
-  const action = patch && patch.action === 'remove' ? 'remove' : 'install';
-  const result = action === 'remove' ? skills.remove({ tools }) : skills.deploy({ tools, source });
+  const action = patch.action;
+  if (!['install', 'remove', 'repair'].includes(action)) throw new Error('未知技能操作');
+  const options = { tools, source, skills: patch.skills, repairLink: action === 'repair' };
+  const result = action === 'remove' ? skills.remove(options) : skills.deploy(options);
   return { ...result, action, tools: skills.list({ source }) };
 });
 ipcMain.handle('takeover:inspect', (e, ref) => {

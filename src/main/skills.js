@@ -31,137 +31,188 @@ function homeDir(home) {
   return h;
 }
 function skillsRoot(home, tool) { return path.join(home, tool.dir, 'skills'); }
-function exists(p) { try { return fs.existsSync(p); } catch (_) { return false; } }
-function isLink(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch (_) { return false; } }
-// Skills Manager 等工具用链接部署技能：内容归它管，我们不写穿链接，也不替它删
-function externalManaged(root) { return SKILLS.some((name) => isLink(path.join(root, name))); }
-function filesIn(dir) {
-  const out = [];
-  const walk = (rel) => {
-    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
-      const next = rel ? path.join(rel, e.name) : e.name;
-      if (e.isDirectory()) walk(next);
-      else if (e.isFile()) out.push(next);
-    }
-  };
-  walk('');
-  return out.sort();
-}
-function dirContentEquals(sourceDir, targetDir) {
-  try {
-    if (!exists(sourceDir) || !exists(targetDir)) return false;
-    const bundled = filesIn(sourceDir);
-    const target = filesIn(targetDir);
-    if (bundled.length !== target.length) return false;
-    return bundled.every((f) => target.includes(f)
-      && fs.readFileSync(path.join(sourceDir, f)).equals(fs.readFileSync(path.join(targetDir, f))));
-  } catch (_) { return false; }
-}
-function defaultBackupRoot() {
-  return path.join(os.homedir(), '.handoff', 'backups', 'skills');
-}
-function backupSkillDir({ backupRoot, toolId, skillName, targetDir }) {
-  const root = backupRoot || defaultBackupRoot();
-  fs.mkdirSync(root, { recursive: true });
-  const dest = path.join(root, `${Date.now()}-${toolId}-${skillName}`);
-  fs.cpSync(targetDir, dest, { recursive: true });
-  return dest;
-}
-function maybeBackupSkill({ source, backupRoot, toolId, skillName, targetDir }) {
-  if (!exists(targetDir) || isLink(targetDir)) return null;
-  const bundled = path.join(source, skillName);
-  if (dirContentEquals(bundled, targetDir)) return null;
-  return backupSkillDir({ backupRoot, toolId, skillName, targetDir });
-}
-function resolveRemoveSource(source) {
-  if (source) return source;
-  const fallback = path.join(__dirname, '..', '..', 'skills');
-  if (SKILLS.every((name) => exists(path.join(fallback, name, 'SKILL.md')))) return fallback;
-  return null;
-}
-// handoff 和 takeover 两个技能都要与随包内容逐文件一致才算最新。
-// 只查 takeover 会把改过/缺文件的 handoff 当成「已部署」，设置页的「全部更新」也就永远不带它。
-function upToDate(source, root) {
-  return SKILLS.every((name) => dirContentEquals(path.join(source, name), path.join(root, name)));
+function stat(file, follow = false) {
+  try { return follow ? fs.statSync(file) : fs.lstatSync(file); }
+  catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
 
-function checkSource(source) {
-  for (const name of SKILLS) {
-    const dir = path.join(source, name);
-    if (!exists(path.join(dir, 'SKILL.md'))) throw new Error(`随包技能不完整：${name}`);
+function filesIn(dir) {
+  const files = [];
+  function visit(rel) {
+    for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      const next = path.join(rel, entry.name);
+      if (entry.isDirectory()) visit(next);
+      else if (entry.isFile()) files.push(next);
+      else throw Object.assign(new Error('目录内含外部链接或特殊文件'), { code: 'EXTERNAL_ENTRY' });
+    }
+  }
+  visit('');
+  return files.sort();
+}
+
+function sameContent(source, target) {
+  const files = filesIn(target);
+  const bundled = filesIn(source);
+  return bundled.length === files.length && bundled.every((file, i) => file === files[i]
+    && fs.readFileSync(path.join(source, file)).equals(fs.readFileSync(path.join(target, file))));
+}
+
+function errorText(e) {
+  return ['EACCES', 'EPERM'].includes(e.code) ? '无权读取或更改该技能' : e.message;
+}
+
+function inspect(root, name, source) {
+  const target = path.join(root, name);
+  const item = { name, path: target, deployed: false, managed: false };
+  try {
+    const managedParent = [path.dirname(root), root].some(p => stat(p)?.isSymbolicLink());
+    const entry = stat(target);
+    item.managed = managedParent || !!entry?.isSymbolicLink();
+    if (entry?.isSymbolicLink() && !stat(target, true)) {
+      return { ...item, status: managedParent ? 'managed-incomplete' : 'broken-link' };
+    }
+    if (!entry) return { ...item, status: item.managed ? 'managed-incomplete' : 'missing' };
+    if (!stat(target, true)?.isDirectory()) return { ...item, status: 'blocked', error: '同名路径不是技能目录' };
+    const manifest = path.join(target, 'SKILL.md');
+    if (stat(manifest)?.isSymbolicLink()) item.managed = true;
+    const manifestInfo = stat(manifest, true);
+    if (manifestInfo?.isFile() && manifestInfo.size > 0) {
+      const fd = fs.openSync(manifest, 'r');
+      fs.closeSync(fd);
+      item.deployed = true;
+    }
+    if (item.managed) return { ...item, status: item.deployed ? 'managed' : 'managed-incomplete' };
+    if (!item.deployed) {
+      filesIn(target);
+      return { ...item, status: 'incomplete' };
+    }
+    const current = source && stat(path.join(source, name, 'SKILL.md'))?.isFile()
+      && sameContent(path.join(source, name), target);
+    return { ...item, status: current ? 'current' : 'outdated' };
+  } catch (e) {
+    if (e.code === 'EXTERNAL_ENTRY') return { ...item, managed: true, status: item.deployed ? 'managed' : 'managed-incomplete' };
+    return { ...item, status: 'blocked', error: errorText(e) };
   }
 }
 
-// 列出所有支持技能的工具：本机有没有这个工具、技能装了没有、是不是当前版本
 function list({ home, source } = {}) {
   const h = homeDir(home);
-  return TOOLS.map((tool) => {
+  return TOOLS.map(tool => {
     const root = skillsRoot(h, tool);
-    const present = exists(path.join(h, tool.dir));
-    const deployed = SKILLS.every((name) => exists(path.join(root, name, 'SKILL.md')));
-    return { id: tool.id, name: tool.name, dir: tool.dir, path: root, present, deployed, managed: externalManaged(root), upToDate: deployed && !!source && upToDate(source, root) };
+    const skills = SKILLS.map(name => inspect(root, name, source));
+    return { id: tool.id, name: tool.name, dir: tool.dir, path: root, present: fs.existsSync(path.dirname(root)),
+      skills, deployed: skills.every(s => s.deployed), managed: skills.some(s => s.managed),
+      upToDate: skills.every(s => s.status === 'current') };
   });
 }
 
-// 只部署到明确选中、且本机确实存在的工具；返回每个工具的结果，不因一个失败中断其他
-function deploy({ home, tools, source, backupRoot } = {}) {
-  const h = homeDir(home);
-  if (!source) throw new Error('缺少随包技能目录');
-  checkSource(source);
-  const wanted = new Set(Array.isArray(tools) ? tools : []);
-  const results = [];
-  for (const tool of TOOLS) {
-    if (!wanted.has(tool.id)) continue;
-    const root = skillsRoot(h, tool);
-    if (!exists(path.join(h, tool.dir))) { results.push({ id: tool.id, name: tool.name, ok: false, error: '本机没有这个工具' }); continue; }
-    if (externalManaged(root)) { results.push({ id: tool.id, name: tool.name, ok: true, skipped: true, managed: true, path: root }); continue; }
-    try {
-      fs.mkdirSync(root, { recursive: true });
-      const backups = [];
-      for (const name of SKILLS) {
-        const target = path.join(root, name);
-        const backup = maybeBackupSkill({ source, backupRoot, toolId: tool.id, skillName: name, targetDir: target });
-        if (backup) backups.push({ skill: name, path: backup });
-        // 覆盖成随包的一份完整目录：只合并会让旧版本删掉的文件继续留在技能里，
-        // 每次部署都判成「自定义」再备份一遍，upToDate 也永远清不掉。
-        fs.rmSync(target, { recursive: true, force: true });
-        fs.cpSync(path.join(source, name), target, { recursive: true });
-        if (!exists(path.join(target, 'SKILL.md'))) throw new Error('写入后找不到 SKILL.md');
-      }
-      const row = { id: tool.id, name: tool.name, ok: true, path: root };
-      if (backups.length) row.backups = backups;
-      results.push(row);
-    } catch (e) { results.push({ id: tool.id, name: tool.name, ok: false, error: e.message }); }
-  }
-  return { ok: results.length > 0 && results.every((r) => r.ok), results };
+function selectedSkills(names) {
+  if (names === undefined) return SKILLS;
+  if (!Array.isArray(names) || !names.length || names.some(name => !SKILLS.includes(name))) throw new Error('请选择有效的技能');
+  return [...new Set(names)];
 }
 
-// 只删 handoff / takeover 两个技能目录，skills 目录本身和其他技能保留
-function remove({ home, tools, source, backupRoot } = {}) {
+// 备份保留原目录或链接本身。跨盘时普通目录复制留档，链接保留在原位置并报告失败。
+function saveOriginal(target, backupRoot, tool, name) {
+  fs.mkdirSync(backupRoot, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(backupRoot, tool + '-' + name + '-'));
+  const backup = path.join(dir, name);
+  try {
+    fs.renameSync(target, backup);
+    return { path: backup, moved: true };
+  } catch (e) {
+    try {
+      if (e.code !== 'EXDEV' || stat(target)?.isSymbolicLink()) throw e;
+      fs.cpSync(target, backup, { recursive: true, verbatimSymlinks: true });
+      if (!sameContent(target, backup)) throw new Error('备份校验失败');
+      return { path: backup, moved: false };
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+}
+
+function applyOne({ action, root, name, tool, source, backupRoot, repairLink }) {
+  const item = inspect(root, name, source);
+  const target = item.path;
+  if (item.status === 'blocked') throw new Error(item.error);
+  if (repairLink && item.status !== 'broken-link') throw new Error('链接状态已变化，请重新检测');
+  if (item.managed && !repairLink) {
+    const error = item.status === 'broken-link' ? '链接已失效，请单独修复' : '由外部工具管理';
+    return { name, managed: true, skipped: true, ok: action !== 'remove' && item.deployed, error };
+  }
+  if (action === 'remove' ? item.status === 'missing' : item.status === 'current') return { name, skipped: true, ok: true };
+  fs.mkdirSync(root, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(root, '.spectretta-'));
+  const next = path.join(stage, 'next');
+  const old = path.join(stage, 'previous');
+  let backup, rollback;
+  try {
+    if (action !== 'remove') {
+      const bundled = path.join(source, name);
+      fs.cpSync(bundled, next, { recursive: true });
+      if (!sameContent(bundled, next)) throw new Error('随包技能复制校验失败');
+    }
+    if (inspect(root, name, source).status !== item.status) throw new Error('技能状态已变化，请重新检测');
+    if (item.status !== 'missing') {
+      if (item.status !== 'current') backup = saveOriginal(target, backupRoot, tool, name);
+      if (backup?.moved) rollback = backup.path;
+      else { fs.renameSync(target, old); rollback = old; }
+    }
+    if (action !== 'remove') fs.renameSync(next, target);
+    rollback = null;
+    return { name, ok: true, ...(backup && { backup: backup.path }) };
+  } catch (err) {
+    if (rollback) {
+      try {
+        if (stat(target)) throw new Error('目标路径已占用');
+        fs.renameSync(rollback, target);
+        rollback = null;
+      } catch { throw new Error(errorText(err) + '；原技能保存在 ' + rollback); }
+    }
+    throw err;
+  } finally {
+    if (rollback !== old) fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
+
+function apply(action, { home, tools, source, skills: selection, backupRoot, repairLink = false } = {}) {
   const h = homeDir(home);
-  const bundled = resolveRemoveSource(source);
+  const names = selectedSkills(selection);
   const wanted = new Set(Array.isArray(tools) ? tools : []);
+  if (repairLink && (action !== 'install' || wanted.size !== 1 || names.length !== 1)) throw new Error('请单独选择要修复的链接');
+  const bundled = source || path.join(__dirname, '..', '..', 'skills');
+  if (action === 'install') {
+    if (!source) throw new Error('缺少随包技能目录');
+    for (const name of names) {
+      const manifest = stat(path.join(bundled, name, 'SKILL.md'));
+      if (!manifest?.isFile() || !manifest.size) throw new Error('随包技能不完整：' + name);
+    }
+  }
   const results = [];
   for (const tool of TOOLS) {
     if (!wanted.has(tool.id)) continue;
     const root = skillsRoot(h, tool);
-    if (externalManaged(root)) { results.push({ id: tool.id, name: tool.name, ok: false, managed: true, error: '由 Skills Manager 管理，请在它里面移除' }); continue; }
-    try {
-      const backups = [];
-      for (const name of SKILLS) {
-        const target = path.join(root, name);
-        if (bundled) {
-          const backup = maybeBackupSkill({ source: bundled, backupRoot, toolId: tool.id, skillName: name, targetDir: target });
-          if (backup) backups.push({ skill: name, path: backup });
-        }
-        fs.rmSync(target, { recursive: true, force: true });
-      }
-      const row = { id: tool.id, name: tool.name, ok: true, path: root };
-      if (backups.length) row.backups = backups;
-      results.push(row);
-    } catch (e) { results.push({ id: tool.id, name: tool.name, ok: false, error: e.message }); }
+    if (!fs.existsSync(path.dirname(root))) {
+      results.push({ id: tool.id, name: tool.name, ok: false, error: '本机没有这个工具' });
+      continue;
+    }
+    const skills = names.map(name => {
+      try { return applyOne({ action, root, name, tool: tool.id, source: bundled,
+        backupRoot: backupRoot || path.join(h, '.handoff', 'backups', 'skills'), repairLink }); }
+      catch (err) { return { name, ok: false, error: errorText(err) }; }
+    });
+    const failed = skills.filter(s => !s.ok);
+    const backups = skills.filter(s => s.backup).map(s => ({ skill: s.name, path: s.backup }));
+    results.push({ id: tool.id, name: tool.name, path: root, skills, ok: !failed.length,
+      skipped: skills.every(s => s.skipped), managed: skills.some(s => s.managed),
+      ...(backups.length && { backups }), ...(failed.length && { error: failed.map(s => s.name + '：' + s.error).join('、') }) });
   }
-  return { ok: results.length > 0 && results.every((r) => r.ok), results };
+  return { ok: results.length > 0 && results.every(r => r.ok), results };
 }
+
+function deploy(options) { return apply('install', options); }
+function remove(options) { return apply('remove', options); }
 
 module.exports = { SKILLS, TOOLS, list, deploy, remove, skillsRoot, homeDir };
