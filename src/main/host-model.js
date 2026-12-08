@@ -281,4 +281,94 @@ function latest(options = {}) {
   return value;
 }
 
-module.exports = { DEFAULT_DB, CACHE_MS, SESSION_LIMIT, MODEL_QUERY, LATEST_QUERY, mapModel, applyHosts, read, latest, clearCache };
+// owner/PID 只标识打开的客户端。值守还需要未结束的 assistant 消息及最近的原生执行事件。
+const EXECUTION_FRESH_MS = 5 * 60_000;
+const PRESENCE_LIMIT = 256;
+
+function currentPart(part, now) {
+  if (!part) return false;
+  let at = part.created;
+  if (part.type !== 'step-start') {
+    const streaming = (part.type === 'reasoning' || part.type === 'text') && part.end == null;
+    const tool = part.type === 'tool' && part.status === 'running' && part.toolEnd == null;
+    const start = tool ? part.toolStart : part.start;
+    if ((!tool && !streaming) || !Number.isFinite(start) || start <= 0 || start > now) return false;
+    at = part.updated;
+    if (at < start) return false;
+  }
+  return Number.isFinite(at) && at > 0 && at <= now && now - at <= EXECUTION_FRESH_MS;
+}
+
+function sameProject(directory, root) {
+  if (!root) return true;
+  if (!directory) return false;
+  const candidate = path.resolve(directory);
+  return process.platform === 'win32' ? candidate.toLowerCase() === root.toLowerCase() : candidate === root;
+}
+
+function ownerAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); return true; } catch (_) { return false; }
+}
+
+/** 同步只读探测。对未记录开始/结束事件的宿主不猜测，对关闭的会话不缓存阳性结果。 */
+function runningHosts({ home = os.homedir(), zcodeDir, projectRoot, now = Date.now() } = {}) {
+  const mod = sqlite();
+  const dbPath = path.join(zcodeDir || path.join(home, '.zcode'), 'cli', 'db', 'db.sqlite');
+  if (!mod || !fs.existsSync(dbPath)) return [];
+  const root = projectRoot ? path.resolve(projectRoot) : '';
+  let db;
+  try {
+    db = new mod.DatabaseSync(dbPath, { readOnly: true });
+    db.exec('pragma busy_timeout=25; begin');
+    // 先取有界 presence，再按 session 主键取目录。排最近会话只排序这些小行，永不排序 message/part 的 JSON。
+    const candidates = db.prepare(`
+      with owners as materialized (
+        select session_id, process_id from session_runtime_presence order by rowid desc limit ?
+      )
+      select s.id, s.directory, owners.process_id as pid from owners
+      join session s on s.id = owners.session_id
+      where s.time_deleted is null and s.time_archived is null
+      order by s.time_updated desc`).all(PRESENCE_LIMIT);
+    const sessions = new Map();
+    for (const row of candidates) {
+      if (!sameProject(row.directory, root)) continue;
+      if (!sessions.has(row.id)) {
+        if (sessions.size >= SESSION_LIMIT) continue;
+        sessions.set(row.id, []);
+      }
+      sessions.get(row.id).push(row.pid);
+    }
+    // session 最近一条（包括 user）才可能是当前请求。固定索引让缺索引旧库直接降级，
+    // 避免在轮询中扫描整张 message/part；仅解析有界大小的一条 JSON。
+    const message = db.prepare(`
+      select id, case when octet_length(data) <= 262144 and json_valid(data) then
+        json_extract(data,'$.role') = 'assistant' and json_type(data,'$.time.created') = 'integer'
+        and json_extract(data,'$.time.created') between 1 and ?
+        and json_extract(data,'$.time.completed') is null and json_extract(data,'$.finish') is null
+        and json_extract(data,'$.error') is null end as open
+      from message indexed by message_session_time_created_id_idx where session_id = ?
+      order by time_created desc, id desc limit 1`);
+    const latestPart = db.prepare(`
+      with latest as materialized (
+        select time_created, time_updated, case when octet_length(data) <= 524288 and json_valid(data) then data end as d
+        from part indexed by part_message_sequence_idx where message_id = ?
+        order by sequence desc, time_created desc, id desc limit 1
+      )
+      select time_created as created, time_updated as updated, json_extract(d,'$.type') as type,
+        json_extract(d,'$.state.status') as status, json_extract(d,'$.state.time.start') as toolStart,
+        json_extract(d,'$.state.time.end') as toolEnd, json_extract(d,'$.time.start') as start,
+        json_extract(d,'$.time.end') as end from latest`);
+    for (const [id, pids] of sessions) {
+      const latest = message.get(now, id);
+      if (latest?.open && currentPart(latestPart.get(latest.id), now) && pids.some(ownerAlive)) return ['zcode'];
+    }
+  } catch (_) {
+    // 数据库忙、schema 不支持或记录不完整时，值守不补头像。
+  } finally {
+    if (db) { try { db.close(); } catch (_) { /* 只读连接 */ } }
+  }
+  return [];
+}
+
+module.exports = { DEFAULT_DB, CACHE_MS, SESSION_LIMIT, MODEL_QUERY, LATEST_QUERY, mapModel, applyHosts, read, latest, runningHosts, clearCache };
