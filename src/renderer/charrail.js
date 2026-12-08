@@ -293,6 +293,8 @@
     return makeClickable(row, ['打开工单 ' + ticket.id, ticket.title, progress].filter(Boolean).join(' · '), {
       kind: 'item', id: ticket.id, source: ticket.source, host: original.host || entry.host,
       character: original.character || entry.character, lane, project: original.project || entry.project || '',
+      sessionId: original.sessionId || '',
+      parentSession: original.parentSession || '',
     }, 'work');
   }
 
@@ -962,6 +964,8 @@
           api.open({
             kind: 'item', id: ticket.id, source: ticket.source, host: ticket.host || entry.host,
             character: ticket.character || entry.character, lane: ticket.lane, project: ticket.project || projectName,
+            sessionId: ticket.sessionId || '',
+            parentSession: ticket.parentSession || '',
           });
         });
         listBox.append(button);

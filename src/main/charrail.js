@@ -304,13 +304,16 @@ function buildRail(options = {}) {
   const hosts = hostFacts(radar);
   const items = radarItems(radar);
   const grouped = new Map();
-  for (const item of items) {
+  const takeTicket = (item) => {
     // 工单所在的泳道和最近写盘时间都不能证明进程正在执行。
-    if (!item.host || item.lane !== 'working' || !item.run?.running || item.run.stale) continue;
-    if (Number.isFinite(item.run.idleSec) && item.run.idleSec > 300) continue;
+    if (!item || !item.host || item.lane !== 'working' || !item.run?.running || item.run.stale) return;
+    if (Number.isFinite(item.run.idleSec) && item.run.idleSec > 300) return;
     if (!grouped.has(item.host)) grouped.set(item.host, []);
     grouped.get(item.host).push(item);
-  }
+  };
+  for (const item of items) takeTicket(item);
+  // Codex GPT 子会话等「有执行证据」的现场票：与 PM 票同一套芯片，不放宽其它宿主。
+  for (const item of (Array.isArray(options.sessionTickets) ? options.sessionTickets : [])) takeTicket(item);
   for (const host of (options.runningHosts || [])) {
     if (typeof host === 'string' && host && !grouped.has(host)) grouped.set(host, []);
   }
@@ -375,6 +378,7 @@ function buildRail(options = {}) {
       // 会话 / Harness / 观察模型 / 额度源分别取自己的证据。
       session: first ? oneLine(first.sessionLabel, 80) : '',
       sessionLabel: first ? oneLine(first.sessionLabel, 80) : '',
+      sessionId: first ? oneLine(first.sessionId, 80) : '',
       parentSession: first ? oneLine(first.parentSession || first.parentSessionId || '', 80) : '',
       observedModel: effectiveObservedModel,
       observedModelLabel: effectiveModelLabel,
@@ -434,6 +438,7 @@ function buildRail(options = {}) {
         project: projectName,
         session: oneLine(item.sessionLabel, 80),
         sessionLabel: oneLine(item.sessionLabel, 80),
+        sessionId: oneLine(item.sessionId, 80),
         parentSession: oneLine(item.parentSession || item.parentSessionId || '', 80),
         observedModel: host.observedModel || '',
         observedModelLabel: host.observedModelLabel || '未知',

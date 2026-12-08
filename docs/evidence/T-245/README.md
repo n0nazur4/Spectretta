@@ -1,0 +1,1 @@
+# T-245 实票证据（脱敏）\n\n- 采集：本机 Codex Desktop 子 Agent rollout（thread_source=subagent）\n- 归属：host=codex；带 parentSession\n- 筛选：仅当前项目 cwd；外项目不进芯片\n- 点击：载荷含 sessionId，主进程走 codex://threads/{id}\n- 明细：live-rail.json\n

@@ -330,6 +330,30 @@ test('值守只保留有执行证据的工具，工单停止后立即移除', ()
   assert.equal(stopped.relevantMore, 0);
 });
 
+test('T-245 Codex GPT 子会话芯片带 sessionId，不挤占其它宿主', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const sessionTickets = [{
+    id: 'Cicero:01a2557b', source: 'codex', title: 'Cicero · spectretta_router', host: 'codex',
+    character: 'codex', lane: 'working', sessionLabel: 'Cicero',
+    parentSession: '01a253aa-777a-7333-a77b-493998ac88ec',
+    sessionId: '01a2557b-1128-7171-8e70-22654a27f0f3',
+    run: { running: true, stale: false, idleSec: 3 },
+    lastActivityAt: new Date().toISOString(),
+  }];
+  const radar = {
+    project: { name: 'Spectretta' },
+    lanes: [{ key: 'working', items: [{
+      id: 'T-245', source: 'pm', title: 'cursor 票', host: 'cursor', lane: 'working',
+      run: { running: true, stale: false, idleSec: 1 }, lastActivityAt: new Date().toISOString(),
+    }] }],
+  };
+  const model = buildRail({ radar, sessionTickets, runningHosts: ['codex'] });
+  assert.deepEqual(model.roster.map((entry) => entry.host).sort(), ['codex', 'cursor']);
+  const codex = model.entries.find((entry) => entry.host === 'codex');
+  assert.equal(codex.tickets[0].sessionId, '01a2557b-1128-7171-8e70-22654a27f0f3');
+  assert.equal(codex.tickets[0].parentSession, '01a253aa-777a-7333-a77b-493998ac88ec');
+});
+
 test('未匹配、过期和错误的额度不借用雷达里的旧余额或速率', () => {
   const { buildRail } = require('../src/main/charrail');
   const radar = { hosts: [{ host: 'codex', provider: 'old', state: 'ok', headroom: 0.4, amountLabel: '¥97' }] };
@@ -575,6 +599,7 @@ test('T-078 「在干什么」行可点：点击与键盘都发正确的 api.ope
   work.emit('click');
   assert.deepEqual(plain(h.sent.open.at(-1)), {
     kind: 'item', id: 'T-078', source: 'pm', host: 'zcode', character: 'minimax', lane: 'working', project: 'ai-pet',
+    sessionId: '', parentSession: '',
   });
 
   work.emit('keydown', { key: 'Enter' });

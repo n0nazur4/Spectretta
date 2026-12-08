@@ -1,0 +1,56 @@
+{
+  "at": "2026-12-08T15:43:08.871Z",
+  "projectLeaf": "Spectretta",
+  "collected": [
+    {
+      "chipId": "Boyle:01a2564f",
+      "title": "Boyle · codex_ticket_248",
+      "host": "codex",
+      "source": "codex",
+      "lane": "working",
+      "hasParent": true,
+      "sessionIdPrefix": "01a2564f",
+      "cwdLeaf": "Spectretta",
+      "running": true,
+      "idleSec": 7
+    },
+    {
+      "chipId": "Cicero:01a2557b",
+      "title": "Cicero · spectretta_router",
+      "host": "codex",
+      "source": "codex",
+      "lane": "working",
+      "hasParent": true,
+      "sessionIdPrefix": "01a2557b",
+      "cwdLeaf": "Spectretta",
+      "running": true,
+      "idleSec": 25
+    }
+  ],
+  "otherProjectCount": 0,
+  "rail": [
+    {
+      "host": "codex",
+      "count": 2,
+      "chipTitle": "Boyle · codex_ticket_248",
+      "ticketSessionIds": [
+        "01a2564f",
+        "01a2557b"
+      ]
+    },
+    {
+      "host": "cursor",
+      "count": 1,
+      "chipTitle": "cursor worker",
+      "ticketSessionIds": [
+        null
+      ]
+    }
+  ],
+  "openPayloadShape": {
+    "kind": "item",
+    "host": "codex",
+    "sessionIdPrefix": "01a2564f",
+    "source": "codex"
+  }
+}
