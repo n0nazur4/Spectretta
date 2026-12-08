@@ -107,7 +107,8 @@
   }
 
   function quotaText(quota) {
-    if (!quota) return '';
+    if (!quota || (quota.state === 'unknown' && !quota.free)) return '';
+    if (quota.state === 'exhausted') return '不可用';
     if (quota.amountLabel) return quota.amountLabel;
     if (quota.rateLabel) return quota.rateLabel;
     if (Number.isFinite(quota.percent)) return quota.percent + '%';
@@ -129,6 +130,8 @@
   // 指针移到卡片上算继续停留。这样 4px 间隙和轻微抖动不会让卡片闪现。
   const TIP_SHOW_MS = 160;
   const TIP_HIDE_MS = 260;
+  let pointerInside = false;
+  let pinnedOrder = null;
   let pointerTip = '';
   let focusTip = '';
   let shownTip = '';
@@ -160,28 +163,29 @@
   function modelLine(harnessLabel, harnessKindValue, modelLabel, sourceLabel, sourceKind) {
     const line = tipPart('div', 'tip-model', '');
     if (harnessLabel) {
-      line.append(document.createTextNode('Harness · ' + harnessLabel + ' '));
-      const hostBadge = badgeNode(harnessKindValue === 'exclusive' ? 'official' : (harnessKindValue ? 'open' : null));
-      if (hostBadge) line.append(hostBadge);
-      line.append(document.createTextNode(' · '));
+      line.append(document.createTextNode('Harness · ' + harnessLabel));
+      const badge = badgeNode(harnessKindValue === 'exclusive' ? 'official' : (harnessKindValue ? 'open' : null));
+      if (badge) line.append(badge);
     }
-    if (modelLabel) line.append(document.createTextNode('模型 ' + modelLabel + ' · '));
-    line.append(document.createTextNode('额度源 '));
-    const sourceBadge = badgeNode(sourceKind);
-    if (sourceBadge) line.append(sourceBadge);
-    line.append(document.createTextNode((sourceBadge ? ' ' : '') + sourceLabel));
+    if (modelLabel && modelLabel !== '未知') {
+      line.append(document.createTextNode((line.textContent ? ' · ' : '') + '模型 ' + modelLabel));
+    }
+    if (sourceLabel) {
+      line.append(document.createTextNode((line.textContent ? ' · ' : '') + '额度源 '));
+      const badge = badgeNode(sourceKind);
+      if (badge) line.append(badge);
+      line.append(document.createTextNode((badge ? ' ' : '') + sourceLabel));
+    }
     return line;
   }
 
   function tipQuota(entry) {
     const quota = entry.quota || {};
-    if (quota.state === 'exhausted') return '额度已用完';
+    if (quota.state === 'unknown' && !quota.free) return '';
+    if (quota.state === 'exhausted') return '额度不可用';
     if (quota.amountLabel) return quota.amountLabel;
     if (Number.isFinite(quota.percent)) return '余量 ' + quota.percent + '%';
-    if (quota.free) return '免费';
-    // 排他 harness 读不到官方数值时，不能写成「没额度」误导用户去充值第三方 API。
-    if (entry.harnessKind === 'exclusive') return '官方额度不可读';
-    return quota.availability || '未匹配额度源';
+    return quota.free ? '免费' : '';
   }
 
   function tipNode(key) {
@@ -235,10 +239,10 @@
     const pending = positive(entry.pendingCount) || positive(entry.confirmCount);
     const total = Number.isFinite(entry.count) && entry.count > 0 ? entry.count : 0;
     const parts = [];
-    if (working) parts.push('进行中 ' + working);
+    if (working > 1 || (working && (blocked || pending))) parts.push('进行中 ' + working);
     if (blocked) parts.push('卡住 ' + blocked);
     if (pending) parts.push('待验收 ' + pending);
-    if (total) parts.push('共 ' + total);
+    if (total && total !== working + blocked + pending) parts.push('共 ' + total);
     return parts.join(' · ');
   }
 
@@ -265,8 +269,7 @@
   }
 
   // T-078：「在干什么」一行 —— 用户最想先看到的信息，放在位置与时间之下、额度之上。
-  // 有工单才可点（进项目面板并定位到该工单）；没有工单就是纯文本「暂无关联工单」，
-  // 不给假入口：不可点、无 hover、无 cursor:pointer。
+  // 工单存在时才显示查看入口。
   function workRow(entry) {
     const row = document.createElement('div');
     row.className = 'tip-work';
@@ -280,18 +283,16 @@
       const task = tipPart('div', 'tip-task', [ticket.id, ticket.title].filter(Boolean).join(' · '));
       watchTruncation(task, task.textContent, 'height');
       row.append(task);
-    } else {
-      row.append(tipPart('div', 'tip-task', '暂无关联工单'));
     }
     const progress = progressText(entry);
     if (progress) row.append(tipPart('div', 'tip-progress', progress));
     if (!ticket || !ticket.id) return row;
     // chip 只有 id/source/title：泳道从 tickets 里同一张工单取，保证与工单卡的载荷一致。
-    const lane = ticket.lane
-      || ((Array.isArray(entry.tickets) ? entry.tickets : []).find((item) => item.id === ticket.id) || {}).lane;
+    const original = (entry.tickets || []).find(item => item.id === ticket.id && item.source === ticket.source) || ticket;
+    const lane = original.lane;
     return makeClickable(row, ['打开工单 ' + ticket.id, ticket.title, progress].filter(Boolean).join(' · '), {
-      kind: 'item', id: ticket.id, source: ticket.source, host: entry.host,
-      character: entry.character, lane, project: entry.project || '',
+      kind: 'item', id: ticket.id, source: ticket.source, host: original.host || entry.host,
+      character: original.character || entry.character, lane, project: original.project || entry.project || '',
     }, 'work');
   }
 
@@ -320,29 +321,18 @@
     tipBox.replaceChildren(header);
     tipBox.dataset.status = entry?.state || '';
     tipBox.dataset.recent = String(!!entry?.recentActivity);
-    // 排他 harness 的顶部说明：只认官方源；通用 harness 则可以接 API/中转。
-    // T-078：额度源徽标已经写明「能接什么源」（还带具体源名），这一行只在没有任何徽标时兜底，
-    // 否则「可接 API」与「API · MiniMax API」就是同一件事说两遍。
-    const sourceKinds = Array.isArray(entry?.harnesses) && entry.harnesses.length > 1
-      ? entry.harnesses.map((item) => item.quotaSourceKind) : [entry?.quotaSourceKind];
-    const hasSourceBadge = sourceKinds.some((kind) => !!BADGE_LABEL[kind]);
-    if (entry && !entry.placeholder && entry.harnessKind && !hasSourceBadge) {
-      tipBox.append(tipPart('div', 'tip-meta', entry.harnessKind === 'exclusive' ? '仅官方' : '可接 API'));
-    }
-    if (!entry) {
-      tipBox.append(tipPart('div', 'tip-meta', node.getAttribute('aria-label')));
-    } else {
+    if (entry) {
       const harness = titleHasHost(entry) ? '' : (entry.harnessLabel || entry.harness || entry.label);
-      const modelText = entry.observedModelLabel || entry.observedModel || '未知';
+      const modelText = (entry.observedModelLabel !== '未知' && entry.observedModelLabel) || entry.observedModel || '';
       const rawModel = rawModelSuffix(entry.observedModel, modelText);
       const age = entry.observedModel ? observedAge(entry.observedAt) : '';
-      const source = entry.quotaSourceLabel || entry.quotaSource || '未匹配';
+      const source = entry.quotaSourceLabel || entry.quotaSource || '';
       const session = entry.sessionLabel || entry.session || '';
       if (entry.external) {
         // 外部 Claude Code 会话：项目 / 标题 / 最近真人输入 / 真实工单关联分开写。
         tipBox.append(tipPart('div', 'tip-meta',
           ['Claude Code 外部会话', entry.externalProjectName || entry.project,
-            entry.recentActivityLabel ? '最近输入 ' + entry.recentActivityLabel : '最近输入未知']
+            entry.recentActivityLabel ? '最近输入 ' + entry.recentActivityLabel : '']
             .filter(Boolean).join(' · ')));
         for (const item of (entry.externalSessions || []).slice(0, 3)) {
           const task = tipPart('div', 'tip-task',
@@ -359,8 +349,6 @@
         if (entry.linkedTicketCount) {
           tipBox.append(tipPart('div', 'tip-meta', '项目内工单 · '
             + (entry.linkedTickets || []).slice(0, 3).map((ticket) => ticket.id + '（' + ticket.status + '）').join(' · ')));
-        } else {
-          tipBox.append(tipPart('div', 'tip-meta', '项目内没有可见的进行中工单'));
         }
       } else if (!entry.placeholder) {
         // T-078：四行左右 —— 身份（head）/ 位置与时间 / 在干什么 / 额度（details）。
@@ -371,7 +359,7 @@
         const sessionText = workTicket && session === workTicket.id ? '' : session;
         const where = [entry.project, sessionText, activity ? '最近活动 ' + activity : ''].filter(Boolean).join(' · ');
         if (where) tipBox.append(whereRow(entry, where));
-        tipBox.append(workRow(entry));
+        if (workTicket) tipBox.append(workRow(entry));
         if (entry.reason && entry.reason !== (workTicket && workTicket.title)) {
           tipBox.append(tipPart('div', 'tip-reason', entry.reason));
         }
@@ -386,27 +374,23 @@
         if (harnesses) {
           for (const item of harnesses) {
             details.append(modelLine(item.harnessLabel || item.host, item.harnessKind,
-              item.observedModelLabel || '未知', item.quotaSourceLabel || item.quotaSource || '未匹配',
+              item.observedModelLabel, item.quotaSourceLabel || item.quotaSource,
               item.quotaSourceKind));
           }
         } else {
           // T-078：标题里已经写了模型名时，「模型 X」这一段也是重复，只留额度源。
           const modelShown = String(entry.label || '').toLowerCase().includes(String(modelText).toLowerCase());
-          if (modelShown) {
-            details.append(modelLine(harness, entry.harnessKind, '', source, entry.quotaSourceKind));
-          } else {
-            details.append(modelLine(harness, entry.harnessKind, modelText + rawModel + (age ? ' · ' + age : ''),
-              source, entry.quotaSourceKind));
-          }
+          const line = modelLine(harness, entry.harnessKind, modelShown ? '' : modelText + rawModel + (age ? ' · ' + age : ''),
+            source, entry.quotaSourceKind);
+          if (line.textContent) details.append(line);
         }
-        const value = tipPart('span', 'tip-quota', tipQuota(entry));
-        value.dataset.tone = quotaTone(entry.quota);
-        details.append(value);
-        const note = entry.quota?.note;
-        if (note && !entry.quota.availability && note !== value.textContent) {
-          details.append(tipPart('span', 'tip-meta', note));
+        const value = tipQuota(entry);
+        if (value && (source || entry.quota?.free)) {
+          const amount = tipPart('span', 'tip-quota', value);
+          amount.dataset.tone = quotaTone(entry.quota);
+          details.append(amount);
         }
-        tipBox.append(details);
+        if (details.children.length) tipBox.append(details);
       }
     }
     row.querySelector('[aria-describedby="tip"]')?.removeAttribute('aria-describedby');
@@ -473,7 +457,7 @@
     clearTimeout(hideTimer); hideTimer = null;
     clearTimeout(showTimer); showTimer = null;
     if (key) {
-      if (shownTip === key) { showTip(key); return; }
+      if (shownTip === key) return;
       if (!tipNode(key)) return;
       showTimer = setTimeout(() => {
         showTimer = null;
@@ -648,7 +632,7 @@
     setData(node, 'character', entry.character);
     setData(node, 'recent', String(!!entry.recentActivity));
     setData(node, 'placeholder', String(!!entry.placeholder));
-    const label = entry.label + ' · ' + entry.stateLabel;
+    const label = [entry.label, entry.stateLabel].filter(Boolean).join(' · ');
     if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label', label);
     node.tipEntry = entry;
 
@@ -701,6 +685,7 @@
       ? Math.max(0, Math.min(100, entry.quota.percent)) : 0;
     const width = percent + '%';
     if (parts.fill.style.width !== width) parts.fill.style.width = width;
+    setHidden(parts.quota, !Number.isFinite(entry.quota?.percent) || quotaTone(entry.quota) === 'unknown');
 
     const text = quotaText(entry.quota);
     setText(parts.qtext, text);
@@ -720,6 +705,7 @@
     bindTip(button, '+more');
     button.addEventListener('click', (event) => {
       event.stopPropagation();
+      pinnedOrder = null;
       if (compact) {
         rosterOpen = !rosterOpen;
         rail.classList.toggle('roster-open', rosterOpen);
@@ -745,9 +731,17 @@
 
   function renderRow() {
     if (!model) { row.replaceChildren(); return; }
-    const hosts = compact
+    let hosts = compact
       ? (rosterOpen ? (model.roster || []) : (model.relevant || model.roster || []))
       : (expanded ? model.expanded : model.collapsed);
+    if (pinnedOrder && hosts.length) {
+      const all = compact ? model.roster : model.entries;
+      const available = new Map((all?.length ? all : hosts).map((entry) => [entry.host, entry]));
+      const pinned = new Set(pinnedOrder);
+      // 停止的执行者立即失去头像和点击目标，空位在指针离开后收回。
+      hosts = [...pinnedOrder.map((host) => available.get(host) || null),
+        ...hosts.filter((entry) => !pinned.has(entry.host))];
+    }
     const more = compact ? (model.relevantMore ?? model.rosterMore ?? 0) : model.more.collapsed;
     const isOpen = compact ? rosterOpen : expanded;
 
@@ -758,6 +752,13 @@
     }
     const wanted = [];
     hosts.forEach((entry, index) => {
+      if (!entry) {
+        const gap = row.children[index]?.classList.contains('host-gap') ? row.children[index] : document.createElement('span');
+        gap.className = 'host-gap';
+        gap.setAttribute('aria-hidden', 'true');
+        wanted.push(gap);
+        return;
+      }
       const node = existing.get(entry.host) || createHostNode(entry);
       patchHostNode(node, entry, index);
       wanted.push(node);
@@ -778,9 +779,7 @@
   }
 
   function displayedEntries() {
-    if (!model) return [];
-    if (compact) return rosterOpen ? (model.roster || []) : (model.relevant || model.roster || []);
-    return (expanded ? model.expanded : model.collapsed) || [];
+    return [...row.children].map((child) => child.tipEntry).filter(Boolean);
   }
 
   // 写回阶段：车道高度按本轮量到的卡片高度写回（卡片收起时撤掉）。
@@ -850,7 +849,7 @@
       ? displayedEntries().find((item) => item.host === selected)
       : null;
     const wrap = bubbleBox.parentElement;
-    if (!entry) {
+    if (!entry || (!entry.tickets?.length && !entry.externalSessions?.length)) {
       // 选中的头像被收起/过滤掉时整张卡一起消失，不能留在原地悬空。
       if (!listBox.hidden) listBox.hidden = true;
       if (listBox.firstElementChild) listBox.replaceChildren();
@@ -866,7 +865,7 @@
     const tickets = entry.tickets.slice(0, 4);
     const externalSessions = entry.external ? (entry.externalSessions || []).slice(0, 4) : [];
     const linkedTickets = entry.external ? (entry.linkedTickets || []).slice(0, 4) : [];
-    const projectName = (model && model.project && model.project.name) || '';
+    const projectName = entry.project ?? model?.project?.name ?? '';
     // 项目来源：锁定后必须写明「已锁定」，自动模式写明「跟随最近输入」，
     // 避免单窗口内切项目时把刚打字的别的项目误当成正在看的项目。
     const projectMode = model && model.projectMode === 'locked' ? 'locked' : 'auto';
@@ -937,20 +936,14 @@
           .map((ticket) => ticket.id + '（' + ticket.status + '）').join(' · ');
         listBox.append(linked);
       }
-      if (!tickets.length && !externalSessions.length) {
-        const empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = entry.external ? '这个宿主暂时没有活跃会话' : '这个宿主暂时没有进行中的工单';
-        listBox.append(empty);
-      }
       for (const ticket of tickets) {
         const button = document.createElement('button');
         button.className = 'ticket';
         button.type = 'button';
         button.dataset.lane = ticket.lane;
-        button.dataset.host = entry.host;
-        button.dataset.project = projectName;
-        button.setAttribute('data-focus', 'ticket:' + ticket.id);
+        button.dataset.host = ticket.host || entry.host;
+        button.dataset.project = ticket.project || projectName;
+        button.setAttribute('data-focus', 'ticket:' + [ticket.source, ticket.id].join(':'));
         const id = document.createElement('span');
         id.className = 'tid';
         id.textContent = ticket.id;
@@ -967,8 +960,8 @@
         button.addEventListener('click', (event) => {
           event.stopPropagation();
           api.open({
-            kind: 'item', id: ticket.id, source: ticket.source, host: entry.host,
-            character: entry.character, lane: ticket.lane, project: projectName,
+            kind: 'item', id: ticket.id, source: ticket.source, host: ticket.host || entry.host,
+            character: ticket.character || entry.character, lane: ticket.lane, project: ticket.project || projectName,
           });
         });
         listBox.append(button);
@@ -1070,8 +1063,9 @@
     const g = geo && geo.bubble;
     const node = bubbleBox.firstElementChild;
     if (!g || !node) {
-      if (wrap.style.getPropertyValue('--bubble-space')) wrap.style.removeProperty('--bubble-space');
-      return false;
+      if (!wrap.style.getPropertyValue('--bubble-space')) return false;
+      wrap.style.removeProperty('--bubble-space');
+      return true;
     }
     const left = Math.max(0, Math.min(g.center - g.width / 2, geo.box - g.width));
     setStyle(node, '--bubble-x', Math.round(left) + 'px');
@@ -1099,7 +1093,7 @@
       // （条的最小宽度已经按自然宽度预留，100% 这一半不会再夹）。
       const raw = listBox.offsetWidth;
       geo.list = {
-        center: anchorCenter(listNode),
+        anchor: listNode, center: anchorCenter(listNode),
         natural: listNaturalPending ? raw : listNatural,
         width: listNaturalPending ? Math.min(300, raw) : raw,
         height: listBox.offsetHeight,
@@ -1117,9 +1111,9 @@
     // 截断判定也在同一批里读：只有真的被 ellipsis / line-clamp 吃掉才补 title。
     for (const [node, item] of watched) {
       if (!attached(node)) { watched.delete(node); continue; }
-      const clipped = item.mode === 'height'
+      const clipped = tipBox.hidden && (item.mode === 'height'
         ? node.scrollHeight > node.clientHeight + 1
-        : node.scrollWidth > node.clientWidth + 1;
+        : node.scrollWidth > node.clientWidth + 1);
       geo.texts.push({ node, text: item.text, clipped });
     }
     return geo;
@@ -1151,7 +1145,7 @@
     const geo = measure();
     // 车道/条宽真的变了才需要写完再量一次；否则直接用本轮量到的尺寸上报，
     // 不为一个没变的数字再强制一次布局。
-    if (applyGeometry(geo)) resizeNow();
+    if (applyGeometry(geo)) resizeNow(geo);
     else reportSize(geo.rail.width, geo.rail.height);
     syncPreview();
   }
@@ -1186,8 +1180,15 @@
 
   // 隐藏窗口里 requestAnimationFrame 不会跑，窗口就永远等不到 resize；
   // 直接量尺寸同步上报，不依赖可见性。
-  function resizeNow() {
-    reportSize(rail.offsetWidth, rail.offsetHeight);
+  function resizeNow(geo) {
+    const width = rail.offsetWidth, height = rail.offsetHeight;
+    if (geo?.list) {
+      // 左侧停靠的头像靠右对齐，工单卡撑宽值守条后，其锚点也会向右移动。
+      geo.list.center = anchorCenter(geo.list.anchor);
+      geo.box = bubbleBox.offsetWidth;
+      positionList(geo);
+    }
+    reportSize(width, height);
   }
 
   function reportSize(width, height) {
@@ -1258,6 +1259,8 @@
   }
 
   function apply(payload) {
+    if (!payload?.entries?.length || !(pointerInside || pointerTip || focusTip || focusKeyOf(document.activeElement))) pinnedOrder = null;
+    else if (!pinnedOrder) pinnedOrder = [...row.children].map((node) => node.dataset.host).filter(Boolean);
     model = payload && payload.entries ? payload : null;
     compact = !!(payload && payload.mode === 'summon');
     rail.classList.toggle('compact', compact);
@@ -1290,6 +1293,9 @@
     enterTimer = setTimeout(() => rail.classList.remove('entering'), 520);
   });
   api.on('closing', () => {
+    pinnedOrder = null;
+    pointerInside = false;
+    rosterOpen = false;
     // 收起时把当前事件泡记为已读：重新召唤同一事件不再重播。
     // 到期不走这里（dismissBubble(false)），避免卡片期间到期的事件被永久压掉。
     if (bubble) dismissedKey = bubble.key;
@@ -1319,6 +1325,7 @@
 
   tipBox.addEventListener('click', (event) => event.stopPropagation());
   rail.addEventListener('mouseenter', () => {
+    pointerInside = true;
     clearTimeout(collapseTimer);
     // 召唤态不展开明细，没必要整排重建；重建会让正在悬停的头像闪一下。
     if (compact) setExpanded(true);
@@ -1326,10 +1333,24 @@
     if (api.summon) api.summon();
   });
   rail.addEventListener('mouseleave', () => {
+    pointerInside = false;
+    if (!focusKeyOf(document.activeElement) && pinnedOrder) {
+      pinnedOrder = null;
+      render();
+    }
     if (api.leave) api.leave();
     if (compact) return;
     clearTimeout(collapseTimer);
     collapseTimer = setTimeout(() => setHoverExpanded(false), 320);
+  });
+  rail.addEventListener('focusout', () => {
+    if (!pinnedOrder || pointerInside) return;
+    queueMicrotask(() => {
+      if (pinnedOrder && !pointerInside && !focusKeyOf(document.activeElement)) {
+        pinnedOrder = null;
+        render();
+      }
+    });
   });
   rail.addEventListener('click', () => {
     if (selected) {

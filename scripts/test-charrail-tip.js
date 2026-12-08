@@ -305,6 +305,93 @@ const countOf = (text, needle) => text.split(needle).length - 1;
 // vm 沙箱里的对象原型来自另一个 realm，deepStrictEqual 会因原型不同而失败：先摊平成本 realm 的普通对象。
 const plain = (value) => ({ ...value });
 
+test('值守只保留有执行证据的工具，工单停止后立即移除', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const work = (host, run) => ({ host, id: host, source: 'pm', title: host, run });
+  const working = [work('fresh', { running: true, idleSec: 100 }), work('old', { running: true, idleSec: 301 }),
+    work('stale', { running: true, stale: true }), work('stopped', { running: false }), work('assigned')];
+  const radar = { project: { name: '当前项目' }, lanes: [
+    { key: 'working', items: working },
+    { key: 'confirm', items: [work('waiting', { running: true })] },
+    { key: 'blocked', items: [work('blocked', { running: true })] },
+  ], external: [{ host: 'external', active: true, lastActivityAt: new Date().toISOString() }] };
+  const options = { radar, currentHost: 'foreground', knownCharacters: ['unused'],
+    activeHosts: ['recent'], activityByHost: { recent: Date.now() }, runningHosts: ['codex'] };
+  const model = buildRail(options);
+  assert.deepEqual(model.roster.map(entry => entry.host), ['codex', 'fresh']);
+  assert.equal(model.roster[0].project, '');
+  assert.equal(model.roster[1].project, '当前项目');
+  assert.equal(model.totals.confirm, 1);
+  assert.equal(model.totals.blocked, 1);
+  working[0].run.running = false;
+  const stopped = buildRail({ ...options, runningHosts: [] });
+  assert.deepEqual(stopped.roster, []);
+  assert.deepEqual(stopped.relevant, []);
+  assert.equal(stopped.relevantMore, 0);
+});
+
+test('未匹配、过期和错误的额度不借用雷达里的旧余额或速率', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const radar = { hosts: [{ host: 'codex', provider: 'old', state: 'ok', headroom: 0.4, amountLabel: '¥97' }] };
+  const model = live => buildRail({ radar, runningHosts: ['codex'], rates: { codex: { kind: 'window', perHour: 2 } },
+    live: { host: 'codex', ...live } }).entries[0];
+  for (const live of [
+    { quotaMode: 'unmatched', providerId: 'old' },
+    { quotaMode: 'matched', providerId: 'old', snapshot: { ok: true, stale: true, balance: 65 } },
+    { quotaMode: 'matched', providerId: 'relay', snapshot: { ok: false, balance: 65 } },
+  ]) {
+    const entry = model(live);
+    assert.equal(entry.quota.state, 'unknown');
+    assert.equal(entry.quota.amountLabel, '');
+    assert.equal(entry.quota.percent, null);
+    assert.equal(entry.quota.rateLabel, '');
+  }
+  assert.equal(model({ quotaMode: 'matched', providerId: 'relay', snapshot: { ok: true, balance: 0 } }).quota.state, 'exhausted');
+  radar.hosts[0].headroom = 0.01;
+  assert.equal(model({}).quota.state, 'exhausted');
+  radar.hosts[0].headroom = 0.014;
+  assert.equal(model({}).quota.state, 'ok');
+});
+
+test('同角色的多个工具各自打开自己的工单', () => {
+  const h = railHarness();
+  const ticket = { id: 'T-078', source: 'legacy', host: 'dsh', character: 'deepseek', project: '项目 B', lane: 'working', title: '测试' };
+  h.push(payload([fullEntry({ chip: null, tickets: [ticket], project: '项目 A' })]));
+  h.hover('zcode');
+  h.tip().querySelector('.tip-work').emit('click');
+  h.hosts()[0].emit('click');
+  h.ids['host-list'].querySelector('.ticket').emit('click');
+  for (const result of h.sent.open) {
+    assert.equal(result.host, 'dsh');
+    assert.equal(result.project, '项目 B');
+    assert.equal(result.source, 'legacy');
+  }
+  assert.equal(h.sent.open.length, 2);
+});
+
+test('悬停期间维持头像位置，停止的宿主没有点击目标，离开后采用最新顺序', () => {
+  const entries = ['alpha', 'beta', 'gamma'].map(host => fullEntry({ host, character: host }));
+  const h = railHarness();
+  const update = hosts => h.push(payload(hosts, { mode: 'summon', roster: hosts, relevant: hosts }));
+  update(entries);
+  h.rail.emit('mouseenter');
+  h.hover('beta');
+  const beta = h.hosts()[1];
+  update([...entries].reverse());
+  assert.equal(h.row.children[1], beta);
+  update([entries[2], entries[1]]);
+  assert.ok(h.row.children[0].classList.contains('host-gap'));
+  assert.equal(h.row.children[1], beta);
+  assert.equal(h.hosts().some(node => node.dataset.host === 'alpha'), false);
+  beta.emit('click');
+  assert.deepEqual(plain(h.sent.focus.at(-1)), { host: 'beta', character: 'beta' });
+  h.rail.emit('mouseleave');
+  assert.deepEqual(h.hosts().map(node => node.dataset.host), ['gamma', 'beta']);
+  assert.equal(h.row.querySelector('.host-gap'), null);
+  update([]);
+  assert.equal(h.row.children.length, 0);
+});
+
 /* ---------- A：去重复 ---------- */
 
 test('T-078 悬停卡去重复：多久没动 / 模型名 / 宿主名 / 能接什么源各自只出现一次', () => {
@@ -372,18 +459,18 @@ test('T-078 标题不含宿主名/模型名时，前缀与模型段照旧保留�
   assert.equal(countOf(text, 'M4'), 1, text);
 });
 
-test('T-078 没有任何额度源徽标时，「可接 API / 仅官方」仍然兜底出现一次', () => {
+test('T-078 没有额度源时省去能力占位文案', () => {
   const h = railHarness();
   h.push(payload([fullEntry({ quotaSourceKind: null, quotaSource: '', quotaSourceLabel: '' })]));
   h.hover('zcode');
   const text = h.tipText();
-  assert.equal(countOf(text, '可接 API'), 1, '没有徽标时这一行兜底出现：' + text);
+  assert.equal(countOf(text, '可接 API'), 0, '省去能力占位：' + text);
   assert.equal(h.tip().querySelectorAll('.src-badge').length, 0);
 
   const exclusive = railHarness();
   exclusive.push(payload([fullEntry({ harnessKind: 'exclusive', quotaSourceKind: null, quotaSource: '', quotaSourceLabel: '' })]));
   exclusive.hover('zcode');
-  assert.equal(countOf(exclusive.tipText(), '仅官方'), 1);
+  assert.equal(countOf(exclusive.tipText(), '仅官方'), 0);
 });
 
 test('T-078 卡片从 7 行降到 4 行左右（身份 / 位置与时间 / 在干什么 / 额度）', () => {
@@ -418,22 +505,21 @@ test('T-078 「在干什么」三态：chip / 只有 tickets / 什么都没有',
   none.push(payload([fullEntry({ chip: null, tickets: [], count: 0, extra: 0, workingCount: 0, pendingCount: 0, confirmCount: 0 })]));
   none.hover('zcode');
   const empty = none.tip().querySelector('.tip-work');
-  assert.equal(empty.querySelector('.tip-task').textContent, '暂无关联工单');
-  assert.equal(empty.querySelector('.tip-progress'), null, '没有真实计数就不写进度');
+  assert.equal(empty, null, '没有工单时省去整行');
 });
 
 test('T-078 进度数字只来自真实字段，没有就省略该段', () => {
   const cases = [
-    [{ workingCount: 1, blockedCount: 0, pendingCount: 0, confirmCount: 0, count: 1 }, '进行中 1 · 共 1'],
-    [{ workingCount: 0, blockedCount: 2, pendingCount: 0, confirmCount: 0, count: 2 }, '卡住 2 · 共 2'],
-    [{ workingCount: 0, blockedCount: 0, pendingCount: 3, confirmCount: 3, count: 3 }, '待验收 3 · 共 3'],
-    [{ workingCount: 0, blockedCount: 0, pendingCount: 0, confirmCount: 2, count: 2 }, '待验收 2 · 共 2'],
+    [{ workingCount: 1, blockedCount: 0, pendingCount: 0, confirmCount: 0, count: 1 }, ''],
+    [{ workingCount: 0, blockedCount: 2, pendingCount: 0, confirmCount: 0, count: 2 }, '卡住 2'],
+    [{ workingCount: 0, blockedCount: 0, pendingCount: 3, confirmCount: 3, count: 3 }, '待验收 3'],
+    [{ workingCount: 0, blockedCount: 0, pendingCount: 0, confirmCount: 2, count: 2 }, '待验收 2'],
     [{ workingCount: 0, blockedCount: 0, pendingCount: 0, confirmCount: 0, count: 0 }, ''],
     [{ workingCount: undefined, blockedCount: undefined, pendingCount: undefined, confirmCount: undefined, count: undefined }, ''],
   ];
   for (const [over, expected] of cases) {
     const h = railHarness();
-    h.push(payload([fullEntry({ chip: null, tickets: [], ...over })]));
+    h.push(payload([fullEntry(over)]));
     h.hover('zcode');
     const progress = h.tip().querySelector('.tip-progress');
     assert.equal(progress ? progress.textContent : '', expected, JSON.stringify(over));
@@ -517,14 +603,7 @@ test('T-078 没工单 / 没项目时不给假入口：纯文本、不可点、�
   })]));
   h.hover('zcode');
   const work = h.tip().querySelector('.tip-work');
-  assert.equal(work.textContent, '暂无关联工单');
-  assert.equal(work.getAttribute('role'), null);
-  assert.equal(work.getAttribute('tabindex'), null);
-  assert.ok(!work.classList.contains('clickable'), '不可点行不能带 clickable（否则会拿到 cursor:pointer 与 hover 态）');
-  assert.equal(work.listenerCount('click'), 0);
-  assert.equal(work.listenerCount('keydown'), 0);
-  work.emit('click');
-  assert.equal(h.sent.open.length, 0, '不可点行点击不发 api.open');
+  assert.equal(work, null);
   // 没有项目就没有项目行，也就没有第二个假入口。
   assert.equal(h.tip().querySelector('.tip-where'), null);
 });
@@ -549,20 +628,21 @@ test('T-078 头像点击语义不变：召唤态仍发 api.focus 切工具', () 
 
 test('T-078 额度数值与额度源徽标文本与改动前一致', () => {
   const cases = [
-    [{ quota: { state: 'exhausted', percent: 0, free: false, note: '', availability: '' } }, '额度已用完', 'exhausted'],
+    [{ quota: { state: 'exhausted', percent: 0, free: false, note: '', availability: '' } }, '额度不可用', 'exhausted'],
     [{ quota: { state: 'ok', percent: 42, amountLabel: '¥56.00', free: false, note: '', availability: '' } }, '¥56.00', 'ok'],
     [{ quota: { state: 'low', percent: 12, free: false, note: '', availability: '' } }, '余量 12%', 'low'],
     [{ quota: { state: 'unknown', percent: null, free: true, note: '', availability: '' } }, '免费', 'unknown'],
-    [{ quota: { state: 'unknown', percent: null, free: false, note: '', availability: '' } }, '未匹配额度源', 'unknown'],
-    [{ harnessKind: 'exclusive', quota: { state: 'unknown', percent: null, free: false, note: '', availability: '' } }, '官方额度不可读', 'unknown'],
+    [{ quota: { state: 'unknown', percent: null, free: false, note: '', availability: '' } }, '', 'unknown'],
+    [{ harnessKind: 'exclusive', quota: { state: 'unknown', percent: null, free: false, note: '', availability: '' } }, '', 'unknown'],
   ];
   for (const [over, expected, tone] of cases) {
     const h = railHarness();
     h.push(payload([fullEntry(over)]));
     h.hover('zcode');
     const value = h.tip().querySelector('.tip-quota');
-    assert.equal(value.textContent, expected, JSON.stringify(over));
-    assert.equal(value.dataset.tone, tone, JSON.stringify(over));
+    assert.equal(value?.textContent || '', expected, JSON.stringify(over));
+    if (expected) assert.equal(value.dataset.tone, tone);
+    else assert.equal(value, null);
   }
 
   // 额度源徽标：三种 kind 的文案与 data-kind 都不动。
@@ -790,7 +870,7 @@ test('T-090 只有真的被截断才补 title：超宽/超高给全文，恢复�
   h.hover('zcode');
   const task = h.tip().querySelector('.tip-task');
   assert.ok(task, '悬停卡有「在干什么」行');
-  assert.equal(task.getAttribute('title'), 'T-078 · 值守条悬停卡去重复', '被 line-clamp 吃掉的行要能看全文');
+  assert.equal(task.getAttribute('title'), null, '自定义悬停卡已展开全文，不再叠加原生气泡');
 
   simulateClipping = false;
   h.push(payload([fullEntry()]));
@@ -864,7 +944,7 @@ test('T-090 焦点存活：#tip 与 #host-list 内聚焦的元素在 render 后�
     tickets: [{ id: 'T-078', source: 'pm', title: '改过的标题', lane: 'working', laneLabel: '进行中' }],
   })]));
   const active = h.doc.activeElement;
-  assert.equal(active?.getAttribute('data-focus'), 'ticket:T-078', '工单卡里的焦点在整卡重建后保留');
+  assert.equal(active?.getAttribute('data-focus'), 'ticket:pm:T-078', '工单卡里的焦点在整卡重建后保留');
   assert.equal(active.querySelector('.ttl').textContent, '改过的标题');
 });
 

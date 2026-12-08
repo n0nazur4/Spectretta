@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data:; script-src 'self'">
-<title>AI 桌宠 · 角色值守条</title>
+<title>Spectretta · 值守</title>
 <link rel="stylesheet" href="tokens.css">
 <style>
   html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; user-select: none; }
@@ -70,7 +70,7 @@
   .src-badge[data-kind="open"] { background: var(--panel-tint); color: var(--panel-ink-soft); }
   .tip-task {
     color: var(--panel-ink-strong); line-height: 14px;
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+    display: block; overflow-wrap: anywhere;
   }
   /* T-078：「在干什么」行与项目行可点进项目面板。命中区用透明伪元素外扩到 ≥24px，
      不改布局、不把卡片撑高（与 T-068 面板同一做法）；两个可点行上下相邻，
@@ -137,6 +137,8 @@
     transition: background var(--dur-quick) var(--ease-out-soft);
   }
   /* 不再缩放/上浮：悬停时命中框跟着动，鼠标轻移就会在相邻头像间来回跳。 */
+  .host-gap { flex: 0 0 64px; pointer-events: none; }
+  .rail.compact .host-gap { flex-basis: 52px; }
   .host:hover { background: var(--pet-halo); z-index: 2; }
   .host.selected { background: var(--panel-idle-soft); }
   .host:focus-visible, .more:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
