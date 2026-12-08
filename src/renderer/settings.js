@@ -349,6 +349,9 @@
 
   // ---------- 接手技能：只管各工具 skills 目录下的 handoff / takeover ----------
   let skillsState = null, skillsLoading = false;
+  const skillStatus = { missing: '未部署', current: '已部署', outdated: '可更新', incomplete: '缺少技能文件',
+    managed: '外部管理', 'broken-link': '外部链接失效', 'managed-incomplete': '外部技能缺少文件' };
+  const installable = s => ['missing', 'incomplete', 'outdated'].includes(s.status);
   async function loadSkills() {
     if (skillsLoading || !meta?.components?.handoff?.available) return;
     skillsLoading = true;
@@ -360,40 +363,58 @@
   }
   function renderSkills() {
     const host = $('#skill-tools');
-    if (!host || !skillsState) return;
     const present = skillsState.tools.filter(t => t.present);
-    if (!present.length) { host.innerHTML = '<p class="hint">没检测到支持技能的 AI 工具。装好工具后点「重新检测」，或重开设置。</p>'; return; }
+    const bulk = $('#skills-all');
+    bulk.textContent = '部署或更新可用技能';
+    bulk.disabled = !present.some(t => t.skills.some(installable));
+    const expanded = new Map(Array.from(host.querySelectorAll('[data-skill-tool]'), d => [d.dataset.skillTool, d.open]));
     host.innerHTML = present.map(t => {
-      const state = t.managed ? '由 Skills Manager 管理' : t.deployed ? (t.upToDate ? '已部署' : '可更新到当前版本') : '未部署';
-      const action = t.managed ? '' : t.deployed && t.upToDate ? 'remove' : 'install';
-      const label = t.managed ? '' : t.deployed && t.upToDate ? '移除' : t.deployed ? '更新' : '部署';
-      return `<div class="skill-row" data-skill="${esc(t.id)}"><b>${esc(t.name)}</b><code>${esc(t.path)}</code><span class="hint">${state}</span>${action ? `<button data-skill-action="${action}">${label}</button>` : ''}</div>`;
-    }).join('');
+      const open = expanded.get(t.id) ?? t.skills.some(s => !['current', 'managed'].includes(s.status));
+      const rows = t.skills.map(s => {
+        const action = s.status === 'broken-link' ? 'repair' : installable(s) ? 'install' : '';
+        const label = { missing: '部署', incomplete: '修复', outdated: '更新', 'broken-link': '修复链接' }[s.status];
+        const removable = ['current', 'outdated', 'incomplete'].includes(s.status);
+        return `<div class="skill-row" data-skill="${esc(t.id)}" data-name="${esc(s.name)}"><b>${esc(s.name)}</b><span class="hint" title="${esc(s.path)}">${esc(s.error || skillStatus[s.status])}</span>${action ? `<button data-skill-action="${action}">${label}</button>` : ''}${removable ? '<button data-skill-action="remove">移除</button>' : ''}</div>`;
+      });
+      return `<details data-skill-tool="${esc(t.id)}"${open ? ' open' : ''}><summary>${esc(t.name)}</summary>${rows.join('')}</details>`;
+    }).join('') || '<p class="hint">未检测到支持接手技能的工具。</p>';
   }
-  async function applySkills(action, tools) {
-    if (!tools.length) { $('#skill-msg').textContent = '没有需要处理的工具'; return; }
-    $('#skill-msg').textContent = action === 'remove' ? '正在移除…' : '正在部署…';
+  async function applySkills(action, selections) {
+    if (skillsLoading || !selections.length) return;
+    skillsLoading = true;
+    const msg = $('#skill-msg');
+    msg.textContent = action === 'remove' ? '正在移除…' : '正在部署…';
+    const notices = [];
     try {
-      const r = await window.pet.invoke('skills:set', { action, tools });
-      skillsState = { tools: r.tools };
-      renderSkills();
-      const failed = r.results.filter(x => !x.ok);
-      const skipped = (r.results || []).filter(x => x.skipped).length;
-      $('#skill-msg').textContent = failed.length ? `部分失败：${failed.map(x => x.name + '（' + x.error + '）').join('、')}` : skipped ? `✓ 已完成；${skipped} 个由 Skills Manager 管理的工具已跳过` : '✓ 已完成';
-    } catch (e) { $('#skill-msg').textContent = '操作失败：' + e.message; }
+      for (const { tool, names } of selections) {
+        const result = await window.pet.invoke('skills:set', { action, tools: [tool], skills: names });
+        skillsState = { tools: result.tools };
+        for (const row of result.results) {
+          if (!row.ok) notices.push(row.name + '：' + row.error);
+          for (const skill of row.skills || []) {
+            if (skill.skipped && skill.managed && skill.ok) notices.push(row.name + ' ' + skill.name + ' 已由外部工具管理');
+          }
+          for (const backup of row.backups || []) notices.push('原技能备份：' + backup.path);
+        }
+      }
+      msg.textContent = notices.join(' · ') || '已完成';
+    } catch (e) { notices.push('操作失败：' + e.message); msg.textContent = notices.join(' · '); }
+    finally { if (skillsState) renderSkills(); skillsLoading = false; }
   }
   $('#skill-tools').addEventListener('click', (e) => {
     const action = e.target.dataset.skillAction, row = e.target.closest('[data-skill]');
-    if (!action || !row) return;
-    if (action === 'remove') {
-      const tool = (skillsState?.tools || []).find((t) => t.id === row.dataset.skill);
-      if (!confirm(`从「${tool?.name || row.dataset.skill}」移除 handoff / takeover 技能？该工具将不再能直接接手会话，此操作无法撤销。`)) return;
-    }
-    applySkills(action, [row.dataset.skill]);
+    if (!action || !row || skillsLoading) return;
+    const { skill: tool, name } = row.dataset;
+    const title = skillsState.tools.find(t => t.id === tool)?.name || tool;
+    if (action === 'remove' && !confirm('从 ' + title + ' 移除 ' + name + '？移除操作无法撤销，可重新部署。')) return;
+    if (action === 'repair' && !confirm('将 ' + title + ' 的 ' + name + ' 失效链接备份并替换为随包技能？')) return;
+    applySkills(action, [{ tool, names: [name] }]);
   });
   $('#skills-all').addEventListener('click', () => {
     if (!skillsState) return;
-    applySkills('install', skillsState.tools.filter(t => t.present && (!t.deployed || !t.upToDate)).map(t => t.id));
+    const selections = skillsState.tools.filter(t => t.present)
+      .map(t => ({ tool: t.id, names: t.skills.filter(installable).map(s => s.name) })).filter(s => s.names.length);
+    applySkills('install', selections);
   });
   $('#takeover-check').addEventListener('click', async e=> {
     e.target.disabled=true; $('#takeover-result').textContent='正在只读校验…';
@@ -1173,7 +1194,10 @@
   const guideHooks = {
     invoke: (name, p) => window.pet.invoke(name, p),
     apply: (patch) => applyGuidePatch(patch),
-    done: () => { renderProviders(); window.pet.send('refresh'); },
+    done: (openSkills) => {
+      renderProviders(); window.pet.send('refresh');
+      if (openSkills) { goto('takeover'); $('#skill-tools').closest('details').open = true; }
+    },
   };
   function openGuide(reopen) {
     if (!cfg || !meta) { $('#restart-guide-msg').textContent = '设置还没加载完，稍后再试。'; return; }

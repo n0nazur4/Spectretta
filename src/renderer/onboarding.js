@@ -43,6 +43,7 @@
       <section id="wizard-components" hidden>
         <p class="hint">勾选要启用的扩展。之后可以在设置里更改。</p>
         <div id="wizard-component-list"></div>
+        <label id="guide-skills-option" hidden><input type="checkbox" id="guide-skills"> 完成后选择要部署的接手技能</label>
       </section>
       <section id="wizard-provider" hidden></section>
       <p id="wizard-msg" class="hint" role="status"></p>
@@ -97,6 +98,14 @@
         input.dataset.guideLocked = status.disabled ? '1' : '0';
         input.checked = !status.disabled && cfg.components?.[c.key] === true;
         input.disabled = status.disabled;
+        if (c.key === 'handoff') {
+          const syncSkillsOption = () => {
+            $('#guide-skills-option').hidden = !input.checked;
+            if (!input.checked) $('#guide-skills').checked = false;
+          };
+          input.onchange = syncSkillsOption;
+          syncSkillsOption();
+        }
         const body = document.createElement('span');
         body.className = 'guide-component-body';
         const name = document.createElement('b');
@@ -201,7 +210,8 @@
       $('#wizard-msg').textContent = '正在保存…';
       try {
         await apply(patch);
-        close(); done();
+        const openSkills = !skip && $('#guide-skills').checked;
+        close(); done(openSkills);
       } catch (e) { $('#wizard-msg').textContent = '保存失败：' + e.message; lock(false); }
     }
     function close() { document.body.classList.remove('wizard-open'); host.remove(); }
