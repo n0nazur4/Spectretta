@@ -19,9 +19,14 @@ const path = require('node:path');
 
 const IDLE_MS = 15 * 60 * 1000;
 const TAIL_BYTES = 1024 * 1024;
+const PEEK_BYTES = 64 * 1024;
 const META_READ_MAX = 1024 * 1024;
 const MAX_SESSIONS = 6;
 const DESKTOP_ORIGIN = /^(?:Codex Desktop|codex_work_desktop)$/i;
+const ACTIVITY_TYPES = /^(?:task_started|agent_message|agent_reasoning|token_count|exec_command_begin|exec_command_end|patch_apply_begin|patch_apply_end)$/;
+
+/** size+mtime 缓存：未变文件不重复读盘；Windows 可能冻住 LastWriteTimeUtc，仍以事件时间为准。 */
+const turnCache = new Map();
 
 function oneLine(value, max) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -129,8 +134,51 @@ function sameOrInside(root, candidate) {
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+/**
+ * 廉价尾部探测：Windows 可能冻住 LastWriteTimeUtc，不能靠 mtime 预筛。
+ * 只读末尾 PEEK_BYTES，有 idle 窗口内的真实事件时间戳才值得做完整解析。
+ */
+function hasRecentEventActivity(file, stat, now, idleMs) {
+  const size = Math.min(stat.size, PEEK_BYTES);
+  if (size <= 0) return false;
+  const start = stat.size - size;
+  let text = '';
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(size);
+    const read = fs.readSync(fd, buffer, 0, size, start);
+    text = buffer.toString('utf8', 0, read);
+  } catch (_) {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_) { /* 只读 */ }
+    }
+  }
+  const lines = text.split('\n');
+  if (start > 0 && lines.length) lines.shift();
+  const floor = now - idleMs;
+  const ceiling = now + 5000;
+  for (const line of lines) {
+    if (!/"event_msg"/.test(line)) continue;
+    let event;
+    try { event = JSON.parse(line); } catch (_) { continue; }
+    if (event.type !== 'event_msg') continue;
+    const kind = event.payload && event.payload.type;
+    if (!ACTIVITY_TYPES.test(String(kind || ''))) continue;
+    const time = Date.parse(event.timestamp);
+    if (Number.isFinite(time) && time >= floor && time <= ceiling) return true;
+  }
+  return false;
+}
+
 /** 扫描 rollout 尾部，判断是否仍有未结束的 task_started，并更新 cwd。 */
 function turnState(file, stat, seedCwd = '') {
+  const cached = turnCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs) {
+    return { running: cached.running, cwd: cached.cwd || seedCwd, at: cached.at };
+  }
   const size = Math.min(stat.size, TAIL_BYTES);
   const start = stat.size - size;
   let text = '';
@@ -168,13 +216,16 @@ function turnState(file, stat, seedCwd = '') {
     } else if (payload.type === 'task_complete' || payload.type === 'turn_aborted') {
       running = false;
     }
-    if (running && /^(?:task_started|agent_message|agent_reasoning|token_count|exec_command_begin|exec_command_end|patch_apply_begin|patch_apply_end)$/.test(payload.type)) {
+    if (running && ACTIVITY_TYPES.test(payload.type)) {
       const time = Date.parse(event.timestamp);
       if (Number.isFinite(time)) at = Math.max(at, time);
     }
   }
-  if (running && !at) at = stat.mtimeMs;
-  return { running, cwd, at };
+  // 活动时间只认事件时间戳；mtime 可能陈旧，不能当活跃证据兜底。
+  const result = { running, cwd, at };
+  turnCache.set(file, { ...result, size: stat.size, mtime: stat.mtimeMs });
+  if (turnCache.size > 128) turnCache.delete(turnCache.keys().next().value);
+  return result;
 }
 
 function titleOf(meta) {
@@ -200,17 +251,21 @@ function ticketItems(options = {}) {
   for (const file of rolloutFiles(home)) {
     let stat;
     try { stat = fs.statSync(file); } catch (_) { continue; }
-    if (!stat.isFile() || stat.mtimeMs < now - idleMs) continue;
+    if (!stat.isFile() || stat.size <= 0) continue;
+    // mtime 新鲜走快路径；mtime 陈旧时用尾部事件时间戳廉价探测（勿写盘改 mtime）。
+    const mtimeFresh = stat.mtimeMs >= now - idleMs;
+    if (!mtimeFresh && !hasRecentEventActivity(file, stat, now, idleMs)) continue;
     const record = readFirstRecord(file);
     const meta = desktopSubagentMeta(record);
     if (!meta || seen.has(meta.id.toLowerCase())) continue;
     const turn = turnState(file, stat, meta.cwd);
     if (!turn.running) continue;
-    if (turn.at && (turn.at < now - idleMs || turn.at > now + 5000)) continue;
+    // 必须以事件活动时间为准；无事件时间则视为无活跃证据（避免陈旧 mtime 冒充）。
+    if (!turn.at || turn.at < now - idleMs || turn.at > now + 5000) continue;
     const cwd = turn.cwd || meta.cwd;
     if (projectRoot && !sameOrInside(projectRoot, cwd)) continue;
     seen.add(meta.id.toLowerCase());
-    const idleSec = turn.at ? Math.max(0, Math.round((now - turn.at) / 1000)) : 0;
+    const idleSec = Math.max(0, Math.round((now - turn.at) / 1000));
     const label = meta.nickname || oneLine(meta.id, 12);
     out.push({
       // 列表里用短 id；打开线程只认 sessionId（完整 UUID）。
@@ -225,7 +280,7 @@ function ticketItems(options = {}) {
       parentSession: meta.parentSession,
       sessionId: meta.id,
       worktree: cwd,
-      lastActivityAt: new Date(turn.at || stat.mtimeMs).toISOString(),
+      lastActivityAt: new Date(turn.at).toISOString(),
       run: { running: true, stale: false, idleSec },
     });
   }
@@ -237,9 +292,11 @@ function ticketItems(options = {}) {
 module.exports = {
   IDLE_MS,
   MAX_SESSIONS,
+  PEEK_BYTES,
   readFirstRecord,
   desktopSubagentMeta,
   sameOrInside,
+  hasRecentEventActivity,
   turnState,
   ticketItems,
   titleOf,
