@@ -46,7 +46,14 @@
   };
   const PEAK_TEXT = { default: ['高峰时段', '空闲时段'], liang: ['梁文峰', '梁文谷'], strong: ['!?峰峰?!', '!?谷谷?!'] };
 
-  const fmtMoney = (v, cur) => (v === null || v === undefined || !Number.isFinite(v)) ? '—' : (cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : '') + (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toFixed(2));
+  function fmtMoney(value, unit) {
+    if (!Number.isFinite(value)) return '—';
+    const amount = Math.abs(value) >= 1000 ? value.toFixed(0) : value.toFixed(2);
+    if (unit === 'USD') return '$' + amount;
+    if (unit === 'CNY') return '¥' + amount;
+    if (/^[A-Z]{3}$/.test(unit)) return unit + ' ' + amount;
+    return unit ? amount + ' ' + unit : amount;
+  }
   const fmtLeft = (sec) => { if (!Number.isFinite(sec)) return ''; const s = Math.max(0, sec); const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}天${h}h` : h ? `${h}h${m}m` : `${m}m`; };
   const pick = (a) => a[Math.floor(Math.random() * a.length)];
 
@@ -69,7 +76,7 @@
 
   function providerForCharacter(ch) {
     const cfgP = quotaProviders();
-    if (ch === character && ['unmatched', 'external', 'direct'].includes(data.quotaRoute?.mode)) return null;
+    if (ch === character && data.quotaRoute && !['matched', 'official', 'manual'].includes(data.quotaRoute.mode)) return null;
     if (ch === character && data.quotaRoute?.mode === 'matched') {
       return cfgP.find((p) => p.id === data.quotaRoute.id && data.snapshots[p.id]) || null;
     }
@@ -355,7 +362,7 @@
     if (opts.fade) { textBox.classList.remove('fade'); void textBox.offsetWidth; textBox.classList.add('fade'); }
   }
   function amountStyle(t) { return t.length > 9 ? 'S' : t.length > 6 ? 'P' : 'B'; }
-  function shortName(p) { const n = String(p.name || '').replace(/\s*\/.*$/, '').replace(/^中转站\s*/, '').replace(/^https?:\/\//, '').trim(); return n.length > 13 ? n.slice(0, 12) + '…' : n; }
+  function shortName(p) { const n = String(p.name || quotaHostname(p) || p.id || '').replace(/\s*\/.*$/, '').replace(/^中转站\s*/, '').replace(/^https?:\/\//, '').trim(); return n.length > 13 ? n.slice(0, 12) + '…' : n; }
   function quotaHostname(provider) { return window.PetUsage.providerHostname(provider); }
   // T-058：气泡是 SVG 文本，不做 DOM chip；用「官方 · / API · / 中转 ·」短前缀标清额度源。
   // T-081：套餐源由主进程按 provider id 直接下发 null，不显示任何来源徽标。
@@ -376,13 +383,11 @@
   // T-073（T-034 移植）：中转站额度页与设置页同口径——
   // 指标名与指标说明都直接取 window.PetUsage.relayMetric，不再各写一套说法。
   // 「当前路由页」与「后台额度页」共用这一个拼法，同一来源翻页时提示不再变样。
-  // （当前路由页的现有文案已被 scripts/test-data.js 断言钉住，这里保持它逐字不变。）
   function relayHint(metric, provider, staleText) {
     const used = metric.kind === 'used';
     return [
       used ? metric.label : Number.isFinite(metric.value) ? metric.hint : '',
       quotaHostname(provider),
-      used ? metric.hint : '',
       staleText,
     ].filter(Boolean).join(' · ');
   }
@@ -397,16 +402,18 @@
   }
 
   function geminiQuotaLines(s, warnPercent, staleText) {
-    const models = s.geminiModelWindows || [];
+    const models = (s.geminiModelWindows || []).filter((m) => Number.isFinite(m?.usedPercent));
     const names = { pro: 'Pro', flash: 'Flash', other: '其他' };
-    const groups = s.windows.map((w) => {
+    const windows = s.windows.filter((w) => !w?.expired && Number.isFinite(w?.usedPercent));
+    if (!windows.length) return [];
+    const groups = windows.map((w) => {
       const values = models.filter((m) => m.group === w.key).map((m) => Math.round(100 - m.usedPercent));
       const low = values.length ? Math.min(...values) : Math.round(100 - w.usedPercent);
       const high = values.length ? Math.max(...values) : low;
       return `${names[w.key] || w.label} ${high <= 1 ? '不可用' : low + (low === high ? '' : '–' + high) + '%'}`;
     });
     return [
-      { t: `剩余 ${groups.join(' · ')}`, s: 'S', w: true, c: s.windows.some((w) => w.usedPercent >= warnPercent) ? '#e0433f' : '' },
+      { t: `剩余 ${groups.join(' · ')}`, s: 'S', w: true, c: windows.some((w) => w.usedPercent >= warnPercent) ? '#e0433f' : '' },
       { t: staleText || (models.length ? '模型明细与重置时间见面板' : '各组最低剩余'), s: 'C', w: true },
     ];
   }
@@ -424,77 +431,57 @@
     const cfgP = quotaProviders();
     const route = data.quotaRoute;
     const portrait = activePortrait();
-    const exclusiveHost = currentHarness();
-    const exclusive = exclusiveHost?.kind === 'exclusive';
-    if (route?.mode === 'external') return [{ lines: [{ t: route.label, s: 'A' }] }];
-    if (route?.mode === 'direct') return [{ lines: [{ t: route.label, s: 'A' }, { t: '额度不可查询', s: 'S' }, { t: 'API Key 直连', s: 'C' }] }];
-    const ids = Array.isArray(data.activeProviders) && data.activeProviders.length ? data.activeProviders : [];
-    let ordered = ids.map((id) => cfgP.find((p) => p.id === id)).filter(Boolean);
-    const toolTitle = route?.label;
-    const nativeGemini = toolTitle && route.tool === 'gemini' && route.mode !== 'matched' && route.mode !== 'unmatched';
-    const currentSource = nativeGemini ? cfgP.find((p) => p.type === 'gemini' && (route.mode !== 'official' || p.auth !== 'relay')) : null;
-    if (ordered[0]?.type !== 'cursor') {
-      if (route?.mode === 'unmatched') {
-        out.push({ lines: [{ t: toolTitle || '当前工具', s: 'A' }, { t: '当前中转站暂无额度', s: 'S', w: true }, { t: '可在设置添加该站额度来源', s: 'C', w: true }] });
-      } else if ((route?.id || currentSource) && !data.snapshots[route?.id || currentSource.id]) {
-        out.push({ pid: route?.id || currentSource.id, lines: [{ t: toolTitle || '当前工具', s: 'A' }, { t: '正在读取额度', s: 'S' }] });
-      } else if (nativeGemini && !currentSource) {
-        out.push({ lines: [{ t: toolTitle, s: 'A' }, { t: '尚未配置额度', s: 'S' }, { t: '可在设置添加 Gemini CLI', s: 'C' }] });
-      }
+    const host = currentHarness();
+    const ids = Array.isArray(data.activeProviders) ? data.activeProviders : [];
+    const ordered = ids.map((id) => cfgP.find((p) => p.id === id)).filter(Boolean);
+    const toolTitle = route?.label || (host?.host === route?.tool && host?.label)
+      || route?.tool;
+    const officialGemini = route?.tool === 'gemini' && route.mode === 'official'
+      ? cfgP.filter((p) => p.type === 'gemini' && p.auth !== 'relay' && !data.snapshots[p.id]?.relay) : [];
+    const currentId = route?.mode === 'matched' ? route.id : officialGemini.length === 1 ? officialGemini[0].id : null;
+    if (!ordered.length && (currentId || host?.kind !== 'exclusive')) {
+      const source = providerForCharacter(character);
+      if (source) ordered.push(source);
     }
-    // 排他 harness 没有官方源时，不能靠「同角色」兜底把 Kimi API / Claude 中转挂进来。
-    if (!ordered.length && !exclusive) { const cur = providerForCharacter(character); if (cur) ordered = [cur]; }
     if (['retry', 'signin'].includes(portrait?.variant) && !ordered.some((p) => p.id === portrait.providerId)) {
       const source = cfgP.find((p) => p.id === portrait.providerId);
       if (source) ordered.unshift(source);
     }
     const seenWallets = new Set();
     for (const p of ordered) {
-      const s = data.snapshots[p.id]; if (!s || (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length)) continue;
+      const s = data.snapshots[p.id];
+      if (!s || (!s.ok && !s.stale) || (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length)) continue;
       const wallet = window.PetUsage.walletIdentity(p, s);
       if (wallet && seenWallets.has(wallet)) continue;
       if (wallet) seenWallets.add(wallet);
       const led = data.ledgers[p.id];
-      const ek = window.PetUsage.errorKind(s.error);
       const statusText = portrait?.providerId === p.id
         ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
       const staleText = statusText || bubbleStaleNote(s);
-      const current = toolTitle && (p.id === route?.id || p.id === currentSource?.id);
+      const current = toolTitle && p.id === currentId;
       const name = sourceName(p, current ? toolTitle : shortName(p));
-      const plain = sourceName(p, shortName(p));
-      if (p.type === 'gemini' && s.source === 'api-key') {
-        out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, { t: '额度不可查询', s: 'S' }, { t: 'API Key 直连', s: 'C' }] });
-        continue;
-      }
-      if (!s.ok && !s.stale) {
-        // 排他 harness 的官方源读不到数值：如实写「官方额度不可读」，不能暗示用户去配第三方 API。
-        if (exclusive && sourceFamily(p) === 'harness') {
-          out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, { t: '官方额度不可读', s: 'S', w: true }, { t: '检查登录与权限状态', s: 'C', w: true }] });
-          continue;
-        }
-        if (s.unconfigured) { out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, { t: '未配置', s: 'S' }, { t: '设置里配好或关掉', s: 'C' }] }); continue; }
-        out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, { t: statusText || ek.label, s: 'S', c: '#e0433f' }, { t: (s.error || '').slice(0, 24), s: 'C' }] }); continue;
-      }
+      if (p.type === 'gemini' && s.source === 'api-key') continue;
       if (p.type === 'gemini' && !s.relay && s.windows?.length) {
-        out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, ...geminiQuotaLines(s, Number(p.warnPercent) || 90, staleText)] });
+        const lines = geminiQuotaLines(s, Number(p.warnPercent) || 90, staleText);
+        if (lines.length) out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, ...lines] });
         continue;
       }
-      if (current && (window.PetUsage.isRelay(p, s) || (route.mode === 'matched' && Number.isFinite(s.balance)))) {
+      if (window.PetUsage.isRelay(p, s) || (current && (Number.isFinite(s.balance) || Number.isFinite(s.usedTotal)))) {
         const metric = window.PetUsage.relayMetric(s, led);
-        const value = metric.value;
-        // 不可查询时用设置页同一个指标名（账户余额 / 累计已用），不再自造「余额不可查询」。
-        const t = Number.isFinite(value) ? fmtMoney(value, metric.currency) : metric.label + '不可查询';
-        out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, { t, s: Number.isFinite(value) ? amountStyle(t) : 'S', roll: Number.isFinite(value) ? value : undefined, cur: metric.currency }, { t: relayHint(metric, p, staleText), s: 'C', w: true }] });
+        if (!Number.isFinite(metric.value)) continue;
+        const t = fmtMoney(metric.value, s.currency);
+        out.push({ pid: p.id, lines: [
+          { t: current ? name : name + ' ' + metric.label, s: 'A', w: true },
+          { t, s: amountStyle(t), roll: metric.value, cur: s.currency },
+          { t: current ? relayHint(metric, p, staleText) : staleText || relayHint(metric, p, ''), s: 'C', w: true },
+        ] });
         continue;
       }
-      if (window.PetUsage.isRelay(p, s)) {
-        const metric = window.PetUsage.relayMetric(s, led), t = fmtMoney(metric.value, metric.currency);
-        out.push({ pid: p.id, lines: [{ t: plain + ' ' + metric.label, s: 'A', w: true }, { t, s: amountStyle(t), roll: Number.isFinite(metric.value) ? metric.value : undefined, cur: metric.currency }, { t: staleText || relayHint(metric, p, ''), s: 'C', w: true }] });
-      } else if (s.balance !== null && s.balance !== undefined) {
+      if (Number.isFinite(s.balance)) {
         const t = fmtMoney(s.balance, s.currency);
-        out.push({ pid: p.id, lines: [{ t: plain + ' 余额', s: 'A' }, { t, s: amountStyle(t), roll: s.balance, cur: s.currency }, { t: staleText || (led && Number.isFinite(led.todayUsage) ? '今日已用 ' + fmtMoney(led.todayUsage, s.currency) : ''), s: 'C' }] });
+        out.push({ pid: p.id, lines: [{ t: name + ' 余额', s: 'A' }, { t, s: amountStyle(t), roll: s.balance, cur: s.currency }, { t: staleText || (led && Number.isFinite(led.todayUsage) ? '今日已用 ' + fmtMoney(led.todayUsage, s.currency) : ''), s: 'C' }] });
       } else if (s.windows && s.windows.length) {
-        let windows = window.PetUsage.quotaWindows(p, s).filter(w => !w.expired);
+        let windows = window.PetUsage.quotaWindows(p, s).filter(w => !w.expired && (Number.isFinite(w.usedPercent) || Number.isFinite(w.remaining) || w.exhausted));
         if (minimaxWeeklyOnly(p)) windows = windows.filter(w => w.key !== '5h');
         const scope = w => {
           if (p.type === 'codex' && ['primary', 'secondary'].includes(w.key)) return 'codex';
@@ -512,34 +499,29 @@
           const left = w.resetsAt > Date.now() / 1000 ? fmtLeft(w.resetsAt - Date.now() / 1000) : '';
           const warn = w.usedPercent >= (Number(p.warnPercent) || 90);
           const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()}` : '';
-          const sub = staleText || [rem ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后${w.resetsAtLabel || '重置'}` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
-          out.push({ pid: p.id, lines: [{ t: `${plain} ${w.label}`, s: 'A' }, { t: window.PetUsage.windowUnavailable(w) ? (s.stale ? '上次已不可用' : '不可用') : rem || `已用 ${Math.round(w.usedPercent)}%`, s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
+          const sub = staleText || [rem && Number.isFinite(w.usedPercent) ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后${w.resetsAtLabel || '重置'}` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
+          out.push({ pid: p.id, lines: [{ t: `${name} ${w.label}`, s: 'A' }, { t: window.PetUsage.windowUnavailable(w) ? (s.stale ? '上次已不可用' : '不可用') : rem || `已用 ${Math.round(w.usedPercent)}%`, s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
         }
       }
       if (p.type === 'qoder') {
         const packs = [s.extra?.addOn && { ...s.extra.addOn, name: '加量包' }, ...(s.extra?.dedicated || [])];
         for (const pack of packs) {
           if (!pack?.available || !Number.isFinite(pack.remaining)) continue;
-          out.push({ pid: p.id, lines: [{ t: pack.name || '专属包', s: 'A' },
+          out.push({ pid: p.id, lines: [{ t: name + ' ' + (pack.name || '专属包'), s: 'A' },
             { t: '剩 ' + pack.remaining.toLocaleString(), s: 'P' }, { t: staleText || '', s: 'C' }] });
         }
       }
-      if (Number.isFinite(s.granted) && s.granted > 0) out.push({ pid: p.id, lines: [{ t: plain + ' 赠送余额', s: 'A' }, { t: fmtMoney(s.granted, s.currency), s: 'P' }, { t: Number.isFinite(s.toppedUp) ? '充值余额 ' + fmtMoney(s.toppedUp, s.currency) : '', s: 'C' }] });
-      if (!window.PetUsage.isRelay(p, s) && Number.isFinite(s.extra && s.extra.total) && !s.extra.unlimited) out.push({ pid: p.id, lines: [{ t: plain + ' 令牌额度', s: 'A' }, { t: fmtMoney(s.extra.total, s.currency), s: 'P' }, { t: Number.isFinite(s.extra.used) ? '累计已用 ' + fmtMoney(s.extra.used, s.currency) : '', s: 'C' }] });
+      if (Number.isFinite(s.granted) && s.granted > 0) out.push({ pid: p.id, lines: [{ t: name + ' 赠送余额', s: 'A' }, { t: fmtMoney(s.granted, s.currency), s: 'P' }, { t: Number.isFinite(s.toppedUp) ? '充值余额 ' + fmtMoney(s.toppedUp, s.currency) : '', s: 'C' }] });
+      if (!window.PetUsage.isRelay(p, s) && Number.isFinite(s.extra && s.extra.total) && !s.extra.unlimited) out.push({ pid: p.id, lines: [{ t: name + ' 令牌额度', s: 'A' }, { t: fmtMoney(s.extra.total, s.currency), s: 'P' }, { t: Number.isFinite(s.extra.used) ? '累计已用 ' + fmtMoney(s.extra.used, s.currency) : '', s: 'C' }] });
 
       // DeepSeek（DSH 模式）：额度后面紧跟峰谷时段页
-      if (p.type === 'deepseek' && character === 'deepseek') { const pk = peakPage(); if (pk) out.push(pk); }
+      if (p.type === 'deepseek' && character === 'deepseek' && out.at(-1)?.pid === p.id) { const pk = peakPage(); if (pk) out.push(pk); }
     }
     if (!out.length) {
-      if (exclusive) {
-        out.push({ lines: [
-          { t: (exclusiveHost.label || '官方') + ' · 官方额度', s: 'A' },
-          { t: '官方额度不可读', s: 'S', w: true },
-          { t: '检查登录与权限状态', s: 'C', w: true },
-        ] });
-      } else {
-        out.push({ lines: [{ t: '当前工具暂无额度数据', s: 'A', w: true }, { t: '≡ 面板 → 设置', s: 'S' }, { t: '配置对应数据源后显示', s: 'C', w: true }] });
-      }
+      const failedOfficial = host?.kind === 'exclusive' && (!route || route.mode === 'official')
+        && ordered.some((p) => p.type === host.host && data.snapshots[p.id]?.ok === false);
+      const t = failedOfficial ? '官方额度不可读' : route?.mode === 'external' && route.label ? route.label : '还没有额度记录';
+      out.push({ lines: [{ t, s: 'A' }] });
     }
     return out;
   }
@@ -589,11 +571,15 @@
   }
   function refreshInfoPages(reset = false) {
     const next = buildPages();
-    const changed = next.length !== pages.length || next.some((page, i) =>
-      page.pid !== pages[i].pid || page.lines[0]?.t !== pages[i].lines[0]?.t);
-    if (reset || changed) pageIdx = 0;
+    const previous = pages[pageIdx];
+    pageIdx = !reset && pageIdx > 0 ? findInfoPage(next, previous) : 0;
     pages = next;
     renderPage(false);
+  }
+
+  function findInfoPage(list, previous) {
+    if (!previous) return 0;
+    return Math.max(0, list.findIndex((page) => page.pid === previous.pid && page.lines[0]?.t === previous.lines[0]?.t));
   }
 
   // ---------- 主气泡让位（T-073） ----------
@@ -634,7 +620,7 @@
       } else if (handoffView) {
         overlayBefore = { mode: 'handoff', handoff: handoffView, page: 0 };
       } else if (bubbleMode) {
-        overlayBefore = { mode: bubbleMode, page: pageIdx };
+        overlayBefore = { mode: bubbleMode, page: bubbleMode === 'info' ? pages[pageIdx] : null };
       }
       handoffView = null;
       handoffContent.hidden = true;
@@ -671,8 +657,8 @@
     if (before.mode === 'handoff' && before.handoff) { renderHandoff(before.handoff); return; }
     if (before.mode === 'notice' && before.notice) { showNotice(before.notice); return; }
     showBubble({ random: before.mode === 'random' });
-    if (before.mode === 'info' && before.page > 0 && pageIdx === 0 && pages.length > before.page) {
-      pageIdx = before.page;
+    if (before.mode === 'info' && bubbleMode === 'info' && before.page) {
+      pageIdx = findInfoPage(pages, before.page);
       renderPage(false);
     }
   }
@@ -732,7 +718,11 @@
   }
   // t059-format-rate:end
   function rateSource(provider) {
-    return data.quotaRoute?.label || shortName(provider);
+    const route = data.quotaRoute;
+    if (route?.mode === 'matched' && route.id === provider.id) {
+      return route.label || (data.currentHarness?.host === route.tool && data.currentHarness.label) || shortName(provider);
+    }
+    return shortName(provider);
   }
   function syncUsageBubble() {
     clearTimeout(rateTimer); rateTimer = null;

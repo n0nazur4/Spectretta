@@ -483,22 +483,57 @@ test('B1: only stuck claims with a claimKey take the condensed layout; the click
 test('B2: both relay quota pages share one hint built from the settings-page relayMetric fields', () => {
   const { relayHint } = loadPetHelpers();
   const provider = { id: 'p1' };
-  // 逐字保持 scripts/test-data.js 钉住的「当前路由页」文案（Gemini CLI 那一组断言），
-  // 再让「后台额度页」复用同一个拼法，同一来源翻页时提示不再变样。
   assert.equal(relayHint({ kind: 'balance', label: '余额', value: 12.3, hint: '账户余额' }, provider, ''),
     '账户余额 · host:p1');
   assert.equal(relayHint({ kind: 'used', label: '累计已用', value: 7, hint: '该站不提供剩余余额' }, provider, ''),
-    '累计已用 · host:p1 · 该站不提供剩余余额');
+    '累计已用 · host:p1');
   assert.equal(relayHint({ kind: 'unknown', label: '账户余额', value: null, hint: '需配置系统访问令牌＋用户 ID；API Key 无法查询账户余额' }, provider, ''),
     'host:p1');
   assert.equal(relayHint({ kind: 'balance', label: '余额', value: 12.3, hint: '账户余额' }, provider, '刷新失败（限流），沿用最近值'),
     '账户余额 · host:p1 · 刷新失败（限流），沿用最近值');
-  // 不可查询时用设置页同一个指标名，不再自造「余额不可查询」
-  assert.match(petSource, /: metric\.label \+ '不可查询'/);
-  assert.doesNotMatch(petSource, /'余额不可查询'/);
-  // 两个分支都走 relayHint，不再各拼各的
-  assert.match(petSource, /\{ t: relayHint\(metric, p, staleText\), s: 'C', w: true \}/);
-  assert.match(petSource, /\{ t: staleText \|\| relayHint\(metric, p, ''\), s: 'C', w: true \}/);
+});
+
+test('quota pages show verified metrics, keep source attribution, and preserve the selected window on refresh', () => {
+  const providers = [
+    { id: 'wallet', type: 'custom', adapter: 'ccswitch-usage', name: '独立账号', baseUrl: 'https://relay.example', enabled: true },
+    { id: 'other', type: 'custom', name: '另一个账号', enabled: true },
+  ];
+  const data = {
+    config: { providers }, ledgers: {}, activeProviders: ['wallet', 'other'],
+    snapshots: { wallet: { ok: true, usedTotal: 0, currency: 'EUR' },
+      other: { ok: true, windows: [{ label: '每日', remaining: 12 }, { label: '每周', usedPercent: 50 }] } },
+    quotaRoute: { mode: 'matched', tool: 'codex', id: 'wallet' },
+    currentHarness: { kind: 'exclusive', host: 'codex', label: 'Codex' },
+  };
+  const ctx = vm.createContext({ data, character: 'codex', pages: [], pageIdx: 0, renderPage() {}, window: { PetUsage: require('../src/shared/usage') } });
+  for (const [start, end] of [
+    ['  function fmtMoney(', '  const fmtLeft'],
+    ['  function quotaProviders(', '  function updatePortrait('],
+    ['  function amountStyle(', '  function randomLines('],
+    ['  function refreshInfoPages(', '  function reportBubbleState('],
+  ]) vm.runInContext(petSource.slice(petSource.indexOf(start), petSource.indexOf(end)), ctx);
+  const refresh = () => {
+    vm.runInContext('refreshInfoPages()', ctx);
+    return plain(ctx.pages.map((page) => page.lines.map((line) => line.t)));
+  };
+  assert.deepEqual(refresh(), [
+    ['Codex', 'EUR 0.00', '累计已用 · relay.example'],
+    ['另一个账号 每日', '剩 12', ''], ['另一个账号 每周', '已用 50%', ''],
+  ]);
+  ctx.pageIdx = 2;
+  delete data.snapshots.wallet;
+  assert.equal(refresh().length, 2);
+  assert.equal(ctx.pageIdx, 1);
+  data.snapshots.wallet = { ok: true, balance: 12, currency: null };
+  for (const mode of ['unknown', 'direct', 'unmatched']) {
+    data.quotaRoute.mode = mode;
+    assert.deepEqual(refresh()[0], ['独立账号 余额', '12.00', '账户余额 · relay.example']);
+    assert.equal(vm.runInContext('providerForCharacter(character)', ctx), null);
+  }
+  data.snapshots.wallet = { ok: true, balance: null };
+  data.snapshots.other = { ok: false, error: 'HTTP 401' };
+  assert.deepEqual(refresh(), [['还没有额度记录']]);
+  assert.equal(ctx.pageIdx, 0);
 });
 
 // ---------------------------------------------------------------- D1 几何
