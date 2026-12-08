@@ -396,7 +396,7 @@
     </div>`;
     }
     const structured = p.adapter === 'ccswitch-usage';
-    const fields = (structured ? ['baseUrl', 'apiKey', 'warnPercent'] : m.fields).map((f) => {
+    const fields = m.fields.filter(f => !structured || ['baseUrl', 'apiKey', 'warnPercent'].includes(f)).map((f) => {
       const d = fieldDef(p.type, f);
       if (d.type === 'checkbox') return `<label><span>${d.label}</span><input type="checkbox" data-f="${f}" ${p[f] !== false ? 'checked' : ''}></label>`;
       const val = p[f] ?? '';
