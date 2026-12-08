@@ -3,34 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data:; script-src 'self'">
-<title>ToolPerch · 设置</title>
+<title>Spectretta · 设置</title>
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="tooltip.css">
 <link rel="stylesheet" href="settings.css">
 </head>
 <body>
 <aside id="nav" role="tablist" aria-label="设置页导航">
-  <div class="brand">ToolPerch<small id="brand-who">AI 额度桌宠</small></div>
+  <div class="brand">Spectretta<small id="brand-who">AI 桌宠</small></div>
   <div class="nav-label">桌宠</div>
   <a href="#appearance" data-tab="appearance" role="tab" aria-selected="false">外观</a>
   <a href="#general" data-tab="general" role="tab" aria-selected="false">常规</a>
   <div class="nav-label">连接</div>
-  <a href="#import" data-tab="import" role="tab" aria-selected="false">一键导入</a>
+  <a href="#tools" data-tab="tools" role="tab" aria-selected="false">工具</a>
   <a href="#providers" data-tab="providers" role="tab" aria-selected="false">账号与额度</a>
-  <a href="#tools" data-tab="tools" role="tab" aria-selected="false">AI 工具</a>
   <div class="nav-label">提醒</div>
   <a href="#notify" data-tab="notify" role="tab" aria-selected="false">通知</a>
   <a href="#notifications" data-tab="notifications" role="tab" aria-selected="false">消息中心 <span id="unread" class="pill hidden"></span></a>
   <div class="nav-label">扩展</div>
   <a href="#components" data-tab="components" role="tab" aria-selected="false">扩展组件</a>
   <a href="#takeover" data-tab="takeover" data-capability="handoff" class="hidden" role="tab" aria-selected="false">接手与转接</a>
-  <div class="nav-foot"><a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a><button id="save" class="primary">保存设置</button><div id="save-msg"></div></div>
+  <div class="nav-foot"><a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a><button id="save" class="primary">保存设置</button><div id="save-msg" role="status"></div></div>
 </aside>
 <main>
   <section id="tab-tools" class="tab">
-    <div class="page-heading"><div><h1>AI 工具</h1><p class="hint">桌宠按这份清单认出你正在用哪个工具，并换成对应的角色。</p></div></div>
+    <div class="page-heading"><h1>工具</h1><div class="toolbar"><button id="environment-scan">重新检测</button><a href="#import">导入本机配置</a></div></div>
     <div id="environment-status" class="hint" role="status">正在检测本机环境…</div>
-    <div class="tool-controls"><input id="tool-search" type="search" placeholder="搜索工具、路径或能力" aria-label="搜索工具"><select id="tool-filter" aria-label="工具范围"><option value="local">本机已检测到</option><option value="all">全部支持的工具</option><option value="attention">需要配置</option></select></div>
+    <div class="tool-controls"><input id="tool-search" type="search" placeholder="搜索工具、路径或能力" aria-label="搜索工具"><select id="tool-filter" aria-label="工具范围"><option value="local">本机工具</option><option value="all">全部支持的工具</option><option value="attention">需要配置</option></select></div>
     <div id="environment-list"></div>
     <details class="card extension"><summary>添加清单里没有的工具</summary><p class="hint">按进程名或窗口标题认出一个新工具。额度在「账号与额度」里添加，角色在账号上选。</p>
     <h2>自定义工具</h2>
@@ -49,13 +48,9 @@
       <div id="launch-list"></div>
       <datalist id="wsl-distro-list"></datalist>
     </details>
-    <details class="advanced"><summary>高级</summary>
-      <p class="hint">重新检测不会改动你已经填过的配置。</p>
-      <button id="environment-scan">重新检测</button>
-    </details>
   </section>
   <section id="tab-import" class="tab hidden">
-    <div class="page-heading"><div><h1>一键导入</h1><p class="hint">自动找出这台电脑上已有的 AI 工具和登录过的账号，接进桌宠。只在本机读取，不上传。</p></div></div>
+    <div class="page-heading"><div><h1>导入本机配置</h1><p class="hint">自动找出这台电脑上已有的 AI 工具和登录过的账号，接进桌宠。只在本机读取，不上传。</p></div></div>
     <p id="import-status" class="hint" role="status"></p>
     <div class="toolbar">
       <button id="import-all" class="hidden">导入全部并保存</button>
@@ -75,16 +70,16 @@
       <label><input type="checkbox" data-component="modelApi"> 模型 API</label>
       <p class="hint" data-component-status="modelApi" role="status"></p>
       <p class="hint">让桌宠用大模型生成台词。</p>
-      <label><input type="checkbox" data-component="handoff"> 接手与转接（Handoff / Takeover）</label>
+      <label><input type="checkbox" data-component="handoff"> Spectretta Relay · 会话转接</label>
       <p class="hint" data-component-status="handoff" role="status"></p>
       <p class="hint">把正在做的事转交给另一个 AI 工具。</p>
-      <label><input type="checkbox" data-component="pm"> Project Team</label>
+      <label><input type="checkbox" data-component="pm"> Schlenk · 项目协作</label>
       <p class="hint" data-component-status="pm" role="status"></p>
-      <label class="wide">PM CLI 路径（选填）<input id="pm-cli-path" type="text" placeholder="留空 = 自动查找 npm 全局安装的 project-team-pm"></label>
-      <p class="hint">PM 需要本机的 <code>project-team-pm</code> 命令行：在目标机器上 <code>npm i -g project-team-pm</code>，或把它的 <code>bin/team.mjs</code> 绝对路径填在这里；保存后立即生效，不需要重启。</p>
+      <label class="wide">自定义 Schlenk 路径<input id="pm-cli-path" type="text" placeholder="留空自动检测"></label>
+      <p class="hint">自定义安装可选择 <code>bin/schlenk.mjs</code>。</p>
       <p class="hint">接入项目看板，显示任务进度和 Agent 架构图。</p>
       <button type="button" id="open-agent-map" data-capability="pm" class="hidden">打开 Agent 架构图</button>
-      <div class="toolbar"><button type="button" id="component-packs">下载扩展包</button><button type="button" id="component-pm">下载独立 PM</button></div>
+      <div class="toolbar"><button type="button" id="component-packs">下载扩展包</button><button type="button" id="component-pm">获取 Schlenk</button></div>
     </div>
     <div class="card hidden" data-capability="modelApi">
       <h3>台词生成</h3>
@@ -100,9 +95,8 @@
   </section>
   <section id="tab-takeover" class="tab hidden">
     <h1>接手与转接</h1>
-    <div class="card"><h3>接手技能</h3><p class="hint">把 handoff / takeover 两个技能装进本机 AI 工具的技能目录。只写这两个文件夹；装了新工具后回来补一次就行。</p><div id="skill-tools"><p class="hint">正在读取本机工具…</p></div><div class="toolbar"><button id="skills-all">全部部署到已检测到的工具</button><span id="skill-msg" class="hint"></span></div></div>
-    <p class="hint">直接转接时，目标 AI 只读取指定会话的末尾来了解进度，不调用模型，也不上传会话。</p>
-    <div class="card"><h3>转接前检查</h3><div id="takeover-capabilities"></div><p class="hint">能读会话的工具可以直接转接。网页入口需要你自己粘贴指令。会话来源有歧义时，在桌宠的来源会话菜单里选。</p></div>
+    <div class="card"><h3>可转接的来源</h3><div id="takeover-capabilities" role="status">正在检测…</div></div>
+    <details class="card"><summary>部署接手技能</summary><div id="skill-tools"><p class="hint">正在读取本机工具…</p></div><div class="toolbar"><button id="skills-all">全部部署到已检测到的工具</button><span id="skill-msg" class="hint"></span></div></details>
     <details class="advanced"><summary>高级</summary>
       <div class="card"><h3>检查接手来源</h3><label class="reference-field">来源会话<input id="takeover-ref" type="text" placeholder="粘贴 zcode:、cursor: 引用或会话文件路径"></label><button id="takeover-check">只读检查</button><pre id="takeover-result" role="status">尚未检查。这里只显示会话信息，不显示聊天内容。</pre></div>
     </details>
@@ -115,7 +109,7 @@
     </div>
     <p class="hint">导入方式：<span id="import-method"></span></p>
     <div id="providers"></div>
-    <p class="hint"><a href="#import">本机已经登录过的账号可以直接导入，去「一键导入」</a></p>
+    <p class="hint"><a href="#import">本机已经登录过的账号可以直接导入，扫描本机配置</a></p>
   </section>
   <section id="tab-notify" class="tab hidden">
     <h1>通知</h1>
@@ -143,7 +137,7 @@
     </div>
     <div class="card">
       <h3>消息来源</h3>
-      <p class="hint">每 10 分钟检查一次各工具的正式发布和额度预告，附原帖链接。</p>
+      <label>消息订阅检查间隔（分钟） <input type="number" min="5" data-n="toolNewsIntervalMin" style="width:70px"></label>
       <h3>自定义 RSS / Atom</h3>
       <div id="rss-list"></div>
       <button id="rss-add">添加订阅</button>
@@ -220,7 +214,7 @@
       <h3>启动与刷新</h3>
       <label><input type="checkbox" id="autostart"> 开机自启</label>
       <label>额度刷新间隔（秒） <input type="number" min="60" id="interval" style="width:90px"></label>
-      <label>模型、公告、RSS 检查间隔（分钟） <input type="number" min="5" id="news-interval" style="width:90px"></label>
+      <label>模型检查间隔（分钟） <input type="number" min="5" id="news-interval" style="width:90px"></label>
     </div>
     <div class="card">
       <h3>桌宠不见了？</h3>
@@ -243,7 +237,7 @@
   <section id="tab-about" class="tab hidden">
     <h1>关于</h1>
     <div class="card">
-      <p><b>ToolPerch</b> 是一只盯着各家 AI 额度的桌面宠物：额度快用完、窗口重置、有新模型时提醒你。</p>
+      <p><b>Spectretta</b> 是一只盯着各家 AI 额度的桌面宠物：额度快用完、窗口重置、有新模型时提醒你。</p>
       <p id="about-meta"></p>
       <h3>操作</h3>
       <ul>

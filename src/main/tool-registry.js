@@ -30,7 +30,7 @@ function definitions(config) {
   for (const a of config.agents || []) byId.set(a.id, { ...(byId.get(a.id)||{}),id:a.id,name:a.name||a.id,agent:a });
   return [...byId.values()];
 }
-function inspect(config, specs, { available = () => false, modelInfo = () => null, cursorInfo = () => null, quotaRoutes = {} } = {}) {
+function inspect(config, specs, { available = () => false, modelInfo = () => null, cursorInfo = () => null, quotaRoutes = {}, readableKinds = null } = {}) {
   const activity = config.activity || {};
   return { at:Date.now(),platform:process.platform,activityFields:ACTIVITY_FIELDS,tools:definitions(config).map(t=> {
     const agent=t.agent||t.preset, spec=specs[t.id]||null;
@@ -50,11 +50,11 @@ function inspect(config, specs, { available = () => false, modelInfo = () => nul
     return {id:t.id,name:t.name,configured:!!(t.agent || config.launch?.[t.id]),installed,dataPath,dataFound,
       entry:spec?(spec.command||spec.target||''):'',launchKind:spec?.kind||'',launchLabel:spec?.label||'',
       launchAvailable:installed,webFallback:!!spec?.webFallback,activityKey:t.activityKey||'',
-      model:model?{ok:model.ok,label:model.label||model.model||'',auto:!!model.auto,error:model.error||null}:null,
-      modelSupported:t.id==='cursor'||t.id==='workbuddy'||t.id==='qoder'||!!t.agent?.modelFile,
+      model:model?{ok:model.ok,label:model.label||model.model||'',auto:!!model.auto,at:model.at||null,error:model.error||null}:null,
+      modelSupported:['cursor','workbuddy','qoder','codex','deepseek','zcode','claude'].includes(t.id)||!!t.agent?.modelFile,
       modelNote:t.id==='yuanbao'||t.id==='trae'?'当前没有可靠的本地模型读取器，可配置模型状态文件':'',
-      transcript:t.transcript||'',handoffReadable:!!t.transcript&&dataFound,skillInstalled:exists(skill),skillPath:skill,
-      providers,preset:!t.agent&&t.preset?{...t.preset}:null,custom:!!t.agent&&!t.preset,
+      transcript:t.transcript||'',handoffReadable:!!t.transcript && (Array.isArray(readableKinds) ? readableKinds.includes(t.transcript) : dataFound),skillInstalled:exists(skill),skillPath:skill,
+      quotaMode:route?.mode || '',providers,preset:!t.agent&&t.preset?{...t.preset}:null,custom:!!t.agent&&!t.preset,
       process:agent?.process||'' };
   }) };
 }

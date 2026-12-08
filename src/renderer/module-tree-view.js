@@ -140,14 +140,6 @@
     return box;
   }
 
-  function fmtMinutes(minutes) {
-    if (!Number.isFinite(minutes) || minutes <= 0) return '';
-    if (minutes < 60) return minutes + ' 分钟';
-    const hours = Math.floor(minutes / 60);
-    const rest = minutes % 60;
-    return rest ? hours + ' 小时 ' + rest + ' 分钟' : hours + ' 小时';
-  }
-
   function hero(doc, board) {
     const progress = board.progress || {};
     const section = el(doc, 'section', 'tb-hero');
@@ -160,8 +152,8 @@
     const bits = [];
     if (progress.total) {
       bits.push(progress.remaining > 0 ? '还剩 ' + progress.remaining + ' 项' : '全部完成');
-      if (progress.estimatedMinutes) bits.push('预计约 ' + fmtMinutes(progress.estimatedMinutes));
-      else if (progress.remaining > 0) bits.push(progress.activeWorkers ? '正在估算' : '等待继续派工');
+      bits.push('运行中 ' + (progress.activeWorkers || 0));
+      if (progress.awaitingReview) bits.push('待验收 ' + progress.awaitingReview);
     } else {
       bits.push('还没有模块进度');
     }
@@ -251,16 +243,16 @@
     return card;
   }
 
-  function barrierSection(doc, barrier) {
+  function barrierSection(doc, barrier, projectRoot, options) {
     const section = el(doc, 'section', 'tb-barrier');
     section.setAttribute('data-k', 'barrier');
     section.setAttribute('role', 'region');
-    section.setAttribute('aria-label', '置顶待拍板审批屏障');
+    section.setAttribute('aria-label', '待你确认');
     const head = el(doc, 'div', 'tb-barrier-head');
     head.setAttribute('data-k', 'head');
     head.append(el(doc, 'b', 'tb-barrier-title', barrier.headline || '待你拍板'));
     if (barrier.bufferedCount > 0) {
-      head.append(el(doc, 'span', 'tb-barrier-badge', '防冲刷缓冲 ' + barrier.bufferedCount));
+      head.append(el(doc, 'span', 'tb-barrier-badge', '后台更新 ' + barrier.bufferedCount + ' 条'));
     }
     section.append(head);
     const list = el(doc, 'ul', 'tb-barrier-list');
@@ -275,6 +267,11 @@
       list.append(row);
     });
     section.append(list);
+    if (projectRoot && options?.onOpen) {
+      const open = actionButton(doc, '打开管理员会话', () => options.onOpen('manager', projectRoot));
+      open.setAttribute('data-k', 'manager:' + projectRoot);
+      section.append(open);
+    }
     return section;
   }
 
@@ -292,7 +289,7 @@
 
   function costLabel(host) {
     if (host.free) return '免费';
-    if (host.costCny === null || host.costCny === undefined) return host.model ? '暂无花费' : '';
+    if (host.costCny === null || host.costCny === undefined) return '';
     if (host.costCny > 0) return '约 ¥' + host.costCny.toFixed(2);
     return '订阅内';
   }
@@ -314,14 +311,19 @@
       const cost = costLabel(host);
       if (cost) line.append(el(doc, 'span', 'tb-host-cost', cost));
       main.append(line);
-      const track = el(doc, 'div', 'tb-qbar');
-      const fill = el(doc, 'i', 'tb-qbar-fill');
-      fill.style.setProperty('--tb-q', host.percent + '%');
-      track.append(fill);
-      main.append(track);
-      main.append(el(doc, 'p', 'tb-host-note', host.note || '额度状态未知'));
+      if (host.state !== 'unknown' && Number.isFinite(host.percent)) {
+        const track = el(doc, 'div', 'tb-qbar');
+        const fill = el(doc, 'i', 'tb-qbar-fill');
+        fill.style.setProperty('--tb-q', host.percent + '%');
+        track.append(fill);
+        main.append(track);
+      }
+      if (host.note && host.state !== 'unknown') main.append(el(doc, 'p', 'tb-host-note', host.note));
       row.append(main);
-      row.append(el(doc, 'span', 'tb-qstate', host.state === 'unknown' ? host.stateLabel : host.stateLabel + ' ' + host.percent + '%'));
+      if (host.state !== 'unknown') {
+        const percent = Number.isFinite(host.percent) && host.state !== 'exhausted' ? ' ' + host.percent + '%' : '';
+        row.append(el(doc, 'span', 'tb-qstate', host.stateLabel + percent));
+      }
       section.append(row);
     }
     return section;
@@ -361,19 +363,22 @@
     }
     wrap.append(hero(doc, board));
     if (board.barrier && board.barrier.active) {
-      wrap.append(barrierSection(doc, board.barrier));
+      wrap.append(barrierSection(doc, board.barrier, project.root, options));
     }
     const workers = Array.isArray(board.workers) ? board.workers : [];
-    const working = workers.filter((worker) => ['active', 'idle', 'stuck'].includes(worker.heartbeat.tone));
-    const waiting = workers.filter((worker) => worker.heartbeat.tone === 'review');
-    const other = workers.filter((worker) => worker.heartbeat.tone === 'off');
+    const working = [], waiting = [], other = [];
+    for (const worker of workers) {
+      if (worker.heartbeat.tone === 'review') waiting.push(worker);
+      else if (worker.working) working.push(worker);
+      else other.push(worker);
+    }
     if (working.length) wrap.append(workerSection(doc, '正在干活', working, options, 'sec:working'));
     else if (!waiting.length && !other.length) {
       wrap.append(emptyState(doc, '现在没有 AI 在干活', '派工后，这里会出现角色头像、最新进展和心跳。'));
     }
     if (waiting.length) wrap.append(workerSection(doc, '等待验收', waiting, options, 'sec:waiting'));
-    if (other.length) wrap.append(workerSection(doc, '排队中', other, options, 'sec:other'));
-    const hosts = Array.isArray(board.hosts) ? board.hosts : [];
+    if (other.length) wrap.append(workerSection(doc, '其他任务', other, options, 'sec:other'));
+    const hosts = (Array.isArray(board.hosts) ? board.hosts : []).filter(h => h.state !== 'unknown' || h.free || Number.isFinite(h.costCny));
     if (hosts.length) wrap.append(quotaSection(doc, hosts, options));
     if (project && project.moduleTree) wrap.append(moduleDetails(doc, project));
     return wrap;

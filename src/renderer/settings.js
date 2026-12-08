@@ -29,20 +29,6 @@
   // 每一个写 cfg 的入口都显式调这里，不再靠 main 上的 input 事件去推断。
   function markDirty() { dirty = true; setSaveState('dirty', '有未保存的更改'); }
   function markClean() { dirty = false; }
-  // 只写指定键：给「试一下」「现在生成」这类只依赖自己那组字段的动作用，别的 tab 的草稿留在内存里。
-  async function persistKeys(keys) {
-    const patch = configDiff(baseline, cfg);
-    const only = {};
-    for (const key of keys) if (Object.prototype.hasOwnProperty.call(patch, key)) only[key] = patch[key];
-    if (!Object.keys(only).length) return cfg;
-    const saved = await window.pet.invoke('config:set', only);
-    for (const key of Object.keys(only)) {
-      if (saved && key in saved) { baseline[key] = clone(saved[key]); cfg[key] = clone(saved[key]); }
-    }
-    // 只写盘了一部分：剩下的草稿若已归零，就把脏态一并清掉。
-    if (JSON.stringify(configDiff(baseline, cfg)) === '{}') { markClean(); setSaveState('ok', '✓ 已保存'); }
-    return cfg;
-  }
   async function persistSettings() {
     const patch = configDiff(baseline, cfg);
     cfg = await window.pet.invoke('config:set', patch);
@@ -52,7 +38,8 @@
       renderComponents();
     }
     if (patch.agents) { meta = await window.pet.invoke('meta'); launchDefaults = await window.pet.invoke('launch:defaults'); renderProviders(); renderAgents(); }
-    renderAppearance(); renderNotify(); renderLaunch(); renderEnvironment();
+    renderAppearance(); renderNotify(); renderLaunch();
+    if (patch.agents || patch.activity || patch.launch || patch.providers || patch.components) await scanEnvironment();
     return cfg;
   }
   // 关窗流程：主进程在 close 事件里拦下请求并发 settings:close-request 到这里；
@@ -169,7 +156,7 @@
     const mainEl = document.querySelector('main');
     if (mainEl) mainEl.scrollTop = 0;
     document.querySelectorAll('#nav a').forEach((a) => {
-      const on = a.dataset.tab === tab;
+      const on = a.dataset.tab === (tab === 'import' ? 'tools' : tab);
       a.classList.toggle('active', on);
       a.setAttribute('aria-selected', String(on));
     });
@@ -188,7 +175,7 @@
     if (tab === 'notifications') renderNotifications();
     if (tab === 'appearance') renderPreview();
     if (tab === 'components' && cfg) renderComponents();
-    if (tab === 'takeover' && cfg) loadSkills();
+    if (tab === 'takeover' && cfg) { loadSkills(); if (!environment) scanEnvironment(); }
     if (tab === 'import' && cfg) { if (!importSummary) loadImportSummary(); if (!environment) scanEnvironment(); }
     // 「安装位置」的字段来自 environment.activityFields：进「AI 工具」时若还没扫过本机就先扫一次。
     if (tab === 'tools' && !environment && cfg) scanEnvironment();
@@ -205,8 +192,7 @@
   // 单一路由：所有跳转都走 navigateTo。hash 变了由 hashchange 触发一次 goto；hash 没变（重复点当前 tab）就
   // 直接 goto，避免「点 tab 写 hash」和「hashchange 监听」两处各跑一遍 goto。
   function navigateTo(destination) {
-    const [name] = String(destination || '').split('?', 2);
-    if (location.hash !== '#' + name) location.hash = name;
+    if (location.hash !== '#' + destination) location.hash = destination;
     else goto(destination);
   }
   document.querySelectorAll('#nav a').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); navigateTo(a.dataset.tab); }));
@@ -229,31 +215,72 @@
   });
 
   // ---------- Machine environment ----------
-  let scanning = false;
+  let scanVersion = 0;
   async function scanEnvironment() {
-    if(scanning || !cfg) return;
-    scanning = true; $('#environment-scan').disabled = true;
+    if (!cfg) return;
+    const version = ++scanVersion;
+    $('#environment-scan').disabled = true;
     $('#environment-status').textContent = '正在检查运行进程、安装入口、数据目录与读取能力…';
     try {
-      environment = await window.pet.invoke('environment:scan', { agents:cfg.agents, launch:cfg.launch, activity:cfg.activity, providers:cfg.providers.map(p => ({id:p.id,type:p.type,name:p.name,enabled:p.enabled,dbPath:p.dbPath})) });
-      launchDefaults = await window.pet.invoke('launch:defaults');
+      const result = await window.pet.invoke('environment:scan', { agents: cfg.agents, launch: cfg.launch, activity: cfg.activity });
+      if (version !== scanVersion) return;
+      const defaults = await window.pet.invoke('launch:defaults');
+      if (version !== scanVersion) return;
+      environment = result;
+      launchDefaults = defaults;
       renderActivity(); renderEnvironment(); renderLaunch(); renderImport();
-      $('#environment-status').textContent = `本机发现 ${environment.tools.filter(t=>t.installed||t.dataFound).length} 个工具环境，${environment.tools.filter(t=>t.modelSupported).length} 个可读取模型状态。检查于 ${new Date(environment.at).toLocaleTimeString()}。未修改设置。`;
-    } catch(e) { $('#environment-status').textContent = '检测失败：' + e.message; }
-    finally { scanning = false; $('#environment-scan').disabled = false; }
+      $('#environment-status').textContent = `可启动 ${environment.tools.filter(t => t.launchAvailable).length} 个 · 已识别模型 ${environment.tools.filter(t => t.model?.ok && t.model.label && !t.model.auto).length} 个 · ${new Date(environment.at).toLocaleTimeString()}`;
+    } catch (error) {
+      if (version === scanVersion) {
+        $('#environment-status').textContent = '检测失败：' + error.message;
+        $('#takeover-capabilities').textContent = '检测失败，请到「工具」重新检测。';
+      }
+    } finally {
+      if (version === scanVersion) $('#environment-scan').disabled = false;
+    }
   }
   function renderEnvironment() {
     if(!environment) return;
-    const query = $('#tool-search').value.trim().toLowerCase(), filter = $('#tool-filter').value;
-    const tools = environment.tools.filter(t => (filter === 'all' || filter === 'attention' ? filter !== 'attention' || ((t.installed||t.configured||t.dataFound)&&(!t.launchAvailable||!t.dataFound)) : t.installed||t.configured||t.dataFound) && `${t.name} ${t.entry} ${t.dataPath} ${t.model?.label||''}`.toLowerCase().includes(query));
-    $('#environment-list').innerHTML = tools.map(t=>`<article class="tool-row" data-tool="${esc(t.id)}">
-      <div class="tool-heading"><h2>${esc(t.name)}</h2><span class="status ${t.installed?'available':''}">${t.installed?'入口可用':t.dataFound?'发现本地数据':t.configured?'已配置，待检查':'未发现本机入口'}</span></div>
-      <div class="tool-capabilities"><span data-harness-kind="${esc((meta?.harnessKinds?.[t.id]?.kind) || 'open')}">${meta?.harnessKinds?.[t.id]?.kind === 'exclusive' ? '仅官方' : '可接 API'}</span><span>额度：${t.providers.length ? esc(t.providers.map(p=>p.name + (p.enabled ? '' : '（未启用）')).join('、')) : '未匹配'}</span><span>模型：${esc(t.model?.ok?(t.model.auto?`${t.model.label || '自动'}（未公开实际模型）`:t.model.label):t.modelSupported?'读取失败':'未提供读取器')}</span>${meta?.components?.handoff?.available ? `<span>直接转接来源：${t.handoffReadable?'可读取':t.transcript?'未找到会话位置':'暂不支持'}</span>` : ''}</div>
-      <p class="entry-path">${esc(t.entry || '可在「启动方式」里设置入口')}</p>
-      <div class="tool-actions"><button data-tool-action="launch">启动方式</button>${t.activityKey?'<button data-tool-action="activity">安装位置</button>':''}<button data-tool-action="providers">账号与额度</button>${t.preset?'<button data-tool-action="add">添加识别规则</button>':''}</div>
-      <details><summary>能力与路径详情</summary><dl><dt>本地数据</dt><dd>${esc(t.dataPath || '未配置')}（${t.dataFound?'存在':'未找到'}）</dd>${meta?.components?.handoff?.available ? `<dt>接手技能</dt><dd>${t.skillInstalled?'已发现技能文件；实际调用仍需目标工具支持':'未发现技能文件，转接时使用文字指令'}</dd>` : ''}<dt>模型说明</dt><dd>${esc(t.model?.error || t.modelNote || '模型不可识别或使用 Auto 时保留默认形象。可为自定义工具指定本地状态文件。')}</dd></dl></details>
-    </article>`).join('') || '<p class="empty-state">没有匹配的工具。可查看全部支持的工具，或在下方添加自定义工具。</p>';
-    $('#takeover-capabilities').innerHTML = environment.tools.filter(t=>t.transcript).map(t=>`<div class="capability-line"><b>${esc(t.name)}</b><span>${t.handoffReadable?'发现来源数据':'来源路径未就绪'}</span><span>${t.skillInstalled?'已发现接手技能':'使用文字指令接手'}</span></div>`).join('');
+    const query = $('#tool-search').value.trim().toLowerCase();
+    const scope = $('#tool-filter').value;
+    const handoff = !!meta?.components?.handoff?.available;
+    const tools = environment.tools.filter(t => {
+      const local = t.launchAvailable || t.dataFound || t.configured;
+      if (scope !== 'all' && !local) return false;
+      if (scope === 'attention' && t.launchAvailable && t.quotaMode !== 'unmatched' && !(t.modelSupported && t.model?.error)) return false;
+      const terms = [t.name, t.id, t.entry, t.dataPath, t.model?.label, ...t.providers.map(p => p.name)];
+      if (t.launchAvailable) terms.push('可启动');
+      if (handoff && t.handoffReadable) terms.push('可转接', '接手', '可读会话');
+      if (t.providers.length) terms.push('额度', '账号');
+      return terms.join(' ').toLowerCase().includes(query);
+    });
+    $('#environment-list').innerHTML = tools.map(t => {
+      const capabilities = [];
+      const harness = meta?.harnessKinds?.[t.id]?.kind;
+      if (t.model?.ok && t.model.label) {
+        const observed = t.model.at && new Date(t.model.at);
+        const title = observed && Number.isFinite(observed.getTime()) ? ' title="记录于 ' + esc(observed.toLocaleString()) + '"' : '';
+        capabilities.push('<span' + title + '>' + (t.model.auto ? '模型自动选择' : esc(t.model.label)) + '</span>');
+      }
+      if (handoff && t.handoffReadable) capabilities.push('<span>可转接</span>');
+      const accounts = t.providers.map(p => `<button data-tool-action="providers" data-provider-id="${esc(p.id)}">${esc(p.name)}${p.enabled ? '' : '（已停用）'}</button>`);
+      if (!accounts.length && t.quotaMode === 'unmatched') accounts.push('<button data-tool-action="providers">关联额度账号</button>');
+      const status = t.launchAvailable ? '可启动' : t.dataFound ? '仅发现数据' : t.configured ? '已配置' : '未检测到';
+      return `<article class="tool-row" data-tool="${esc(t.id)}">
+        <div class="tool-heading"><h2>${esc(t.name)}</h2><span class="status ${t.launchAvailable ? 'available' : ''}">${status}</span></div>
+        ${capabilities.length ? '<div class="tool-capabilities">' + capabilities.join('') + '</div>' : ''}
+        ${accounts.length ? '<div class="tool-actions"><span>额度</span>' + accounts.join('') + '</div>' : ''}
+        <details><summary>工具配置</summary>
+          ${harness === 'exclusive' || harness === 'open' ? '<span data-harness-kind="' + esc(harness) + '">' + (harness === 'exclusive' ? '仅官方' : '可接 API') + '</span>' : ''}
+          ${t.entry ? '<p class="entry-path">' + esc(t.entry) + '</p>' : ''}
+          ${t.dataPath ? '<p class="entry-path">' + esc(t.dataPath) + (t.dataFound ? '' : '（未找到）') + '</p>' : ''}
+          ${t.model?.error && t.modelSupported ? '<p class="hint">' + esc(t.model.error) + '</p>' : ''}
+          <div class="tool-actions"><button data-tool-action="launch">启动方式</button>${t.activityKey ? '<button data-tool-action="activity">安装位置</button>' : ''}${t.preset ? '<button data-tool-action="add">添加识别规则</button>' : ''}</div>
+        </details>
+      </article>`;
+    }).join('') || '<p class="empty-state">没有匹配的工具。</p>';
+    const sources = environment.tools.filter(t => t.handoffReadable);
+    $('#takeover-capabilities').innerHTML = sources.map(t => `<div class="capability-line"><b>${esc(t.name)}</b><span>可读取会话</span></div>`).join('') || '<p class="hint">暂未发现可读取的会话。打开一次来源工具后重新检测。</p>';
   }
   // 搜索框约 150ms 防抖：连续输入只跑最后一次过滤，不每键重排整表。过滤只重建列表容器，
   // 不重建静态的「高级」折叠区，展开态因此保持。
@@ -267,6 +294,11 @@
     const action=e.target.dataset.toolAction, row=e.target.closest('[data-tool]'); if(!action||!row) return;
     const t=environment.tools.find(t=>t.id===row.dataset.tool);
     if(action==='add') { if(t.preset && !(cfg.agents||[]).some(a=>a.id===t.id)) { (cfg.agents=cfg.agents||[]).push({...t.preset}); renderAgents(); renderAgentPresets(); markDirty(); e.target.textContent='已添加，保存后生效'; e.target.disabled=true; } return; }
+    if (action === 'providers') {
+      const account = t.providers.find(p => p.id === e.target.dataset.providerId);
+      navigateTo(account ? 'providers?source=' + encodeURIComponent(account.id) : 'providers');
+      return;
+    }
     navigateTo(action);
     if(action==='launch') { openFold('launch-way'); $('#launch-search').value=t.name; $('#launch-show-all').checked=true; renderLaunch(); }
     if(action==='activity') { openFold('install-location'); document.querySelector(`[data-act="${t.activityKey}"]`)?.focus({ preventScroll: true }); }
@@ -281,10 +313,14 @@
       input.checked = selected;
       input.disabled = name !== 'pm' && !info.installed && !selected;
       const status = document.querySelector('[data-component-status="' + name + '"]');
-      if (name === 'pm' && !info.enabled) {
-        status.textContent = '安装独立版后启用并保存。';
+      if (name === 'pm') {
+        const source = { global: '本机安装', bundled: '随应用安装', custom: '自定义路径', environment: '环境变量' }[info.cliSource];
+        status.textContent = info.installed
+          ? [info.cliVersion, source, info.available ? '已启用' : '已安装，未启用'].filter(Boolean).join(' · ')
+          : '未找到 Schlenk。请检查自定义路径或安装 Schlenk。';
+        status.title = info.cliPath || '';
       } else if (!info.installed) {
-        status.textContent = name === 'pm' ? '未找到 PM CLI：先安装 project-team-pm，或在上方填写 bin/team.mjs 的路径后保存。' : (info.reason || '尚未安装扩展') + '。安装同版本扩展后重启 ToolPerch。';
+        status.textContent = (info.reason || '尚未安装扩展') + '。安装同版本扩展后重启 Spectretta。';
       } else if (name === 'modelApi' && info.available && !info.ready) {
         status.textContent = '已启用。填写模型 API Key 后即可生成。';
       } else {
@@ -403,11 +439,14 @@
       const pw = d.type === 'password';
       return `<label class="${d.wide ? 'wide' : ''}" title="${esc(d.hint || '')}"><span>${d.label}</span><input type="${pw ? 'password' : d.type}" data-f="${f}" value="${esc(val)}" placeholder="${esc(d.placeholder || '')}">${pw ? '<button type="button" class="eye" aria-label="显示密码" aria-pressed="false">👁</button>' : ''}</label>`;
     }).join('');
+    const wallet = m.family === 'relay' || window.PetUsage?.isRelay(p)
+      ? `<label class="wide"><span>共享钱包名称</span><input type="text" data-f="walletGroup" maxlength="80" placeholder="同站共用余额的线路填相同名称" value="${esc(p.walletGroup || '')}"></label>`
+      : '';
     const chars = meta.characters.map((c) => `<option value="${c.id}" ${p.character === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
     return `<div class="prov ${p.enabled ? '' : 'off'}" data-i="${i}">
       <div class="head"><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''} title="启用"><input class="name" data-f="name" value="${esc(p.name)}"><span class="type">${esc(structured ? 'CC Switch 额度' : m.label)}</span>${family ? `<span class="type src-badge" data-kind="${family.kind}" title="账号类别">${esc(family.label)}</span>` : ''}</div>
       <div class="prov-status hint"></div>
-      <details class="provider-config"><summary>连接与提醒设置</summary><div class="fields">${fields}<label><span>对应角色</span><select data-f="character">${chars}</select></label></div></details>
+      <details class="provider-config"><summary>连接与提醒设置</summary><div class="fields">${fields}${wallet}<label><span>对应角色</span><select data-f="character">${chars}</select></label></div></details>
       <div class="foot"><button data-act="test">测试</button><span class="test-result"></span></div>
       <div class="danger-row"><button class="danger" data-act="del">删除</button></div>
     </div>`;
@@ -445,22 +484,40 @@
       const p = cfg.providers[+card.dataset.i], out = card.querySelector('.prov-status');
       if (!p || !out) return;
       const s = data && data.snapshots && data.snapshots[p.id];
+      out.removeAttribute('title');
       if (!p.enabled) { out.textContent = '已停用'; return; }
-      if (!s) { out.textContent = '等待查询'; return; }
-      const bound = data.quotaRoute?.mode === 'matched' && data.quotaRoute.id === p.id
-        ? ' · 当前工具 ' + data.quotaRoute.tool : '';
-      const time = s.at ? new Date(s.at).toLocaleString() : '时间未知';
-      if (!s.ok && !s.stale) { out.textContent = '获取失败：' + (s.error || '无数据'); return; }
-      const fmt = (n) => Number.isFinite(n) ? (s.currency === 'CNY' ? '¥' : s.currency === 'USD' ? '$' : s.currency ? String(s.currency) + ' ' : '') + n.toFixed(2) : '未知';
-      const relay = window.PetUsage.isRelay(p, s) ? window.PetUsage.relayMetric(s, data.ledgers && data.ledgers[p.id]) : null;
-      const relayHost = relay && relay.kind === 'used' ? window.PetUsage.providerHostname(p) : '';
-      const value = relay ? relay.label + ' ' + fmt(relay.value) + (relayHost ? ' · ' + relayHost : '') + ' · ' + relay.hint
-        : s.balance != null ? '余额 ' + fmt(s.balance) + (s.granted != null ? ' · 其中赠送 ' + fmt(s.granted) : '')
-        : (s.windows || []).map((w) => `${w.label} 已用 ${Math.round(w.usedPercent)}%`).join(' · ');
-      const note = window.PetUsage.staleNote(s, p);
-      out.textContent = value + ' · ' + (note || (s.source === 'session-log' ? '本地会话记录' : '接口查询')) + ' · ' + time + bound;
+      if (!s) { out.textContent = ''; return; }
+      const usage = window.PetUsage;
       if (s.error) out.title = s.error;
-      else out.removeAttribute('title');
+      if (!s.ok && !s.stale) { out.textContent = usage.errorKind(s.error).label; return; }
+      const fmt = n => (s.currency === 'CNY' ? '¥' : s.currency === 'USD' ? '$' : s.currency ? s.currency + ' ' : '') + n.toFixed(2);
+      const parts = [];
+      if (usage.isRelay(p, s)) {
+        const metric = usage.relayMetric(s, data.ledgers?.[p.id]);
+        if (Number.isFinite(metric.value)) parts.push(metric.label + ' ' + fmt(metric.value));
+        if (metric.kind === 'used') parts.push(usage.providerHostname(p));
+        if (metric.kind === 'unknown') parts.push(metric.hint);
+      } else if (Number.isFinite(s.balance)) {
+        parts.push('余额 ' + fmt(s.balance));
+        if (Number.isFinite(s.granted) && s.granted > 0) parts.push('其中赠送 ' + fmt(s.granted));
+      } else {
+        const windows = usage.quotaWindows(p, s).filter(w => !w.expired);
+        // Codex 的五小时与七天窗口同时限制同一订阅；任一窗口阻塞即可说明当前状态。
+        const blocked = p.type === 'codex' && windows.filter(usage.windowUnavailable)
+          .sort((a, b) => (b.windowMinutes || 0) - (a.windowMinutes || 0))[0];
+        for (const w of blocked ? [blocked] : windows) {
+          const left = usage.remainingPercent(w);
+          if (left === null && !usage.windowUnavailable(w)) continue;
+          const state = usage.windowUnavailable(w) ? (left === 0 ? '已用尽' : '不可用') : '剩 ' + Math.round(left) + '%';
+          parts.push([w.label, state].filter(Boolean).join(' '));
+        }
+      }
+      const note = window.PetUsage.staleNote(s, p);
+      if (!parts.length && !note) { out.textContent = ''; return; }
+      const source = ['local', 'session-log'].includes(s.source) ? '本地记录' : s.source === 'relay' ? '中转站' : '';
+      const time = s.at && Number.isFinite(new Date(s.at).getTime()) ? usage.recordTime(s) : '';
+      const tool = data.quotaRoute?.mode === 'matched' && data.quotaRoute.id === p.id && data.quotaRoute.tool;
+      out.textContent = [...parts, note || source, time, tool && '当前工具 ' + tool].filter(Boolean).join(' · ');
     });
   }
   // 启用开关是用户的显式动作：主进程当场入/出墓碑（墓碑只由这一步产生）。
@@ -480,6 +537,7 @@
         if (bi >= 0) baseline.providers[bi].enabled = p.enabled;
       }
       renderProviders();
+      await scanEnvironment();
     } catch (err) {
       setSaveState('error', '切换失败：' + ((err && err.message) || err));
       renderProviders();
@@ -575,7 +633,7 @@
   function accountName(item) { return IMPORT_ACCOUNT_NAMES[item.type] || item.name || item.type; }
   function detectedTools() {
     if (!environment) return [];
-    return environment.tools.filter((t) => t.installed || t.configured || t.dataFound);
+    return environment.tools.filter((t) => t.installed || t.dataFound);
   }
   function importableItems() {
     if (!importSummary || importSummary.error) return [];
@@ -587,7 +645,7 @@
     const accounts = summary.accounts || [];
     const connected = accounts.filter((a) => a.state === 'imported').length;
     if (summary.autoImport) return `首次启动已自动导入 ${connected} 个账号。`;
-    let line = `已连接 ${connected} 个账号，检测到 ${detectedTools().length} 个 AI 工具。`;
+    let line = `已导入 ${connected} 项账号配置。`;
     const k = importableItems().length;
     if (k) line += ` 还有 ${k} 项可以导入。`;
     return line;
@@ -647,6 +705,7 @@
       importSummary = result;
       renderImport();
       renderProviders(); renderAgents(); renderAgentPresets();
+      await scanEnvironment();
       const skipped = result.skipped || [];
       msg.textContent = skipped.length ? `${skipped.length} 项因为已有账号用的是另一个 Key，没有改动。` : '';
     } catch (e) { msg.textContent = '导入失败：' + e.message; }
@@ -855,15 +914,14 @@
     window.pet.invoke('quips:state').then((st) => { const n = Object.values(st.counts || {}).reduce((a, b) => a + b, 0); $('#quips-msg').textContent = (st.updatedAt ? `上次 ${new Date(st.updatedAt).toLocaleString()}，已有 ${n} 句` : '还没生成过') + (st.hasKey ? '' : '（没有 DeepSeek Key）') + (st.lastError ? ' · 上次有错误' : ''); });
   }
   document.querySelectorAll('[data-q]').forEach((el) => el.addEventListener('input', () => { cfg.quips[el.dataset.q] = el.type === 'checkbox' ? el.checked : (el.type === 'number' ? Number(el.value) : el.value); markDirty(); }));
-  // 「现在生成」只写台词这一组字段：别的 tab 里未保存的改动不能被它顺手存掉。
   $('#quips-gen').addEventListener('click', async () => {
-    $('#quips-msg').textContent = '正在保存台词设置并生成…';
+    $('#quips-gen').disabled = true;
+    $('#quips-msg').textContent = '正在生成…';
     try {
-      await persistKeys(['quips']);
-      const r = await window.pet.invoke('quips:generate');
+      const r = await window.pet.invoke('quips:generate', cfg.quips);
       $('#quips-msg').textContent = (r.ok ? '✓ ' : '✗ ') + r.message;
     } catch (e) { $('#quips-msg').textContent = '生成失败：' + e.message; }
-    setTimeout(renderQuips, 1500);
+    finally { $('#quips-gen').disabled = false; }
   });
   window.pet.on('quips:progress', (p) => { $('#quips-msg').textContent = p.text; });
 
@@ -936,7 +994,7 @@
         </div>
         <p class="hint" data-launch-entry style="overflow-wrap:anywhere">${custom ? '当前启动' : '自动检测'}：${esc(entry || '尚未配置，请填写启动入口')}${launchFindMiss[c.id] ? '（自动找没找到；可手动填、点「选择程序…」，或装好工具后重启桌宠再找）' : ''}</p>
         ${workspace ? `<p class="hint">支持工作区的工具会打开这个目录；交接时优先使用交接文件所在目录。${v.kind === 'wsl-cli' ? 'WSL 也可填 Linux 路径。' : ''}</p>` : '<p class="hint">此启动方式不支持指定工作区。</p>'}
-        <div style="display:flex;gap:8px;margin-top:8px"><button data-find="${c.id}">帮我找</button><button data-test-launch="${c.id}">试一下</button></div>
+        <div style="display:flex;gap:8px;margin-top:8px"><button data-find="${c.id}">帮我找</button><button data-test-launch="${c.id}">试启动</button><span class="hint" data-launch-result role="status"></span></div>
         ${custom ? `<div class="danger-row"><button class="danger" data-reset-launch="${c.id}">恢复默认</button></div>` : ''}
       </div>`;
     }).join('');
@@ -972,8 +1030,17 @@
   window.pet.invoke('wsl:distros').then((ds) => { $('#wsl-distro-list').innerHTML = (ds || []).map((d) => `<option value="${esc(d)}">`).join(''); }).catch(() => {});
   $('#launch-list').addEventListener('click', async (e) => {
     const t = e.target;
-    // 「试一下」只写「启动方式」这一组字段：别的 tab 里未保存的改动不能被它顺手存掉。
-    if (t.dataset.testLaunch) { await persistKeys(['launch']); window.pet.send('launch', t.dataset.testLaunch); }
+    if (t.dataset.testLaunch) {
+      const id = t.dataset.testLaunch;
+      const result = t.closest('[data-launch]').querySelector('[data-launch-result]');
+      t.disabled = true;
+      try {
+        const reply = await window.pet.invoke('launch:test', { id, override: cfg.launch?.[id] || null });
+        result.textContent = reply.ok ? '已发起启动' : reply.message || '启动失败';
+      } catch (error) { result.textContent = '启动失败：' + error.message; }
+      finally { t.disabled = false; }
+      return;
+    }
     if (t.dataset.resetLaunch) {
       const id = t.dataset.resetLaunch; const name = meta.characters.find((c) => c.id === id)?.name || id;
       if (!confirm(`把「${name}」的启动入口恢复成内置默认值？当前填写的路径 / 命令会被清掉，此操作无法撤销。`)) return;
@@ -1127,6 +1194,7 @@
     renderProviders();
     renderAgents();
     if (importSummary) loadImportSummary();
+    if (environment) scanEnvironment();
   });
   window.pet.on('notification', () => { window.pet.invoke('notifications:list').then((l) => { data = data || {}; data.notifications = l; renderNotifications(); }); });
   // ---------- 在线更新（设置 → 关于） ----------

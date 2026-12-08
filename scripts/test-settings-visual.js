@@ -608,52 +608,42 @@ test('完整脏标记：每一个写 cfg 的入口都显式调 markDirty()（含
 
 /* ---------- E2 不偷存 ---------- */
 
-test('「试一下」只写 launch：别的 tab 的未保存改动仍只在内存里', async () => {
-  const baseline = { launch: {}, quips: { model: 'a' }, notify: { toast: false }, appearance: { scale: 1 } };
-  const cfg = JSON.parse(JSON.stringify(baseline));
-  cfg.launch.zcode = { kind: 'app', target: 'D:/zcode.exe' };
-  cfg.notify.toast = true;        // 别的 tab 的草稿
-  cfg.appearance.scale = 2;       // 另一个 tab 的草稿
-  const { sandbox, calls } = runSaveModel({ cfg, baseline, invoke: (name, patch) => ({ ...baseline, ...patch }) });
-
-  await sandbox.persistKeys(['launch']);
-
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].name, 'config:set');
-  assert.deepEqual(Object.keys(calls[0].patch), ['launch'], '载荷里只能有 launch');
-  assert.equal('notify' in calls[0].patch, false);
-  assert.equal('appearance' in calls[0].patch, false);
-  assert.equal('quips' in calls[0].patch, false);
-  // 草稿原样留在内存里，baseline 也没被顺手改掉
-  assert.equal(sandbox.cfg.notify.toast, true);
-  assert.equal(sandbox.cfg.appearance.scale, 2);
-  assert.equal(sandbox.baseline.notify.toast, false);
-  assert.equal(sandbox.baseline.appearance.scale, 1);
+test('试启动和生成按当前草稿执行，保持其他设置为待保存', async () => {
+  const calls = [];
+  const listeners = {};
+  const result = {};
+  const cfg = { launch: { zcode: { kind: 'app', target: 'D:/zcode.exe' } }, quips: { model: 'trial-model' }, notify: { toast: false } };
+  const sandbox = {
+    cfg,
+    window: { pet: { invoke: async (ch, payload) => { calls.push([ch, payload]); return { ok: true, message: '完成' }; } } },
+    $: selector => ({ addEventListener: (event, fn) => { listeners[selector] = fn; } }),
+  };
+  vm.runInNewContext(slice("$('#quips-gen').addEventListener(", "window.pet.on('quips:progress'"), sandbox);
+  const launch = slice("$('#launch-list').addEventListener('click'", '// ---------- Notifications ----------');
+  vm.runInNewContext(launch.slice(0, launch.indexOf('    if (t.dataset.resetLaunch)')) + '});', sandbox);
+  await listeners['#quips-gen']();
+  await listeners['#launch-list']({ target: { dataset: { testLaunch: 'zcode' }, closest: () => ({ querySelector: () => result }) } });
+  assert.deepEqual(calls.map(([channel]) => channel), ['quips:generate', 'launch:test']);
+  assert.equal(calls[0][1], cfg.quips);
+  assert.equal(calls[1][1].override, cfg.launch.zcode);
+  assert.equal(result.textContent, '已发起启动');
 });
 
-test('「现在生成」只写 quips：别的 tab 的未保存改动仍只在内存里', async () => {
-  const baseline = { launch: {}, quips: { model: 'a' }, notify: { toast: false } };
-  const cfg = JSON.parse(JSON.stringify(baseline));
-  cfg.quips.model = 'b';
-  cfg.notify.toast = true;
-  const { sandbox, calls } = runSaveModel({ cfg, baseline, invoke: (name, patch) => ({ ...baseline, ...patch }) });
-
-  await sandbox.persistKeys(['quips']);
-
-  assert.deepEqual(Object.keys(calls[0].patch), ['quips']);
-  assert.equal(sandbox.cfg.notify.toast, true);
-  assert.equal(sandbox.baseline.notify.toast, false);
-});
-
-test('两个偷存按钮的源码里不再调 persistSettings()', () => {
-  const quipsGen = slice("$('#quips-gen').addEventListener(", "window.pet.on('quips:progress'");
-  assert.doesNotMatch(quipsGen, /persistSettings\(\)/, '「现在生成」不能再存整页');
-  assert.match(quipsGen, /persistKeys\(\['quips'\]\)/);
-  const launchClick = slice("$('#launch-list').addEventListener('click'", '// ---------- Notifications ----------');
-  assert.doesNotMatch(launchClick, /persistSettings\(\)/, '「试一下」不能再存整页');
-  assert.match(launchClick, /persistKeys\(\['launch'\]\)/);
-  // persistSettings 只剩「保存设置」和向导的「先保存」两个调用点
-  assert.equal((settingsJs.match(/await persistSettings\(\)/g) || []).length, 2);
+test('环境重新检测保留已保存的额度线路，账号修改后重新检测', async () => {
+  const cfg = { activity: {}, agents: [], launch: {}, providers: [{ id: 'relay', baseUrl: 'https://site.example', apiKey: 'fixture' }] };
+  const sent = [];
+  const environment = { tools: [], at: Date.now() };
+  const sandbox = {
+    cfg, $: () => ({}), window: { pet: { invoke: async (ch, draft) => {
+      sent.push([ch, draft]);
+      return ch === 'environment:scan' ? environment : {};
+    } } }, renderActivity() {}, renderEnvironment() {}, renderLaunch() {}, renderImport() {},
+  };
+  vm.runInNewContext('let environment, launchDefaults; ' + slice('  let scanVersion', '  function renderEnvironment() {'), sandbox);
+  await sandbox.scanEnvironment();
+  assert.deepEqual(Object.keys(sent[0][1]).sort(), ['activity', 'agents', 'launch']);
+  assert.match(slice('  async function persistSettings()', '  // 关窗流程'), /patch\.providers.*await scanEnvironment\(\)/s);
+  assert.match(settingsJs, /navigateTo\(account \? 'providers\?source='/);
 });
 
 /* ---------- E3 关窗拦截（新契约：主进程拦 close → 渲染端按脏态决定） ---------- */
@@ -760,10 +750,10 @@ test('向导「跳过引导」离开主行，单独一行并写明会丢什么',
 /* ---------- E5 低频按钮归位 ---------- */
 
 const ADVANCED_BUTTONS = {
-  tools: 'environment-scan', notify: 'news-test', takeover: 'takeover-check',
+  notify: 'news-test', takeover: 'takeover-check',
 };
 
-test('三个低频按钮都在各自 tab 的「高级」折叠区内、只出现一次、默认收起', () => {
+test('诊断动作收在高级区，重新检测与导入放在工具首页', () => {
   for (const [tab, id] of Object.entries(ADVANCED_BUTTONS)) {
     const { block, outside } = advancedBlock(tab);
     assert.match(block, new RegExp('id="' + id + '"'), `${id} 应该在 ${tab} 的「高级」里`);
@@ -775,7 +765,9 @@ test('三个低频按钮都在各自 tab 的「高级」折叠区内、只出现
     const tail = sec.slice(sec.lastIndexOf('</details>') + '</details>'.length).trim();
     assert.equal(tail, '', `${tab} 的「高级」应该在 tab 末尾`);
   }
-  assert.equal(Object.keys(ADVANCED_BUTTONS).length, 3);
+  const tools = tabSection('tools');
+  assert.ok(tools.indexOf('id="environment-scan"') < tools.indexOf('<details'));
+  assert.match(tools, /href="#import">导入本机配置/);
 });
 
 test('「高级」折叠区展开态在切 tab 后保持：goto 不重置 open，折叠区也不被任何 render 重建', () => {
@@ -988,7 +980,7 @@ test('H: 侧栏分组依次是 桌宠 / 连接 / 提醒 / 扩展，且不再有 
   const labels = [...settingsHtml.matchAll(/<div class="nav-label">([^<]+)<\/div>/g)].map((m) => m[1]);
   assert.deepEqual(labels, ['桌宠', '连接', '提醒', '扩展'], '导航分组标题与顺序');
   const tabs = [...settingsHtml.matchAll(/<a href="#([^"]+)" data-tab="[^"]+"/g)].map((m) => m[1]);
-  for (const id of ['appearance', 'general', 'import', 'providers', 'tools', 'notify', 'notifications', 'components', 'about']) {
+  for (const id of ['appearance', 'general', 'providers', 'tools', 'notify', 'notifications', 'components', 'about']) {
     assert.ok(tabs.includes(id), '缺少 tab：' + id);
   }
   assert.ok(!tabs.includes('activity') && !tabs.includes('launch'), '检测规则 / 启动覆盖 不应再是独立 tab');

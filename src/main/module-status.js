@@ -180,6 +180,7 @@ function workerView(raw, hostConfig, labels, cursorInfo) {
     title: oneLine(raw.title, 80) || '未命名工单',
     stage,
     stageLabel: STAGE_LABELS[stage] || '进行中',
+    working: ACTIVE_STAGES.has(stage) && run?.running === true,
     stageClass: stageClass(stage),
     host,
     hostLabel: hostLabel(host, hostConfig, labels),
@@ -214,8 +215,9 @@ function hostCosts(workers, hostConfig) {
 
 function hostView(raw, hostConfig, costs, cursorInfo) {
   const host = oneLine(raw.host, 24);
-  const state = HOST_STATE_LABELS[raw.state] ? raw.state : 'unknown';
-  const headroom = Number.isFinite(raw.headroom) ? Math.max(0, Math.min(1, raw.headroom)) : 0.5;
+  const reported = HOST_STATE_LABELS[raw.state] ? raw.state : 'unknown';
+  const headroom = reported !== 'unknown' && Number.isFinite(raw.headroom) ? Math.max(0, Math.min(1, raw.headroom)) : null;
+  const state = headroom !== null && headroom <= 0.01 ? 'exhausted' : reported;
   const cost = costs.has(host) ? costs.get(host) : null;
   const cursor = host === 'cursor' ? cursorModel.hostFields(cursorInfo) : null;
   return {
@@ -225,10 +227,10 @@ function hostView(raw, hostConfig, costs, cursorInfo) {
     state,
     stateLabel: HOST_STATE_LABELS[state],
     headroom,
-    percent: Math.round(headroom * 100),
-    note: oneLine(raw.note, 120) || '额度状态未知',
+    percent: headroom === null ? null : Math.round(headroom * 100),
+    note: oneLine(raw.note, 120),
     free: !!raw.free,
-    model: cursor ? cursor.model : oneLine(raw.model, 40),
+    model: cursor ? (cursorInfo?.ok ? cursor.model : '') : oneLine(raw.model, 40),
     costCny: cost,
   };
 }
@@ -269,9 +271,7 @@ function buildBarrierView(source) {
       question: cleanQuestion && cleanQuestion !== cleanTitle ? cleanQuestion : '',
     };
   });
-  const headline = bufferedCount > 0
-    ? '待你拍板 ' + pinned.length + ' 项 · 已静默缓冲 ' + bufferedCount + ' 条子 Agent 回调'
-    : '待你拍板 ' + pinned.length + ' 项 · 审批屏障生效中';
+  const headline = '有 ' + pinned.length + ' 项等你确认';
   return {
     active: true,
     pinnedCount: pinned.length,
@@ -313,11 +313,9 @@ function buildTeamboard(status, options = {}) {
     .map((worker) => workerView(worker, hostConfig, labels, cursorInfo))
     .filter((worker) => !DONE_STAGES.has(worker.stage))
     .sort(compareWorkers);
-  const activeWorkers = workers.filter((worker) => ACTIVE_STAGES.has(worker.stage) && worker.run && worker.run.running).length;
+  const activeWorkers = workers.filter(worker => worker.working).length;
   const remaining = Math.max(0, total - done);
-  const estimatedMinutes = remaining > 0 && activeWorkers > 0
-    ? Math.ceil(remaining / activeWorkers) * 15
-    : null;
+  const awaitingReview = workers.filter(worker => worker.heartbeat.tone === 'review').length;
   const hosts = rawHosts
     .filter((host) => host && typeof host === 'object')
     .map((host) => hostView(host, hostConfig, costs, cursorInfo));
@@ -329,7 +327,7 @@ function buildTeamboard(status, options = {}) {
       total,
       remaining,
       activeWorkers,
-      estimatedMinutes,
+      awaitingReview,
       percent: total ? Math.round(done / total * 100) : 0,
     },
     ...(barrier ? { barrier } : {}),
@@ -354,7 +352,7 @@ async function readHostConfig(root) {
 async function runStatus(root) {
   const cli = cliPath();
   if (!cli || !(await fs.stat(cli).catch(() => null))?.isFile()) {
-    throw new Error('未找到 team CLI。请检查 project-team-pm 的 npm link 或 TEAM_PM_CLI。');
+    throw new Error('未找到 Schlenk。请在设置的扩展页检查命令行路径。');
   }
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
   delete env.NODE_OPTIONS;
@@ -384,16 +382,17 @@ async function readModuleProgress(directory, options = {}) {
     }));
     const tree = buildModuleTree({ name: project.name, modules });
     const teamboard = buildTeamboard({ name: project.name, charter: { goal: tree.goal }, modules });
-    return { name: project.name, goal: tree.goal, modules: tree.modules, moduleTree: tree.root, teamboard };
+    return { root, name: project.name, goal: tree.goal, modules: tree.modules, moduleTree: tree.root, teamboard };
   }
   const status = await (options.run || runStatus)(root);
   if (!status || status.schemaVersion !== 1 || typeof status.repo?.root !== 'string'
     || !samePath(status.repo.root, root)) {
-    throw new Error('无法读取项目状态，请确认目录使用 team 控制面后重试。');
+    throw new Error('无法读取项目状态，请检查 Schlenk 项目目录。');
   }
   const tree = buildModuleTree(status);
   const hostConfig = await readHostConfig(root);
   return {
+    root,
     name: status.repo.name || path.basename(root),
     goal: tree.goal,
     modules: tree.modules,

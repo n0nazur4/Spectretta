@@ -1189,13 +1189,27 @@ test('T-149 pick 后选中会话回首页：来源行换成该会话，仍可再
   assert.equal(h.el('#session-list').querySelectorAll('button')[1].classList.contains('selected'), false, '自动识别会清掉选中态');
 });
 
-test('T-149 来源不可读时「选择会话」与「更换」一样禁用，入口不消失', async () => {
+test('当前来源不可读时可改选其他来源，随后直接选择该工具的会话', async () => {
   const h = await harness({ data: () => ({ ...baseData(), readable: false, tools: [] }) });
-  assert.equal(h.el('#change-source').disabled, true, '「更换」禁用');
-  assert.equal(h.el('#pick-session').disabled, true, '「选择会话」也禁用，避免进入空列表');
-  assert.equal(h.el('#pick-session').hidden, false, '按钮留在原位，用户知道入口存在');
+  assert.equal(h.el('#change-source').hidden, false);
+  assert.equal(h.el('#change-source').disabled, false);
+  assert.equal(h.el('#pick-session').hidden, true);
+  h.el('#change-source').emit('click');
+  const invoke = h.win.pet.invoke;
+  h.win.pet.invoke = async (ch, arg) => ch === 'transfer:source'
+    ? { ...baseData(), sourceLabel: 'ZCode', sources: [{ kind: 'zcode', label: 'ZCode', current: true }] }
+    : invoke(ch, arg);
+  const zcode = h.el('#source-list').querySelectorAll('button').find(b => b.dataset.source === 'zcode');
+  h.el('#source-list').emit('click', { target: zcode });
+  await h.settle();
+  assert.equal(h.el('#sessions').hidden, false);
+  assert.equal(h.el('#session-list').querySelectorAll('button').length, 2);
 });
 
+test('缺少可用摘要、交接文件和来源时隐藏对应操作', async () => {
+  const h = await harness({ data: () => ({ ...baseData(), sources: [], readable: false, canSummarize: false, hasFile: false }) });
+  for (const selector of ['#more', '#change-source', '#start-direct', '#pick-session']) assert.equal(h.el(selector).hidden, true);
+});
 
 test('直接接手展示本地会话和代码导航，显式文档仍在折叠入口', () => {
   assert.match(transferHtml, /id="start-direct"[^>]*>直接接手<span>读取本机会话，按需定位代码<\/span>/);
