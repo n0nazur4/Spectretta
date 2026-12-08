@@ -1051,6 +1051,7 @@ test('T-148 没有项目时用 24h 内最近一次成功项目兜底，超期或
     Date: { now: () => now },
     canUsePm: () => true,
     currentProjectWorkspace: () => workspace,
+    runningRailHosts: [],
     log: (...args) => logs.push(args),
     state,
     projectTarget,
