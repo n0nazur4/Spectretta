@@ -48,10 +48,11 @@ function fixture(t, files) {
 }
 
 test('exhausted is decided by usedPercent >= 95 and never by a missing sample', () => {
-  assert.equal(QUOTA_EXHAUSTED_PERCENT, 95);
+  assert.equal(QUOTA_EXHAUSTED_PERCENT, 99);
   assert.equal(isQuotaExhausted(null), false, 'null 不算用尽');
   assert.equal(isQuotaExhausted(94), false, '94% 不算用尽');
-  assert.equal(isQuotaExhausted(95), true, '95% 算用尽');
+  assert.equal(isQuotaExhausted(95), false);
+  assert.equal(isQuotaExhausted(99), true, '剩余 1% 已不可用');
   assert.equal(isQuotaExhausted(100), true, '100% 算用尽');
   assert.equal(isQuotaExhausted(0), false, '0% 不算用尽');
   // 非数字一律不当成用尽，避免脏样本把源标红。
@@ -267,7 +268,7 @@ test('control-plane files that are missing, corrupt or empty degrade to empty st
 test('control extras cache serves the second read from memory and expires after 60 seconds', async (t) => {
   t.after(() => setControlExtrasDeps(null));
   const root = fixture(t, {
-    'quota-history.json': JSON.stringify({ samples: [{ source: 'codex', at: 1, usedPercent: 96 }] }),
+    'quota-history.json': JSON.stringify({ samples: [{ source: 'codex', at: 1, usedPercent: 99 }] }),
     'hosts.json': JSON.stringify({ hosts: { codex: { label: 'Codex', provider: 'codex' } } }),
     'engagements.json': JSON.stringify({ items: [] }),
   });
@@ -393,8 +394,8 @@ test('agent map page renders both new sections without polling', async () => {
   const receptionNodes = full.walk(full.nodes.get('#reception-view'));
   assert.ok(quotaNodes.some((node) => node.textContent === '额度与转接'), '额度与转接区标题缺失');
   assert.ok(receptionNodes.some((node) => node.textContent === '任务接收情况'), '任务接收情况区标题缺失');
-  assert.ok(quotaNodes.some((node) => node.textContent === '已用尽'), '用尽的源必须写出「已用尽」');
-  assert.ok(quotaNodes.some((node) => /已用尽 · 重置/.test(node.textContent)), '用尽的源必须带重置时间');
+  assert.ok(quotaNodes.some((node) => node.textContent === '上次不可用'), '额度历史必须按上次采样表述');
+  assert.ok(quotaNodes.some((node) => /^重置 /.test(node.textContent)), '用尽的源必须带重置时间');
   assert.ok(quotaNodes.some((node) => String(node.className).includes('q-out')), '用尽的行要有醒目标记');
   assert.ok(quotaNodes.some((node) => node.textContent === 'Cursor → Codex' || /Cursor → Codex/.test(node.textContent)), '转接必须显示来源 → 目标宿主');
   assert.ok(receptionNodes.some((node) => node.textContent === '等人确认'), '等人确认必须显示出来');
@@ -407,6 +408,6 @@ test('agent map page renders both new sections without polling', async () => {
   const empty = await run({ ...base, quota: { sources: [], at: null }, hosts: [], reroutes: [], reception: [] });
   const emptyQuota = empty.walk(empty.nodes.get('#quota-view')).map((node) => node.textContent).join('|');
   const emptyReception = empty.walk(empty.nodes.get('#reception-view')).map((node) => node.textContent).join('|');
-  assert.match(emptyQuota, /没有读到额度与转接/);
+  assert.match(emptyQuota, /暂无记录/);
   assert.match(emptyReception, /没有读到任务接收情况/);
 });

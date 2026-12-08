@@ -606,26 +606,23 @@
     const hosts = Array.isArray(view.hosts) ? view.hosts : [];
     const reroutes = Array.isArray(view.reroutes) ? view.reroutes : [];
     if (!sources.length && !hosts.length && !reroutes.length) {
-      desc.textContent = '没有读到额度与转接：.team/quota-history.json、.team/hosts.json 与 .team/engagements.json 都不存在或读不到。点上面的「读取」再读一次。';
+      desc.textContent = '暂无记录';
       return sect;
     }
     const exhausted = sources.filter((item) => item.exhausted);
-    desc.textContent = `${sources.length} 个额度源` + (exhausted.length ? `，${exhausted.length} 个已用尽（${exhausted.map((item) => item.source).join('、')}）` : '，没有用尽的源')
-      + ` · ${reroutes.length} 条转接记录 · 采样于 ${quota.at ? quotaTime(quota.at) : '时间未知'} · 随「读取」手动更新，不轮询。`;
+    desc.textContent = [sources.length && `${sources.length} 个额度源`, exhausted.length && `${exhausted.length} 个上次不可用`, reroutes.length && `${reroutes.length} 条转接`, quota.at && quotaTime(quota.at)].filter(Boolean).join(' · ');
     const list = document.createElement('ul'); list.className = 'q-list';
     for (const item of sources) {
       const li = document.createElement('li'); li.className = 'q-row' + (item.exhausted ? ' q-out' : '');
       const top = document.createElement('p'); top.className = 'q-top';
       const dot = document.createElement('span'); dot.className = 'q-dot' + (item.exhausted ? ' q-dot-out' : '');
       const name = document.createElement('span'); name.className = 'q-name'; name.textContent = item.source || '（未命名源）';
-      top.append(dot, name, mmChip(item.exhausted ? '已用尽' : '可用', item.exhausted ? 'st-blocked' : 'ok'));
+      top.append(dot, name);
+      if (item.exhausted) top.append(mmChip('上次不可用', 'st-blocked'));
       li.append(top);
-      subLine(li, item.exhausted
-        ? '已用尽 · 重置 ' + quotaTime(item.resetAt)
-        : (item.usedPercent === null || item.usedPercent === undefined
-          ? '窗口用量未知' + (item.resetAt ? ' · 重置 ' + quotaTime(item.resetAt) : '')
-          : `已用 ${item.usedPercent}% · 重置 ${item.resetAt ? quotaTime(item.resetAt) : '时间未知'}`));
-      subLine(li, '余额 · ' + money(item.balance, item.currency));
+      if (Number.isFinite(item.usedPercent)) subLine(li, `已用 ${item.usedPercent}%`);
+      if (item.resetAt) subLine(li, '重置 ' + quotaTime(item.resetAt));
+      if (Number.isFinite(item.balance)) subLine(li, '余额 · ' + money(item.balance, item.currency));
       list.append(li);
     }
     for (const host of hosts) {
@@ -633,10 +630,11 @@
       const top = document.createElement('p'); top.className = 'q-top';
       const dot = document.createElement('span'); dot.className = 'q-dot' + (host.exhausted ? ' q-dot-out' : '');
       const name = document.createElement('span'); name.className = 'q-name'; name.textContent = host.label || host.id;
-      top.append(dot, name, mmChip(host.exhausted ? '额度源已用尽' : '额度源可用', host.exhausted ? 'st-blocked' : 'ok'));
+      top.append(dot, name);
+      if (host.exhausted) top.append(mmChip('额度源上次不可用', 'st-blocked'));
       if (host.parallel !== null && host.parallel !== undefined) top.append(mmChip('并行 ' + host.parallel, 'mm-task'));
       li.append(top);
-      subLine(li, `宿主 · ${host.id} · 额度源 ${host.quotaSource || host.provider || '未知'}`);
+      if (host.quotaSource || host.provider) subLine(li, '额度源 ' + (host.quotaSource || host.provider));
       if (host.price) {
         const price = host.price;
         subLine(li, '单价 · ' + (price.model ? price.model + ' · ' : '')

@@ -217,7 +217,7 @@ function sanitizeRun(raw) {
   const source = asObject(raw);
   if (!source) return null;
   return {
-    running: !!source.running,
+    running: source.running === true,
     stale: !!source.stale,
     idleSec: Number.isFinite(source.idleSec) ? source.idleSec : null,
     log: typeof source.log === 'string' ? source.log : '',
@@ -1097,6 +1097,11 @@ async function readHostConfig(root) {
   return asObject(data) && asObject(data.hosts) ? data : null;
 }
 
+function lastKnownStatus(status) {
+  // 保留离线时可查看的任务与项目资料，缓存中的心跳不能证明进程仍在执行。
+  return { ...status, workers: (status.workers || []).map(worker => worker.run
+    ? { ...worker, run: { ...worker.run, running: false, stale: true } } : worker) };
+}
 async function readStatus(root, runStatus) {
   const run = typeof runStatus === 'function' ? runStatus : runTeamStatus;
   const key = root.toLowerCase();
@@ -1107,7 +1112,7 @@ async function readStatus(root, runStatus) {
     const failed = cacheRead(statusFailCache, key, STATUS_FAIL_TTL_MS, now);
     if (failed) {
       const lastOk = statusCache.get(key);
-      if (lastOk) return lastOk.value;
+      if (lastOk) return lastKnownStatus(lastOk.value);
       throw failed;
     }
   }
@@ -1120,7 +1125,7 @@ async function readStatus(root, runStatus) {
   } catch (error) {
     const cached = statusCache.get(key);
     if (run === runTeamStatus) cacheWrite(statusFailCache, key, error, 0, now);
-    if (cached) return cached.value;
+    if (cached) return lastKnownStatus(cached.value);
     throw error;
   }
 }
@@ -1128,7 +1133,7 @@ async function readStatus(root, runStatus) {
 async function runTeamStatus(root) {
   const cli = cliPath();
   if (!cli || !(await fsp.stat(cli).catch(() => null))) {
-    throw new Error('未找到 team CLI。请检查 project-team-pm 的 npm link 或 TEAM_PM_CLI。');
+    throw new Error('未找到 Schlenk。请在设置的扩展页检查命令行路径。');
   }
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
   delete env.NODE_OPTIONS;

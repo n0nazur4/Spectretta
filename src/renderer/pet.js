@@ -403,7 +403,7 @@
       const values = models.filter((m) => m.group === w.key).map((m) => Math.round(100 - m.usedPercent));
       const low = values.length ? Math.min(...values) : Math.round(100 - w.usedPercent);
       const high = values.length ? Math.max(...values) : low;
-      return `${names[w.key] || w.label} ${low}${low === high ? '' : '–' + high}%`;
+      return `${names[w.key] || w.label} ${high <= 1 ? '不可用' : low + (low === high ? '' : '–' + high) + '%'}`;
     });
     return [
       { t: `剩余 ${groups.join(' · ')}`, s: 'S', w: true, c: s.windows.some((w) => w.usedPercent >= warnPercent) ? '#e0433f' : '' },
@@ -416,8 +416,7 @@
   function bubbleStaleNote(s) {
     if (!s.stale) return null;
     if (!s.ok || s.error) return window.PetUsage.staleNote(s, null);
-    const clock = window.PetUsage.snapshotClock(s.at);
-    return clock ? `快照截至 ${clock}，稍后自动更新` : '最近快照，稍后自动更新';
+    return window.PetUsage.recordTime(s);
   }
 
   function buildPages() {
@@ -449,8 +448,12 @@
       const source = cfgP.find((p) => p.id === portrait.providerId);
       if (source) ordered.unshift(source);
     }
+    const seenWallets = new Set();
     for (const p of ordered) {
-      const s = data.snapshots[p.id]; if (!s) continue;
+      const s = data.snapshots[p.id]; if (!s || (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length)) continue;
+      const wallet = window.PetUsage.walletIdentity(p, s);
+      if (wallet && seenWallets.has(wallet)) continue;
+      if (wallet) seenWallets.add(wallet);
       const led = data.ledgers[p.id];
       const ek = window.PetUsage.errorKind(s.error);
       const statusText = portrait?.providerId === p.id
@@ -476,7 +479,7 @@
         out.push({ pid: p.id, lines: [{ t: name, s: 'A' }, ...geminiQuotaLines(s, Number(p.warnPercent) || 90, staleText)] });
         continue;
       }
-      if (current && (route.mode === 'matched' || window.PetUsage.isRelay(p, s))) {
+      if (current && (window.PetUsage.isRelay(p, s) || (route.mode === 'matched' && Number.isFinite(s.balance)))) {
         const metric = window.PetUsage.relayMetric(s, led);
         const value = metric.value;
         // 不可查询时用设置页同一个指标名（账户余额 / 累计已用），不再自造「余额不可查询」。
@@ -491,21 +494,39 @@
         const t = fmtMoney(s.balance, s.currency);
         out.push({ pid: p.id, lines: [{ t: plain + ' 余额', s: 'A' }, { t, s: amountStyle(t), roll: s.balance, cur: s.currency }, { t: staleText || (led && Number.isFinite(led.todayUsage) ? '今日已用 ' + fmtMoney(led.todayUsage, s.currency) : ''), s: 'C' }] });
       } else if (s.windows && s.windows.length) {
-        const windows = minimaxWeeklyOnly(p)
-          ? s.windows.filter((w) => !(w.key === '5h' || String(w.label || '').includes('5小时')))
-          : s.windows;
+        let windows = window.PetUsage.quotaWindows(p, s).filter(w => !w.expired);
+        if (minimaxWeeklyOnly(p)) windows = windows.filter(w => w.key !== '5h');
+        const scope = w => {
+          if (p.type === 'codex' && ['primary', 'secondary'].includes(w.key)) return 'codex';
+          if (p.type === 'minimax' && ['5h', 'weekly'].includes(w.key)) return 'plan';
+          return p.type === 'zhipu' && w.windowMinutes ? /(?:积分|Token|MCP|额度)$/i.exec(w.label)?.[0] : '';
+        };
+        const blocked = new Map();
         for (const w of windows) {
-          const left = w.resetsAt ? fmtLeft(w.resetsAt - Date.now() / 1000) : '';
+          if (!scope(w) || !window.PetUsage.windowUnavailable(w)) continue;
+          const old = blocked.get(scope(w));
+          if (!old || (w.resetsAt || 0) > (old.resetsAt || 0)) blocked.set(scope(w), w);
+        }
+        windows = windows.filter(w => !blocked.has(scope(w)) || blocked.get(scope(w)) === w);
+        for (const w of windows) {
+          const left = w.resetsAt > Date.now() / 1000 ? fmtLeft(w.resetsAt - Date.now() / 1000) : '';
           const warn = w.usedPercent >= (Number(p.warnPercent) || 90);
           const rem = Number.isFinite(w.remaining) ? `剩 ${w.remaining.toLocaleString()}` : '';
-          const sub = statusText || [rem ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后${w.resetsAtLabel || '重置'}` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
-          out.push({ pid: p.id, lines: [{ t: `${plain} ${w.label}`, s: 'A' }, { t: rem || `已用 ${Math.round(w.usedPercent)}%`, s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
+          const sub = staleText || [rem ? `已用 ${Math.round(w.usedPercent)}%` : '', left ? `${left}后${w.resetsAtLabel || '重置'}` : ''].filter(Boolean).join(' · ') || (s.plan ? String(s.plan).toUpperCase() : '');
+          out.push({ pid: p.id, lines: [{ t: `${plain} ${w.label}`, s: 'A' }, { t: window.PetUsage.windowUnavailable(w) ? (s.stale ? '上次已不可用' : '不可用') : rem || `已用 ${Math.round(w.usedPercent)}%`, s: 'P', c: warn ? '#e0433f' : '' }, { t: sub, s: 'C', w: sub.length > 16 }] });
+        }
+      }
+      if (p.type === 'qoder') {
+        const packs = [s.extra?.addOn && { ...s.extra.addOn, name: '加量包' }, ...(s.extra?.dedicated || [])];
+        for (const pack of packs) {
+          if (!pack?.available || !Number.isFinite(pack.remaining)) continue;
+          out.push({ pid: p.id, lines: [{ t: pack.name || '专属包', s: 'A' },
+            { t: '剩 ' + pack.remaining.toLocaleString(), s: 'P' }, { t: staleText || '', s: 'C' }] });
         }
       }
       if (Number.isFinite(s.granted) && s.granted > 0) out.push({ pid: p.id, lines: [{ t: plain + ' 赠送余额', s: 'A' }, { t: fmtMoney(s.granted, s.currency), s: 'P' }, { t: Number.isFinite(s.toppedUp) ? '充值余额 ' + fmtMoney(s.toppedUp, s.currency) : '', s: 'C' }] });
       if (!window.PetUsage.isRelay(p, s) && Number.isFinite(s.extra && s.extra.total) && !s.extra.unlimited) out.push({ pid: p.id, lines: [{ t: plain + ' 令牌额度', s: 'A' }, { t: fmtMoney(s.extra.total, s.currency), s: 'P' }, { t: Number.isFinite(s.extra.used) ? '累计已用 ' + fmtMoney(s.extra.used, s.currency) : '', s: 'C' }] });
-      const updated = s.at;
-      if (s.stale || s.source === 'session-log') out.push({ pid: p.id, lines: [{ t: plain + ' 数据来源', s: 'A' }, { t: staleText || '本地会话记录', s: 'S', w: true }, { t: updated ? new Date(updated).toLocaleTimeString() + ' 记录' : '时间未知', s: 'C' }] });
+
       // DeepSeek（DSH 模式）：额度后面紧跟峰谷时段页
       if (p.type === 'deepseek' && character === 'deepseek') { const pk = peakPage(); if (pk) out.push(pk); }
     }

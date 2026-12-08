@@ -1,6 +1,8 @@
 'use strict';
 
 const fs = require('node:fs');
+const { quotaWindows, walletIdentity } = require('../shared/usage');
+const { quotaSourceIdentity } = require('./quota-route');
 const path = require('node:path');
 
 const HOUR = 3600000;
@@ -27,25 +29,86 @@ function* codexRollouts(codexHome) {
   }
 }
 
-function codexTurnActive(codexHome, now = Date.now()) {
+const activityCache = new Map();
+
+function codexActivity(file, stat) {
+  const cached = activityCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtime === stat.mtimeMs) return cached;
+  const extending = cached && stat.size > cached.size && stat.size - cached.offset <= CODEX_LOG_TAIL_BYTES;
+  let start = extending ? cached.offset : Math.max(0, stat.size - CODEX_LOG_TAIL_BYTES);
+  let bytes = readCodexBytes(file, start, stat.size - start);
+  // A long-running tool can put the lifecycle event outside the last megabyte.
+  // Read further only when establishing a baseline. Subsequent polls read complete appended lines.
+  if (!extending && start && !/"(?:task_started|task_complete|turn_aborted)"/.test(bytes.toString())) {
+    const earlier = Math.max(0, stat.size - 8 * CODEX_LOG_TAIL_BYTES);
+    bytes = Buffer.concat([readCodexBytes(file, earlier, start - earlier), bytes]);
+    start = earlier;
+  }
+  let cwd = extending ? cached.cwd : '';
+  if (!extending && start) {
+    const head = readCodexLog(file, 0, Math.min(stat.size, 65536)).split('\n', 1)[0];
+    try { const row = JSON.parse(head); if (row.type === 'session_meta') cwd = row.payload?.cwd || ''; } catch {}
+  }
+  let running = extending ? cached.running : false;
+  let at = extending ? cached.at : 0;
+  const end = bytes.lastIndexOf(10) + 1;
+  const offset = start + end;
+  const lines = bytes.toString('utf8', 0, end).split('\n');
+  if (!extending && start) lines.shift();
+  for (const line of lines) {
+    if (!/"(?:session_meta|turn_context|event_msg|response_item)"/.test(line)) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const payload = event.payload || {};
+    if (event.type === 'session_meta' || event.type === 'turn_context') {
+      if (typeof payload.cwd === 'string') cwd = payload.cwd;
+      continue;
+    }
+    if (event.type === 'event_msg') {
+      if (payload.type === 'task_started') { running = true; at = 0; }
+      if (payload.type === 'task_complete' || payload.type === 'turn_aborted') running = false;
+      if (!/^(?:task_started|agent_message|agent_reasoning|token_count|exec_command_begin|exec_command_end|patch_apply_begin|patch_apply_end)$/.test(payload.type)) continue;
+    } else if (event.type !== 'response_item' || !/^(?:function_call|function_call_output|custom_tool_call|custom_tool_call_output|reasoning|message)$/.test(payload.type)) continue;
+    if (running) {
+      const time = Date.parse(event.timestamp);
+      // Early rollout formats omitted timestamps. Touching the file cannot extend its creation time.
+      const fallback = stat.birthtimeMs;
+      at = Math.max(at, Number.isFinite(time) ? time : fallback);
+    }
+  }
+  const result = { running, cwd, at, size: stat.size, offset, mtime: stat.mtimeMs };
+  activityCache.delete(file);
+  activityCache.set(file, result);
+  if (activityCache.size > 128) activityCache.delete(activityCache.keys().next().value);
+  return result;
+}
+
+function codexTurnActive(codexHome, now = Date.now(), projectRoot = '') {
   for (const file of codexRollouts(codexHome)) {
     try {
       const stat = fs.statSync(file);
-      if (stat.mtimeMs >= now - CODEX_LOG_IDLE_MS) {
-        const latest = codexTurnEvents(file, stat).next().value;
-        if (latest?.payload.type === 'task_started') return true;
+      if (stat.mtimeMs < now - CODEX_LOG_IDLE_MS) continue;
+      const turn = codexActivity(file, stat);
+      if (!turn.running || turn.at < now - CODEX_LOG_IDLE_MS || turn.at > now + 5000) continue;
+      if (projectRoot) {
+        if (!turn.cwd || !path.isAbsolute(turn.cwd)) continue;
+        const relative = path.relative(projectRoot, turn.cwd);
+        if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) continue;
       }
+      return true;
     } catch (_) { /* Rollout files can move while Codex is running. */ }
   }
   return false;
 }
 
-function readCodexLog(file, start, size) {
+function readCodexLog(file, start, size) { return readCodexBytes(file, start, size).toString('utf8'); }
+
+function readCodexBytes(file, start, size) {
   const fd = fs.openSync(file, 'r');
   try {
     const buffer = Buffer.alloc(size);
     const bytes = fs.readSync(fd, buffer, 0, buffer.length, start);
-    return buffer.toString('utf8', 0, bytes);
+    return buffer.subarray(0, bytes);
   } finally { fs.closeSync(fd); }
 }
 
@@ -156,33 +219,38 @@ function sameWindow(prior, current) {
     && Math.abs(prior.resetsAt - current.resetsAt) <= 5;
 }
 
-function metrics(s) {
+function metrics(provider, s) {
   const money = Number.isFinite(s.usedTotal) ? ['used', s.usedTotal, s.currency || 'USD']
     : Number.isFinite(s.balance) ? ['balance', -s.balance, s.currency] : null;
   if (money) {
     const [key, value, currency] = money;
     return [{ key, value, currency, kind: 'money', granted: s.granted }];
   }
-  const windows = (s.windows || []).filter((w) => !w.expired && w.key !== 'context' && w.key !== 'work' && Number.isFinite(w.usedPercent));
+  const windows = quotaWindows(provider, s).filter(w => !w.expired && Number.isFinite(w.usedPercent));
   const ordered = [...windows.filter((w) => w.key === 'primary'), ...windows.filter((w) => w.key !== 'primary')];
   return ordered.map((w) => ({ key: w.key, value: w.usedPercent, kind: 'window', label: w.label, resetsAt: w.resetsAt, windowMinutes: w.windowMinutes, total: w.total }));
 }
 
 function createUsageRateTracker() {
   const history = new Map();
+  const bindings = new Map();
 
   function sample(provider, snapshot, intervalSec, now = Date.now()) {
     if (!snapshot || !snapshot.ok || snapshot.stale) {
+      bindings.delete(provider.id);
       history.delete(provider.id);
       return;
     }
     const at = Number.isFinite(snapshot.at) ? snapshot.at : now;
-    const identity = JSON.stringify(provider);
-    const previous = history.get(provider.id);
-    const comparable = previous?.identity === identity && previous.source === snapshot.source
-      && previous.relay === snapshot.relay;
+    const wallet = walletIdentity(provider, snapshot);
+    const key = wallet || provider.id;
+    const identity = quotaSourceIdentity(provider);
+    bindings.set(provider.id, { key, identity });
+    const previous = history.get(key);
+    const comparable = previous && (wallet || (previous.identity === identity && previous.source === snapshot.source
+      && previous.relay === snapshot.relay));
     const cutoff = now - observationMs(intervalSec);
-    const series = metrics(snapshot).map((metric) => {
+    const series = metrics(provider, snapshot).map((metric) => {
       const prior = comparable && previous.series.find((item) => item.key === metric.key);
       const current = { ...metric, at, intervals: [] };
       if (!prior || prior.kind !== metric.kind || prior.currency !== metric.currency
@@ -197,17 +265,21 @@ function createUsageRateTracker() {
       current.intervals.push({ start: prior.at, end: at, delta: metric.value - prior.value });
       return current;
     });
-    history.set(provider.id, { identity, source: snapshot.source, relay: snapshot.relay, series });
+    history.set(key, { identity, source: snapshot.source, relay: snapshot.relay, series });
   }
 
   function rates(providers, intervalSec, now = Date.now()) {
     const activeIds = new Set(providers.map((provider) => provider.id));
-    for (const id of history.keys()) if (!activeIds.has(id)) history.delete(id);
+    for (const id of bindings.keys()) if (!activeIds.has(id)) bindings.delete(id);
+    const activeKeys = new Set([...bindings.values()].map(b => b.key));
+    for (const key of history.keys()) if (!activeKeys.has(key)) history.delete(key);
     const duration = observationMs(intervalSec);
     const out = {};
     for (const provider of providers) {
-      const entry = history.get(provider.id);
-      if (!entry || entry.identity !== JSON.stringify(provider)) continue;
+      const binding = bindings.get(provider.id);
+      if (!binding || binding.identity !== quotaSourceIdentity(provider)) continue;
+      const entry = history.get(binding.key);
+      if (!entry) continue;
       for (const metric of entry.series) {
         if (metric.resetsAt && metric.resetsAt * 1000 <= now) continue;
         const intervals = metric.intervals.filter((interval) => interval.end > now - duration);
@@ -229,7 +301,10 @@ function createUsageRateTracker() {
     return out;
   }
 
-  return { sample, rates };
+  function share(provider, wallet) {
+    bindings.set(provider.id, { key: wallet, identity: quotaSourceIdentity(provider) });
+  }
+  return { sample, share, rates };
 }
 
 module.exports = { codexTurnActive, createCodexCompletionTracker, createUsageRateTracker };

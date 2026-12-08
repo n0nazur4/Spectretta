@@ -709,7 +709,7 @@ test('T-158 B: the bubble stale note stays short and provider-independent, so it
   const note = bubbleStaleNote({ ok: true, stale: true, at, error: null }, { name: 'Qoder' });
   assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
   assert.match(note, /13:16/, 'the as-of time must survive');
-  assert.match(note, /自动更新/, 'the auto-update promise must survive');
+  assert.match(note, /12月7日/, 'the record date must survive');
   assert.doesNotMatch(note, /Qoder/, 'the provider name already sits on the page title line');
   // 供应商名再长也不能把气泡文案撑长。
   assert.equal(bubbleStaleNote({ ok: true, stale: true, at, error: null }, { name: 'x'.repeat(60) }).length, note.length);
@@ -766,11 +766,11 @@ test('T-162 A: the bubble pages get their stale note from bubbleStaleNote, never
   vm.runInContext(petSource.slice(petSource.indexOf('  function amountStyle('), petSource.indexOf('  function randomLines(')), ctx);
   const pages = JSON.parse(vm.runInContext('JSON.stringify(buildPages())', ctx));
   const copy = pages.flatMap((page) => page.lines.map((line) => line.t));
-  const notes = copy.filter((text) => text.includes('自动更新'));
+  const notes = copy.filter((text) => text.includes('记录'));
 
-  assert.ok(notes.length > 0, 'a stale snapshot must still say when it updates');
+  assert.ok(notes.length > 0, 'a stale snapshot must show its observation date');
   for (const note of notes) {
-    assert.equal(note, '快照截至 13:16，稍后自动更新', 'the call site must use the short bubble note');
+    assert.equal(note, require('../src/shared/usage').recordTime({at}), 'the call site must use the short bubble note');
     assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
   }
   assert.ok(!copy.some((text) => text.includes('下次取数后自动更新')),
