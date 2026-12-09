@@ -213,6 +213,58 @@ test('CLI prefers live usage; Models remains the fallback when the CLI is missin
   }
 });
 
+test('force refresh bypasses the coalesced cache and reopen keeps CLI source plus observation time', async () => {
+  let calls = 0;
+  let now = observed;
+  let cli = parseCliUsage(cliJson());
+  const fetch = createProvider({
+    readCli: async () => { calls++; return cli; },
+    readModels: async () => { throw new Error('models unused'); },
+    clock: () => now,
+  });
+  const first = await fetch(provider);
+  assert.equal(first.ok, true);
+  assert.equal(first.source, 'cli');
+  assert.equal(first.extra.source, 'cli');
+  assert.equal(calls, 1);
+  now += 5000;
+  assert.equal((await fetch(provider)).at, observed);
+  assert.equal(calls, 1);
+  now += 1000;
+  const forced = await fetch(provider, { force: true, previousSnapshot: first });
+  assert.equal(calls, 2);
+  assert.equal(forced.source, 'cli');
+  assert.equal(forced.at, observed);
+
+  const later = observed + 3600000;
+  const restarted = await createProvider({
+    readCli: async () => parseCliUsage(cliJson()),
+    readModels: async () => null,
+    clock: () => later,
+  })(provider, { previousSnapshot: JSON.parse(JSON.stringify(first)) });
+  assert.equal(restarted.ok, true);
+  assert.equal(restarted.source, 'cli');
+  assert.equal(restarted.extra.source, 'cli');
+  assert.equal(restarted.at, observed);
+  assert.equal(restarted.stale, true);
+});
+
+test('temporary CLI failures keep account continuity for retention while still reporting the failure', async () => {
+  const prior = {
+    ok: true, accountKey: account, at: observed, source: 'cli',
+    windows: parseCliUsage(cliJson()).windows,
+  };
+  const failed = await createProvider({
+    readCli: async () => ({ reason: 'cli-timeout' }),
+    readModels: async () => null,
+    clock: () => observed + 60000,
+  })(provider, { previousSnapshot: prior });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.extra.reason, 'cli-timeout');
+  assert.equal(failed.accountKey, account);
+  assert.equal(failed.discardPrevious, false);
+});
+
 test('resolveAgyPath honors AGY_PATH and the default LocalAppData install location', () => {
   const path = require('node:path');
   const fake = path.join(process.env.TEMP || '/tmp', 'agy-fake-binary');

@@ -289,8 +289,8 @@ function createProvider(readOrOpts, clockMaybe = Date.now) {
   const clock = opts.clock || Date.now;
   let inFlight, sample, retryAt = 0, previous;
 
-  async function observe() {
-    if (clock() >= retryAt) {
+  async function observe(force = false) {
+    if (force || clock() >= retryAt) {
       if (!inFlight) {
         inFlight = Promise.resolve().then(async () => {
           let cli = null;
@@ -318,19 +318,29 @@ function createProvider(readOrOpts, clockMaybe = Date.now) {
     return sample;
   }
 
+  function adoptPrevious(ctx, accountKey, now) {
+    const last = ctx.previousSnapshot;
+    if (!last?.ok || !Array.isArray(last.windows) || !Number.isFinite(last.at) || last.at > now) return null;
+    if (accountKey && last.accountKey && accountKey !== last.accountKey) return null;
+    return {
+      accountKey: accountKey || last.accountKey || null,
+      at: last.at,
+      windows: last.windows,
+      signature: windowSignature(last.windows),
+    };
+  }
+
   return async function fetchSnapshot(provider, ctx = {}) {
-    const data = await observe();
+    const data = await observe(ctx.force === true);
     const now = clock();
     const s = { ...base(provider), kind: 'window', source: data?.source === 'cli' ? 'cli' : 'local', at: now };
     let accountKey = /^[a-f0-9]{64}$/.test(data?.accountKey || '') ? data.accountKey : null;
-    if (!accountKey && data?.source === 'cli' && /^[a-f0-9]{64}$/.test(ctx.previousSnapshot?.accountKey || '')) {
+    // Keep account continuity for CLI successes and temporary failures so reopen/retry can retain history.
+    if (!accountKey && /^[a-f0-9]{64}$/.test(ctx.previousSnapshot?.accountKey || '')) {
       accountKey = ctx.previousSnapshot.accountKey;
     }
-    if (accountKey && previous?.accountKey !== accountKey) {
-      const last = ctx.previousSnapshot;
-      previous = last?.ok && last.accountKey === accountKey && Number.isFinite(last.at) && last.at <= now && Array.isArray(last.windows)
-        ? { accountKey, at: last.at, windows: last.windows, signature: windowSignature(last.windows) } : null;
-    }
+    if (!previous) previous = adoptPrevious(ctx, accountKey, now);
+    else if (accountKey && previous.accountKey !== accountKey) previous = adoptPrevious(ctx, accountKey, now);
     const windows = Array.isArray(data?.windows) && data.windows.length
       ? data.windows
       : (accountKey ? parseWindows(data.pools, now, previous) : []);

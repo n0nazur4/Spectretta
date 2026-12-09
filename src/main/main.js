@@ -1268,7 +1268,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     const requestedSources = list.map((p) => JSON.stringify(p));
     const credentialRevisions = list.map(claudeCredentialRevision);
     const results = await Promise.all(list.map((p) => providers.fetchSnapshot(p, p.type === 'antigravity'
-      ? { wantModels, previousSnapshot: state.data.snapshots[p.id] } : { wantModels })));
+      ? { wantModels, force, previousSnapshot: state.data.snapshots[p.id] } : { wantModels })));
     syncQuotaRoutes();
     const active = enabledProviders();
     const activeById = new Map(active.map((provider) => [provider.id, provider]));
