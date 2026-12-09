@@ -10,6 +10,8 @@ const {
   readFirstRecord,
   desktopSubagentMeta,
   sameOrInside,
+  legacyProjectAlias,
+  sameProjectFamily,
   turnState,
   ticketItems,
   titleOf,
@@ -532,4 +534,71 @@ test('Codex 工单点击走线程深链，非法 id 不打开', async () => {
     throw new Error('should not open ticket id');
   });
   assert.equal(byTicketId, false);
+});
+
+test('T-275：ai-pet 别名与同仓工作树仍挂到 Spectretta 项目芯片', () => {
+  assert.equal(
+    legacyProjectAlias('D:\\01_Projects\\Active\\ai-pet'),
+    'D:\\01_Projects\\Active\\Spectretta',
+  );
+  assert.equal(
+    legacyProjectAlias('D:\\01_Projects\\Active\\ai-pet.wt\\w-m-major-core'),
+    'D:\\01_Projects\\Active\\Spectretta.wt\\w-m-major-core',
+  );
+  const root = 'D:\\01_Projects\\Active\\Spectretta';
+  assert.equal(sameProjectFamily(root, 'D:\\01_Projects\\Active\\ai-pet'), true);
+  assert.equal(sameProjectFamily(root, 'E:\\07_Study\\School\\微机'), false);
+  assert.equal(
+    sameProjectFamily(root, 'D:\\01_Projects\\.flasks\\Spectretta\\w-m-demo', {
+      sameRepo: (a, b) => /spectretta/i.test(a) && /flasks/i.test(b),
+    }),
+    true,
+  );
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-t275-'));
+  const day = path.join(home, 'sessions', '2026', '12', '10');
+  fs.mkdirSync(day, { recursive: true });
+  const now = Date.now();
+  const stamp = (ms) => new Date(now - ms).toISOString();
+  writeRollout(day, 'rollout-legacy-ai-pet.jsonl', subagentMeta(
+    '01a2557b-1128-7171-8e70-22654a27f0f3',
+    'D:\\01_Projects\\Active\\ai-pet',
+    'Cicero',
+    '01a253aa-777a-7333-a77b-493998ac88ec',
+  ), [
+    { timestamp: stamp(2000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-legacy' } },
+    { timestamp: stamp(500), type: 'event_msg', payload: { type: 'agent_message' } },
+  ]);
+  writeRollout(day, 'rollout-flask.jsonl', subagentMeta(
+    '01a2564f-68cb-7462-a8f8-09ae501c87ab',
+    'D:\\01_Projects\\.flasks\\Spectretta\\w-m-demo',
+    'Boyle',
+    '01a253aa-777a-7333-a77b-493998ac88ec',
+  ), [
+    { timestamp: stamp(1500), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-flask' } },
+    { timestamp: stamp(400), type: 'event_msg', payload: { type: 'agent_message' } },
+  ]);
+  writeRollout(day, 'rollout-other.jsonl', subagentMeta(
+    '01a25643-3029-7a53-ba87-fc8b85526369',
+    'E:\\07_Study\\School\\微机',
+    'Newton',
+    '01a25be0-4e89-7f50-8998-19cd4556c274',
+  ), [
+    { timestamp: stamp(1000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-other' } },
+    { timestamp: stamp(300), type: 'event_msg', payload: { type: 'agent_message' } },
+  ]);
+
+  const items = ticketItems({
+    home,
+    projectRoot: root,
+    now,
+    sameRepo: (a, b) => {
+      const key = (p) => String(p || '').toLowerCase().replace(/\\/g, '/');
+      return key(a).includes('/active/spectretta') && key(b).includes('/.flasks/spectretta/');
+    },
+  });
+  const ids = new Set(items.map((item) => item.sessionId));
+  assert.equal(ids.has('01a2557b-1128-7171-8e70-22654a27f0f3'), true, '旧 ai-pet cwd 应收录');
+  assert.equal(ids.has('01a2564f-68cb-7462-a8f8-09ae501c87ab'), true, '同仓 flasks cwd 应收录');
+  assert.equal(ids.has('01a25643-3029-7a53-ba87-fc8b85526369'), false, '无关项目仍排除');
 });
