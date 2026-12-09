@@ -48,7 +48,7 @@ function claudeWinSpec(dual = false) {
 }
 // VS Code 系编辑器：把文件夹当参数就能打开工作区（已开着也会转给现有实例）
 // DSH / ZCode 使用显式开关；WorkBuddy 与编辑器接受目录参数。
-const FOLDER_APPS = /^(code|cursor|windsurf|kiro|trae( cn)?|qoder( ide)?|codebuddy|workbuddy|zcode|dsh (?:desktop|next))\.exe$/i;
+const FOLDER_APPS = /^(code|cursor|windsurf|kiro|trae( cn)?|qoder( ide)?|codebuddy|workbuddy|zcode|dsh (?:desktop|next)|antigravity)\.exe$/i;
 
 // 每个角色的默认启动方式；用户可在设置里覆盖（config.launch[characterId]）
 function defaults() {
@@ -278,6 +278,19 @@ async function launch(characterId, userLaunch, { cwd = '', prompt = '', session 
     }
   }
   try {
+    // Antigravity 桌面版不吃工作区参数；有 agy CLI 时用 --add-dir / -i 打开项目并预填接手指令。
+    if (characterId === 'antigravity' && (ws || prompt)) {
+      const agy = findCommand('agy');
+      if (agy) {
+        const args = [];
+        if (ws) args.push('--add-dir', ws);
+        if (prompt) args.push('-i', prompt);
+        const wt = path.join(HOME, 'AppData', 'Local', 'Microsoft', 'WindowsApps', 'wt.exe');
+        if (exists(wt)) await run(wt, ['-w', 'new', ...(ws ? ['-d', ws] : []), agy, ...args]);
+        else await run('cmd.exe', ['/c', 'start', '""', ...(ws ? ['/d', ws] : []), agy, ...args]);
+        return { ok: true, message: prompt ? '已请求 Antigravity CLI 打开项目并预填接手指令' : '已请求 Antigravity CLI 打开工作区', workspaceRequested: !!ws, draftPrepared: !!prompt, route: 'agy-cli' };
+      }
+    }
     switch (spec.kind) {
       case 'app':
         if (!exists(spec.target)) { if (spec.fallbackUrl) { await shell.openExternal(spec.fallbackUrl); return { ok: true, message: '本地没装，打开网页版' }; } return { ok: false, message: '找不到 ' + spec.target }; }
