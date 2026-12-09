@@ -3566,6 +3566,7 @@ function transcriptDirs(kind, cfg = config.data) {
   if (kind === 'workbuddy') return [(cfg.agents || []).find(a=>a.id==='workbuddy')?.sessionHome || process.env.WORKBUDDY_HOME || path.join(homeDir(), '.workbuddy')];
   if (kind === 'zcode') return [(cfg.activity || {}).zcodeDir || process.env.ZCODE_HOME || path.join(homeDir(), '.zcode')];
   if (kind === 'minimax') return [((AGENT_PRESETS.find((a) => a.id === 'minimax-code') || {}).sessionDb) || path.join(homeDir(), '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite')];
+  if (kind === 'antigravity') return [((cfg.agents || []).find((a) => a.id === 'antigravity' && a.sessionDb) || AGENT_PRESETS.find((a) => a.id === 'antigravity') || {}).sessionDb || path.join(homeDir(), '.gemini', 'antigravity', 'conversation_summaries.db')];
   if (kind === 'qoder') return [((cfg.agents || []).find((a) => a.id === 'qoder' && a.dir) || AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir || path.join(homeDir(), '.qoder-cn', 'projects')];
   return activity.detectClaudeDirs(cfg.activity || {});
 }
