@@ -1,5 +1,10 @@
 # 更新记录
 
+## 2.0.46 · 2026-12-11
+
+- Codex 值守条识别旧 ai-pet 项目路径与同仓工作树，恢复所属项目的子 Agent 芯片。
+- 整合 Antigravity 会话转接、工作区启动及额度快照修复，并将 Codex 会话与立绘状态检查纳入默认回归和源码包。
+
 ## 2.0.45 · 2026-12-10
 
 - Antigravity 会话转接：可读本机 conversation_summaries / transcript，并按工作区启动。
