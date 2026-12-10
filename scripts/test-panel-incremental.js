@@ -538,7 +538,7 @@ test('T-085 cockpit keeps open state, scrollTop and focus when another lane chan
   assert.equal(run.stats.focused, summary, '焦点跨渲染存活');
 });
 
-test('T-085 readCockpit keeps the previous frame while reading and never leaves it blank', async () => {
+test('T-285 readCockpit keeps same-root frames inert while reading and discards cross-root frames', async () => {
   const model = cockpitModel();
   const run = bootCockpit(model);
   await renderCockpitOnce(run);
@@ -550,13 +550,14 @@ test('T-085 readCockpit keeps the previous frame while reading and never leaves 
   run.window.cockpit.read = () => new Promise((resolve) => { resolveRead = resolve; });
   run.document.querySelector('#project-form').fire('submit', { preventDefault() {} });
   await flush();
-  assert.ok(results.children.length > 0, '读取期间保留上一帧，不闪白');
+  assert.ok(results.children.length > 0, '同项目读取期间保留上一帧，不闪白');
+  assert.equal(results.inert, true, '读取期间暂停操作');
 
-  // 读取途中 root 被改：提前 return 也不得留下空白容器。
+  // 读取途中 root 被改：旧项目结果必须移除。
   run.document.querySelector('#project-root').value = 'C:/other';
   resolveRead(model);
   await flush(); await flush();
-  assert.ok(results.children.length > 0, 'root 变化提前返回时容器不为空');
+  assert.equal(results.children.length, 0, '换项目时移除上一帧');
 });
 
 test('T-085 cockpit first screen renders the view switcher with tree / map / big-map entries', async () => {

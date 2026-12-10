@@ -300,6 +300,7 @@ input[type=checkbox] { accent-color: var(--line); width: 14px; height: 14px; mar
 .cp-lane-working .cp-lane-count { background: color-mix(in srgb, var(--line) 12%, var(--color-surface)); color: var(--panel-accent-ink); }
 .cp-lane-landed .cp-lane-count { background: var(--panel-ok-soft); color: var(--panel-ok-ink); }
 .cp-lane-blocked .cp-lane-count { background: var(--panel-danger-soft); color: var(--panel-danger-ink); }
+.cp-lane:has(.cp-lane-empty) { display: none; }
 .cp-lane-empty { margin: 0 !important; padding: 2px 0 1px; color: var(--panel-ink-faint) !important; font-size: var(--font-size-2xs) !important; }
 .cp-cards { display: grid; gap: 4px; min-width: 0; }
 .cp-card { min-width: 0; max-width: 100%; border: 1px solid var(--panel-line); border-radius: var(--radius-md); background: var(--color-surface); padding: 5px 7px; transition: border-color var(--dur-panel), box-shadow var(--dur-panel), background-color var(--dur-panel); }
