@@ -426,6 +426,16 @@
     return window.PetUsage.recordTime(s);
   }
 
+  // 只有已确认的同一钱包可以共享余额。比较成功观测时间，失败重试时间不代表余额更新。
+  function walletSnapshotOrder(candidate, previous) {
+    const observedAt = (snapshot) => snapshot.at ? new Date(snapshot.at).getTime() : NaN;
+    const nextAt = observedAt(candidate), oldAt = observedAt(previous);
+    if (Number.isFinite(nextAt) && Number.isFinite(oldAt) && nextAt !== oldAt) return nextAt - oldAt;
+    if (Number.isFinite(nextAt) !== Number.isFinite(oldAt)) return Number(Number.isFinite(nextAt)) - Number(Number.isFinite(oldAt));
+    const fresh = (snapshot) => !!(snapshot.ok && !snapshot.stale && !snapshot.error);
+    return Number(fresh(candidate)) - Number(fresh(previous));
+  }
+
   function buildPages() {
     const out = [];
     const cfgP = quotaProviders();
@@ -447,19 +457,42 @@
       const source = cfgP.find((p) => p.id === portrait.providerId);
       if (source) ordered.unshift(source);
     }
+    const bestWallets = new Map();
+    for (const provider of [...ordered, ...cfgP.filter((p) => !ordered.includes(p))]) {
+      const snapshot = data.snapshots[provider.id];
+      if (!snapshot || (!snapshot.ok && !snapshot.stale)) continue;
+      const wallet = window.PetUsage.walletIdentity(provider, snapshot);
+      if (!wallet) continue;
+      const previous = bestWallets.get(wallet);
+      if (!previous || walletSnapshotOrder(snapshot, previous.snapshot) > 0) {
+        bestWallets.set(wallet, { provider, snapshot });
+      }
+    }
     const seenWallets = new Set();
     for (const p of ordered) {
       const s = data.snapshots[p.id];
-      if (!s || (!s.ok && !s.stale) || (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length)) continue;
+      if (!s) continue;
+      const current = toolTitle && p.id === currentId;
+      const name = sourceName(p, current ? toolTitle : shortName(p));
+      const statusText = portrait?.providerId === p.id
+        ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
+      if (!s.ok && !s.stale) {
+        if ((current && route.mode === 'matched') || window.PetUsage.isRelay(p, s) || sourceFamily(p) === 'relay') {
+          const reason = window.PetUsage.errorKind(s.error).label;
+          out.push({ pid: p.id, quotaSummary: true, lines: [
+            { t: name, s: 'A', w: true },
+            { t: statusText || '额度读取失败', s: 'S' },
+            { t: [current ? shortName(p) : quotaHostname(p), reason].filter(Boolean).join(' · '), s: 'C', w: true },
+          ] });
+        }
+        continue;
+      }
+      if (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length) continue;
       const wallet = window.PetUsage.walletIdentity(p, s);
       if (wallet && seenWallets.has(wallet)) continue;
       if (wallet) seenWallets.add(wallet);
       const led = data.ledgers[p.id];
-      const statusText = portrait?.providerId === p.id
-        ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
       const staleText = statusText || (p.type === 'antigravity' && s.stale ? window.PetUsage.recordTime(s) : bubbleStaleNote(s));
-      const current = toolTitle && p.id === currentId;
-      const name = sourceName(p, current ? toolTitle : shortName(p));
       if (p.type === 'gemini' && s.source === 'api-key') continue;
       if (p.type === 'gemini' && !s.relay && s.windows?.length) {
         const lines = geminiQuotaLines(s, Number(p.warnPercent) || 90, staleText);
@@ -467,13 +500,24 @@
         continue;
       }
       if (window.PetUsage.isRelay(p, s) || (current && (Number.isFinite(s.balance) || Number.isFinite(s.usedTotal)))) {
-        const metric = window.PetUsage.relayMetric(s, led);
+        const best = bestWallets.get(wallet);
+        const reading = best?.snapshot || s;
+        const source = best?.provider || p;
+        const metric = window.PetUsage.relayMetric(reading, data.ledgers[source.id]);
         if (!Number.isFinite(metric.value)) continue;
-        const t = fmtMoney(metric.value, s.currency);
-        out.push({ pid: p.id, lines: [
-          { t: current ? name : name + ' ' + metric.label, s: 'A', w: true },
-          { t, s: amountStyle(t), roll: metric.value, cur: s.currency },
-          { t: current ? relayHint(metric, p, staleText) : staleText || relayHint(metric, p, ''), s: 'C', w: true },
+        const t = fmtMoney(metric.value, reading.currency);
+        const shared = source.id !== p.id;
+        const routeStatus = statusText || (s.error || !s.ok
+          ? `${current ? '当前' : '本源'}刷新失败（${window.PetUsage.errorKind(s.error).label}）`
+          : s.stale ? `${current ? '当前' : '本源'}记录陈旧` : '');
+        const title = shared && current ? `${name} · ${shortName(p)}` : name;
+        const hint = shared
+          ? ['取自 ' + shortName(source) + (reading.stale ? '（缓存）' : ''), routeStatus].filter(Boolean).join(' · ')
+          : current ? relayHint(metric, p, staleText) : staleText || relayHint(metric, p, '');
+        out.push({ pid: p.id, quotaSummary: true, lines: [
+          { t: current ? title : title + ' ' + metric.label, s: 'A', w: true },
+          { t, s: amountStyle(t), roll: metric.value, cur: reading.currency },
+          { t: hint, s: 'C', w: true },
         ] });
         continue;
       }
@@ -580,7 +624,8 @@
 
   function findInfoPage(list, previous) {
     if (!previous) return 0;
-    return Math.max(0, list.findIndex((page) => page.pid === previous.pid && page.lines[0]?.t === previous.lines[0]?.t));
+    return Math.max(0, list.findIndex((page) => page.pid === previous.pid &&
+      ((page.quotaSummary && previous.quotaSummary) || page.lines[0]?.t === previous.lines[0]?.t)));
   }
 
   // ---------- 主气泡让位（T-073） ----------

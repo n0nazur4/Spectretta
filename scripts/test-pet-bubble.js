@@ -536,6 +536,57 @@ test('quota pages show verified metrics, keep source attribution, and preserve t
   assert.equal(ctx.pageIdx, 0);
 });
 
+test('T-286: a verified shared wallet uses its newest balance while keeping the focused route and failures visible', () => {
+  const provider = (id, walletGroup, extra = {}) => ({ id, name: id, type: 'newapi', baseUrl: 'https://relay.invalid/v1', enabled: true, walletGroup, ...extra });
+  const providers = [provider('A', 'shared'), provider('B', 'shared'), provider('C', 'separate'),
+    provider('D', '', { userId: 'alice' }), provider('E', '', { userId: 'bob' }),
+    provider('F', 'shared', { baseUrl: 'https://elsewhere.invalid/v1' }), provider('G', 'shared')];
+  const snap = (balance, at, extra = {}) => ({ ok: true, balance, at, currency: 'USD', ...extra });
+  const data = {
+    config: { providers }, ledgers: {}, activeProviders: providers.map(p => p.id),
+    quotaRoute: { mode: 'matched', tool: 'codex', id: 'A' },
+    currentHarness: { kind: 'exclusive', host: 'codex', label: 'Codex' },
+    snapshots: {
+      A: snap(0, 1000, { stale: true, error: 'network timeout', lastTry: 9000 }),
+      B: snap(12.5, 2000), C: snap(20, 2000), D: snap(30, 3000, { extra: { mode: 'user' } }),
+      E: snap(40, 4000, { extra: { mode: 'user' } }), F: snap(50, 5000), G: snap(60, 6000, { currency: 'EUR' }),
+    },
+  };
+  const ctx = vm.createContext({ data, character: 'codex', pages: [], pageIdx: 0, renderPage() {}, fmtMoney: (value, currency) => `${currency} ${value.toFixed(2)}`,
+    window: { PetUsage: require('../src/shared/usage') } });
+  for (const [start, end] of [
+    ['  function quotaProviders(', '  function updatePortrait('],
+    ['  function amountStyle(', '  function randomLines('],
+    ['  function refreshInfoPages(', '  function reportBubbleState('],
+  ]) vm.runInContext(petSource.slice(petSource.indexOf(start), petSource.indexOf(end)), ctx);
+  const pages = () => plain(vm.runInContext('buildPages()', ctx));
+  assert.deepEqual(pages().map(page => page.pid), ['A', 'C', 'D', 'E', 'F', 'G']);
+  assert.deepEqual(pages()[0].lines.map(line => line.t), ['Codex · A', 'USD 12.50', '取自 B · 当前刷新失败（网络失败）']);
+  data.snapshots.B = snap(0, 3000);
+  assert.equal(pages()[0].lines[1].t, 'USD 0.00');
+  data.snapshots.A = snap(8, 4000);
+  assert.equal(pages()[0].lines[1].t, 'USD 8.00');
+  data.snapshots.B = snap(9, 5000);
+  assert.equal(pages()[0].lines[1].t, 'USD 9.00');
+  assert.equal(pages()[0].lines[2].t, '取自 B');
+  data.snapshots.A = { ok: false, error: 'network timeout', stale: false };
+  assert.deepEqual(pages()[0].lines.map(line => line.t), ['Codex', '额度读取失败', 'A · 网络失败']);
+  assert.equal(pages()[1].pid, 'B', 'a failed first read does not prove two snapshots share a wallet');
+  data.activeProviders = ['A'];
+  assert.equal(pages().length, 1);
+  assert.equal(pages()[0].lines[1].t, '额度读取失败');
+  data.activeProviders = ['A', 'C'];
+  vm.runInContext('refreshInfoPages()', ctx);
+  ctx.pageIdx = 1;
+  data.snapshots.C = { ok: false, error: 'HTTP 401' };
+  vm.runInContext('refreshInfoPages()', ctx);
+  assert.equal(ctx.pageIdx, 1, 'background relay failure keeps the selected page');
+  assert.deepEqual(pages().map(page => page.lines[1].t), ['额度读取失败', '额度读取失败']);
+  data.activeProviders = [];
+  data.quotaRoute = { mode: 'unmatched', tool: 'codex' };
+  assert.deepEqual(pages(), [{ lines: [{ t: '还没有额度记录', s: 'A' }] }]);
+});
+
 // ---------------------------------------------------------------- D1 几何
 
 test('D1: bubble outline, anchors and box are untouched by the typography work', () => {
