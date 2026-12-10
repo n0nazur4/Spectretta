@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { randomUUID } = require('crypto');
+const { ConfigSecrets, ARCHIVE, credentialsChanged } = require('./config-secrets');
 
 const WIN_HOME = process.env.USERPROFILE || os.homedir();
 
@@ -133,23 +135,96 @@ function isConfigObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+function writeJsonAtomic(file, value) {
+  const tmp = file + '.tmp-' + randomUUID();
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (_) { /* renamed or already absent */ }
+  }
+}
+
 class JsonStore {
   constructor(file, defaults) {
     this.file = file;
     this.defaults = defaults;
     this.data = null;
     this._timer = null;
+    this.secrets = defaults === defaultConfig ? new ConfigSecrets() : null;
+    this._needsConfigReload = false;
   }
-  load() {
+
+  _migrateConfigFile(file) {
+    let bytes;
+    try { bytes = fs.readFileSync(file); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    let disk;
+    try { disk = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')); }
+    catch (_) { /* preserve exact bytes of malformed legacy files */ }
+    if (!isConfigObject(disk)) {
+      disk = this.secrets.archive(bytes);
+      writeJsonAtomic(file, disk);
+      return { disk, raw: null };
+    }
+    if (Object.hasOwn(disk, ARCHIVE)) return { disk, raw: null };
+    const protectedData = this.secrets.transform(disk, true);
+    if (protectedData !== disk) writeJsonAtomic(file, protectedData);
+    return { disk: protectedData, raw: this.secrets.transform(protectedData, false) };
+  }
+
+  _configArtifacts() {
+    const dir = path.dirname(this.file);
+    const name = path.basename(this.file);
+    let files;
+    try { files = fs.readdirSync(dir); }
+    catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
+    return files.filter((file) => file.startsWith(name + '.broken-') || file.startsWith(name + '.tmp-')
+      || file.startsWith(name + '.bak.tmp-')).map((file) => path.join(dir, file));
+  }
+
+  _loadProtectedConfig() {
     let raw = null;
-    try { raw = parseJsonFile(this.file); if (!isConfigObject(raw)) throw new Error('配置格式错误'); }
-    catch (e) {
-      if (e.code !== 'ENOENT') {
-        try { fs.copyFileSync(this.file, this.file + '.broken-' + Date.now(), fs.constants.COPYFILE_EXCL); } catch (_) { /* 保留原文件 */ }
-        console.error('JSON 文件异常，尝试恢复备份:', path.basename(this.file));
+    let needsReload = false;
+    for (const file of [this.file, this.file + '.bak', this.file + '.tmp']) {
+      try {
+        const candidate = this._migrateConfigFile(file);
+        raw ||= candidate?.raw;
+      } catch (_) {
+        if (!raw) needsReload = true;
+        console.error('配置凭据无法读取，已保留可恢复文件:', path.basename(file));
       }
-      try { raw = parseJsonFile(this.file + '.bak'); } catch (_) { raw = null; }
-      if (!isConfigObject(raw)) raw = null;
+    }
+    try {
+      for (const artifact of this._configArtifacts()) {
+        try { this._migrateConfigFile(artifact); }
+        catch (_) { console.error('配置恢复文件暂未迁移:', path.basename(artifact)); }
+      }
+    } catch (_) {
+      console.error('暂时无法检查配置恢复目录:', path.dirname(this.file));
+    }
+    this._needsConfigReload = needsReload;
+    return raw;
+  }
+
+  load() {
+    let raw = this.secrets ? this._loadProtectedConfig() : null;
+    if (!this.secrets) {
+      try { raw = parseJsonFile(this.file); if (!isConfigObject(raw)) throw new Error('配置格式错误'); }
+      catch (e) {
+        if (e.code !== 'ENOENT') {
+          try { fs.copyFileSync(this.file, this.file + '.broken-' + Date.now(), fs.constants.COPYFILE_EXCL); } catch (_) { /* 保留原文件 */ }
+          console.error('JSON 文件异常，尝试恢复备份:', path.basename(this.file));
+        }
+        try { raw = parseJsonFile(this.file + '.bak'); } catch (_) { raw = null; }
+        if (!isConfigObject(raw)) raw = null;
+      }
     }
     this.data = deepMerge(this.defaults(), raw || {});
     // 组件选择只认真实存盘值：旧版配置按当时生效的行为迁移，全新配置保持全部关闭。
@@ -177,6 +252,7 @@ class JsonStore {
     normalizeHandoffStyle(this.data);
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      if (this.secrets) return this._saveProtectedConfig();
       const tmp = this.file + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
       try { const prev = parseJsonFile(this.file); if (isConfigObject(prev)) fs.copyFileSync(this.file, this.file + '.bak'); } catch (_) { /* 首次保存或损坏文件不覆盖有效备份 */ }
@@ -184,6 +260,27 @@ class JsonStore {
       return true;
     } catch (e) { console.error('save failed', this.file, e.message); return false; }
   }
+  _saveProtectedConfig() {
+    if (this._needsConfigReload) throw new Error('须重新读取配置凭据才能保存');
+    const next = this.secrets.transform(this.data, true);
+    const previous = this._migrateConfigFile(this.file);
+    const backup = this._migrateConfigFile(this.file + '.bak');
+    this._migrateConfigFile(this.file + '.tmp');
+    for (const artifact of this._configArtifacts()) this._migrateConfigFile(artifact);
+
+    for (const snapshot of [previous, backup]) {
+      if (snapshot && !snapshot.raw) writeJsonAtomic(this.file + '.broken-' + randomUUID(), snapshot.disk);
+    }
+    // When credentials change, the recovery copy must not resurrect a revoked or cleared value.
+    if (previous?.raw && !credentialsChanged(previous.raw, this.data)) {
+      writeJsonAtomic(this.file + '.bak', previous.disk);
+    } else {
+      writeJsonAtomic(this.file + '.bak', next);
+    }
+    writeJsonAtomic(this.file, next);
+    return true;
+  }
+
   saveSoon() {
     clearTimeout(this._timer);
     this._timer = setTimeout(() => this.save(), 400);
