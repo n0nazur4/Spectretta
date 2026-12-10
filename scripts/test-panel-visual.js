@@ -766,7 +766,7 @@ test('acceptance cards put decisions and approved deliverables ahead of optional
   assert.match(card, /cpFact\(outcome, '结论', card\.summary\)/);
   assert.match(card, /cpFact\(outcome, '缺口', card\.gap\)/);
   assert.match(card, /card\.deliverablePath && window\.cockpit\?\.openAcceptanceDeliverable/);
-  assert.match(card, /openAcceptanceDeliverable\(\{\s*root: cockpitRoot, id: card\.id, source: card\.source, head: card\.head,\s*\}\)/);
+  assert.match(card, /openAcceptanceDeliverable\(\{\s*root, id: card\.id, source: card\.source, head: card\.head,\s*\}\)/);
   assert.ok(card.indexOf('body.append(cpAckBox(card))') < card.indexOf('body.append(evidence)'));
   assert.match(card, /evidence\.className = 'cp-evidence'/);
   assert.doesNotMatch(card, /evidence\.open\s*=/);
@@ -1493,7 +1493,7 @@ test('clicking a rail confirm item opens the cockpit confirm lane with that card
   assert.match(panelJs, /watch\.timer = setTimeout\(watch\.stop, 2500\)/);
   // 同一个入口连点时不能因为签名相同就停在别的视图/折叠状态。
   assert.match(panelJs, /const sameRoot = !hasTarget \|\| cockpitRoot === target\.root;/);
-  assert.match(panelJs, /const same = projectView\.open && signature === projectOpenSignature && !projectLoadFailed && sameRoot;/);
+  assert.match(panelJs, /const same = projectView\.open && signature === projectOpenSignature && !projectLoadFailed && !projectReading && sameRoot;/);
   assert.match(panelJs, /if \(projectMode === 'cockpit'\) \{/);
   assert.match(panelJs, /if \(card\) \{ selectCockpitCard\(card\); return; \}/);
 });
