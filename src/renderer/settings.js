@@ -728,26 +728,37 @@
     $('#import-tools').innerHTML = tools.length ? tools.map(toolRow).join('') : '';
     $('#import-all').classList.toggle('hidden', !importableItems().length);
   }
+  let importing = false;
   async function runImport(ids, opts = {}) {
-    if (!ids || !ids.length) return;
-    const choice = await resolveUnsaved('导入前要先处理设置页里未保存的更改。');
-    if (choice === 'cancel') return;
+    if (!ids || !ids.length || importing) return;
+    importing = true;
     const msg = $('#import-msg');
-    msg.textContent = '正在导入…';
     try {
+      const choice = await resolveUnsaved('导入前要先处理设置页里未保存的更改。');
+      if (choice === 'cancel') return;
+      msg.textContent = '正在导入…';
       const result = await window.pet.invoke('import:run', { ids, replace: !!opts.replace });
-      // 导入会在主进程改账号列表：整页 cfg / baseline 换成最新，避免之后「保存设置」把刚导入的账号覆盖掉。
-      cfg = await window.pet.invoke('config:get');
-      baseline = clone(cfg);
-      markClean();
+      // 导入已经写盘，更新设置页基线，避免后续保存覆盖刚导入的账号。
       setSaveState('ok', '✓ 已导入');
-      importSummary = result;
-      renderImport();
-      renderProviders(); renderAgents(); renderAgentPresets();
-      await scanEnvironment();
+      try {
+        cfg = await window.pet.invoke('config:get');
+        baseline = clone(cfg);
+        markClean();
+        importSummary = result;
+        renderImport();
+        renderProviders(); renderAgents(); renderAgentPresets();
+        await scanEnvironment();
+      } catch (_) {
+        msg.textContent = '导入已保存，设置页刷新失败。请重新打开设置页。';
+        return;
+      }
       const skipped = result.skipped || [];
       msg.textContent = skipped.length ? `${skipped.length} 项因为已有账号用的是另一个 Key，没有改动。` : '';
-    } catch (e) { msg.textContent = '导入失败：' + e.message; }
+    } catch (e) {
+      msg.textContent = '导入未完成：' + e.message;
+    } finally {
+      importing = false;
+    }
   }
   async function rescanImport() {
     $('#import-status').textContent = '正在扫描本机…';

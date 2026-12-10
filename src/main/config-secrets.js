@@ -6,6 +6,7 @@ const { spawnSync } = require('node:child_process');
 const FIELD = '$spectrettaDpapiV1';
 const ARCHIVE = '$spectrettaConfigArchiveV1';
 const PROVIDER_FIELDS = ['apiKey', 'accessToken', 'cookie'];
+const PROVIDER_URL_FIELDS = ['baseUrl', 'usageUrl'];
 
 function dpapi(values, operation) {
   if (process.platform !== 'win32') throw new Error('配置凭据需要 Windows 用户级加密');
@@ -39,6 +40,16 @@ function dpapi(values, operation) {
   return lines.map((line) => Buffer.from(line, 'base64'));
 }
 
+function isPrivateProviderUrl(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return !!(url.username || url.password || url.search);
+  } catch (_) {
+    return false;
+  }
+}
+
 function credentialSlots(config) {
   const slots = [];
   for (const provider of Array.isArray(config.providers) ? config.providers : []) {
@@ -46,6 +57,16 @@ function credentialSlots(config) {
       for (const field of PROVIDER_FIELDS) {
         if (Object.hasOwn(provider, field)) slots.push([provider, field]);
       }
+      for (const field of PROVIDER_URL_FIELDS) {
+        if (isSealed(provider[field]) || isPrivateProviderUrl(provider[field])) slots.push([provider, field]);
+      }
+      // Older relay imports derived the display name from the supplied URL, including its query.
+      const base = provider.baseUrl;
+      const mirrorsPrivateUrl = isPrivateProviderUrl(base) && typeof provider.name === 'string'
+        && provider.name.includes(base.replace(/^https?:\/\//i, ''));
+      const importedRelayLabel = typeof provider.name === 'string' && provider.name.startsWith('中转站 ')
+        && isPrivateProviderUrl('https://' + provider.name.slice('中转站 '.length));
+      if (isSealed(provider.name) || mirrorsPrivateUrl || importedRelayLabel) slots.push([provider, 'name']);
     }
   }
   if (config.quips && Object.hasOwn(config.quips, 'apiKey')) slots.push([config.quips, 'apiKey']);

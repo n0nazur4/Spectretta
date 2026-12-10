@@ -3930,10 +3930,12 @@ async function pasteTo(hwnd, text, stopped = () => false) {
 }
 function launchCurrent() { if (!canUseHandoff() && !canUsePm()) return openSettings('providers'); launchFor(launchCharacterFor(currentCharacter || resolveCharacter())); }
 
-function setAppearance(patch) {
-  const before = { ...config.data.appearance };
-  Object.assign(config.data.appearance, patch);
-  config.saveSoon();
+function setAppearance(patch, committedBefore) {
+  const before = committedBefore || { ...config.data.appearance };
+  if (!committedBefore) {
+    Object.assign(config.data.appearance, patch);
+    config.saveSoon();
+  }
   if (petWin) {
     if (patch.scale !== undefined && patch.scale !== before.scale) {
       const { width, height } = winSizeForScale(patch.scale);
@@ -4592,19 +4594,24 @@ ipcMain.handle('config:set', (e, next) => {
     rest.providersSeen = [...new Set([...(config.data.providersSeen || []), ...(rest.providersSeen || []), 'antigravity'])];
   }
   delete rest.providersOff; // 墓碑只认主进程这一份，渲染端整份回写不覆盖
-  config.data = deepMerge(config.data, rest);
-  applyProviderEnabled(beforeEnabled);
-  if (next.features && typeof next.features.handoff === 'boolean' && !next.components) {
-    config.data.components.handoff = next.features.handoff;
+  const previous = config.data;
+  try {
+    config.data = deepMerge(JSON.parse(JSON.stringify(previous)), rest);
+    applyProviderEnabled(beforeEnabled);
+    if (next.features && typeof next.features.handoff === 'boolean' && !next.components) {
+      config.data.components.handoff = next.features.handoff;
+    }
+    config.data.components = components.componentSettings(config.data);
+    config.data.features.handoff = config.data.components.handoff;
+    if (appearance) Object.assign(config.data.appearance, appearance);
+    if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  } catch (error) {
+    config.data = previous;
+    throw error;
   }
-  config.data.components = components.componentSettings(config.data);
-  config.data.features.handoff = config.data.components.handoff;
-  // 设置页填的 PM CLI 路径：先交给 project-status，下面的组建状态重算才会用它。
   if (next.pmCliPath !== undefined) projectStatus.setCliPath(next.pmCliPath);
   if (previousProviders) resetChangedQuotaSources(previousProviders);
-  // 先保留原外观，让 setAppearance 能比较前后值并真正改变窗口大小。
-  if (appearance) setAppearance(appearance);
-  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  if (appearance) setAppearance(appearance, previous.appearance);
   if (next.autostart !== undefined && !dataDirArg) setAutostart(next.autostart);
   if (next.refresh) scheduleRefresh();
   if (next.notify && charRailBubbles.length) { clearCharRailConversation(); sendCharRailData(); }
@@ -4627,8 +4634,12 @@ ipcMain.handle('providers:auto-restore', (e, id) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可恢复自动');
   const key = typeof id === 'string' ? id : '';
   if (!key) throw new Error('缺少额度源 id');
+  const previousOff = config.data.providersOff;
   config.data.providersOff = providersOff().filter((x) => x !== key);
-  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  if (!config.save()) {
+    config.data.providersOff = previousOff;
+    throw new Error('设置未能写入，请检查本机文件是否可写');
+  }
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
   return config.data;
@@ -4642,12 +4653,18 @@ ipcMain.handle('providers:toggle', (e, payload) => {
   if (!id) throw new Error('缺少额度源 id');
   const p = (config.data.providers || []).find((x) => x && x.id === id);
   if (!p) throw new Error('找不到这个额度源');
+  const previousEnabled = p.enabled;
+  const previousOff = config.data.providersOff;
   p.enabled = enabled;
   const off = new Set(providersOff());
   if (enabled) off.delete(id); else off.add(id);
   const ids = new Set((config.data.providers || []).map((x) => x && x.id).filter(Boolean));
   config.data.providersOff = [...off].filter((x) => ids.has(x));
-  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  if (!config.save()) {
+    p.enabled = previousEnabled;
+    config.data.providersOff = previousOff;
+    throw new Error('设置未能写入，请检查本机文件是否可写');
+  }
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
   return config.data;
@@ -4693,18 +4710,26 @@ ipcMain.handle('import:run', async (e, payload) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可运行导入');
   const ids = payload && Array.isArray(payload.ids) ? payload.ids.filter((id) => typeof id === 'string') : [];
   const replace = !!(payload && payload.replace === true);
-  const result = importers.applyPlan(ids, { ...importPlanOptions(), overwrite: replace, config: config.data });
+  const previous = config.data;
+  const draft = JSON.parse(JSON.stringify(previous));
+  const result = importers.applyPlan(ids, { ...importPlanOptions(), overwrite: replace, config: draft });
   // 显式导入的源不再算「用户停用过」：从墓碑里去掉。
   const imported = [...(result.added || []), ...(result.updated || [])];
-  if (imported.length) config.data.providersOff = providersOff().filter((id) => !imported.includes(id));
-  config.save();
+  if (imported.length) draft.providersOff = providersOff().filter((id) => !imported.includes(id));
+  config.data = draft;
+  if (!config.save()) {
+    config.data = previous;
+    throw new Error('导入结果未能写入，请检查本机文件是否可写后重试');
+  }
   importSummaryCache = null;
   pushData();
   // 用户点了导入：立刻拉一次额度，别让新启用的源空着等下一轮定时刷新。
   // 不 await（IPC 立即返回摘要），刷新失败也不影响本次导入结果。
   try { refreshAll({ force: true, reason: 'import' }).catch(() => {}); } catch (_) { /* 刷新失败不影响导入结果 */ }
-  importSummaryCache = await readImportSummary();
-  return { ...importSummaryCache, added: result.added, updated: result.updated, skipped: result.skipped || [] };
+  let summary;
+  try { summary = importSummaryCache = await readImportSummary(); }
+  catch (_) { summary = { error: '导入已保存，请重新扫描以刷新列表' }; }
+  return { ...summary, added: result.added, updated: result.updated, skipped: result.skipped || [] };
 });
 ipcMain.handle('meta', () => ({ types: providers.TYPE_META, harnessKinds: harnessKind.all(), characters: allCharacters(), characterImages: characterImages(), userData, root: ROOT, components: componentStatus, setupNeeded: !config.data.setupWizardDone, snapAvailable: winsnap.available(), version: app.getVersion(), electron: process.versions.electron }));
 ipcMain.handle('state:get', () => state.data);
