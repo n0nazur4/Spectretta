@@ -10,6 +10,8 @@ const {
   readFirstRecord,
   desktopSubagentMeta,
   sameOrInside,
+  legacyProjectAlias,
+  sameProjectFamily,
   turnState,
   ticketItems,
   titleOf,
@@ -310,43 +312,32 @@ test('T-261：超长活跃 turn + 长行仍进芯片；完成/中止/陈旧不�
   assert.ok(!/Cicero/i.test(items[0].sessionLabel));
 });
 
-test('T-261：真实 Cicero/Boyle 并存时超长会话可采集（本机有现场文件才断言）', () => {
-  const ciceroId = '01a2557b-1128-7171-8e70-22654a27f0f3';
-  const boyleId = '01a2564f-68cb-7462-a8f8-09ae501c87ab';
-  const home = path.join(os.homedir(), '.codex');
-  const project = 'D:\\01_Projects\\Active\\Spectretta';
-  const now = Date.now();
+test('T-261：两条超长活跃 Codex 会话同时可采集', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-long-pair-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const day = path.join(home, 'sessions', '2026', '12', '08');
-  const cicero = path.join(day, 'rollout-2026-12-08T19-47-38-01a2557b-1128-7171-8e70-22654a27f0f3.jsonl');
-  const boyle = path.join(day, 'rollout-2026-12-08T23-39-34-01a2564f-68cb-7462-a8f8-09ae501c87ab.jsonl');
-  if (!fs.existsSync(cicero) || !fs.existsSync(boyle)) {
-    assert.ok(true, '无本机现场文件，跳过实机断言');
-    return;
-  }
-  const cStat = fs.statSync(cicero);
-  const bStat = fs.statSync(boyle);
-  assert.ok(cStat.size > TAIL_BYTES, 'Cicero 现场应大于 1MB 尾窗');
-  const cTurn = turnState(cicero, cStat);
-  const bTurn = turnState(boyle, bStat);
-  // 采集路径修正后：只要仍有未结束 turn，就不因体积漏检。
-  if (cTurn.running && cTurn.at >= now - 15 * 60 * 1000) {
-    assert.equal(cTurn.running, true);
-  }
-  if (bTurn.running && bTurn.at >= now - 15 * 60 * 1000) {
-    assert.equal(bTurn.running, true);
+  fs.mkdirSync(day, { recursive: true });
+  const project = path.join(home, 'Spectretta');
+  const now = Date.parse('2026-12-08T12:00:00Z');
+  const parent = '00000000-0000-7000-8000-000000000010';
+  const sessionIds = ['00000000-0000-7000-8000-000000000011', '00000000-0000-7000-8000-000000000012'];
+  for (const [index, id] of sessionIds.entries()) {
+    writePaddedRollout(
+      day,
+      'rollout-long-' + index + '.jsonl',
+      subagentMeta(id, project, 'Worker ' + index, parent),
+      [
+        { timestamp: new Date(now - 60_000).toISOString(), type: 'event_msg', payload: { type: 'task_started', turn_id: 'long-turn' } },
+      ],
+      [
+        { timestamp: new Date(now - 1_000).toISOString(), type: 'event_msg', payload: { type: 'token_count' } },
+      ],
+      TAIL_BYTES + 128 * 1024,
+    );
   }
   const items = ticketItems({ home, projectRoot: project, now });
-  const ids = new Set(items.map((item) => item.sessionId));
-  if (cTurn.running && cTurn.at >= now - 15 * 60 * 1000) {
-    assert.ok(ids.has(ciceroId), '活跃 Cicero 应自然出现在 ticketItems');
-  }
-  if (bTurn.running && bTurn.at >= now - 15 * 60 * 1000) {
-    assert.ok(ids.has(boyleId), '活跃 Boyle 应与 Cicero 并存');
-  }
-  // 禁止按昵称硬编码收录：列表项必须来自 sessionId/执行证据。
-  for (const item of items) {
-    assert.ok(item.sessionId && /^[a-f0-9-]{36}$/i.test(item.sessionId));
-  }
+  assert.deepEqual(items.map((item) => item.sessionId).sort(), sessionIds);
+  assert.ok(items.every((item) => item.run.running));
 });
 
 test('值守条把 Codex 子会话收成芯片，其它宿主不受影响；点击载荷带 sessionId', () => {
@@ -487,32 +478,23 @@ test('T-255：仅唯一 sessionId/ledger 绑定用真实票名；路径尾号与
   assert.equal(titleOf({ nickname: '', agentPath: '/root/codex_ticket_1' }), FALLBACK_TITLE);
 });
 
-test('T-255：主仓 ledger.lastSessionId 可精确命中 T-248 实票全名', () => {
-  const spectretta = 'D:\\01_Projects\\Active\\Spectretta';
-  const ledgerPath = path.join(spectretta, '.team', 'ledgers', 'T-248.json');
-  assert.ok(fs.existsSync(ledgerPath), '主仓应有 T-248 ledger');
-  const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
-  assert.equal(ledger.lastSessionId, '01a2564f-68cb-7462-a8f8-09ae501c87ab');
+test('T-255：项目 ledger.lastSessionId 精确关联工单标题', (t) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ledger-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const teamDir = path.join(project, '.team');
+  const ledgerDir = path.join(teamDir, 'ledgers');
+  const sessionId = '00000000-0000-7000-8000-000000000021';
+  const ticket = { id: 'T-101', title: '验证 Codex 子会话的归属' };
+  fs.mkdirSync(ledgerDir, { recursive: true });
+  fs.writeFileSync(path.join(teamDir, 'tickets.json'), JSON.stringify({ tickets: [ticket] }));
+  fs.writeFileSync(path.join(ledgerDir, 'T-101.json'), JSON.stringify({ ticketId: ticket.id, lastSessionId: sessionId }));
 
-  const index = readTicketIndex(spectretta);
-  const linked = resolveLinkedTicket(
-    { id: ledger.lastSessionId, agentPath: '/root/codex_ticket_248', nickname: 'Boyle' },
-    index,
-  );
-  assert.ok(linked);
-  assert.equal(linked.id, 'T-248');
-  assert.equal(linked.title, '实票验证 Codex GPT 子会话的可见证据');
-
-  // 同路径尾号、不同 session：不得命中。
-  assert.equal(resolveLinkedTicket(
-    { id: '01a25650-1111-7222-8333-444455556666', agentPath: '/root/codex_ticket_248', nickname: 'Boyle' },
-    index,
-  ), null);
-
-  assert.equal(
-    titleOf({ nickname: 'Boyle', agentPath: '/root/codex_ticket_248' }, linked),
-    '实票验证 Codex GPT 子会话的可见证据',
-  );
+  const index = readTicketIndex(project);
+  const meta = { id: sessionId, agentPath: '/root/codex_ticket_101', nickname: 'Worker' };
+  const linked = resolveLinkedTicket(meta, index);
+  assert.equal(linked?.id, ticket.id);
+  assert.equal(titleOf(meta, linked), ticket.title);
+  assert.equal(resolveLinkedTicket({ ...meta, id: '00000000-0000-7000-8000-000000000022' }, index), null);
 });
 
 test('Codex 工单点击走线程深链，非法 id 不打开', async () => {
@@ -532,4 +514,71 @@ test('Codex 工单点击走线程深链，非法 id 不打开', async () => {
     throw new Error('should not open ticket id');
   });
   assert.equal(byTicketId, false);
+});
+
+test('T-275：ai-pet 别名与同仓工作树仍挂到 Spectretta 项目芯片', () => {
+  assert.equal(
+    legacyProjectAlias('D:\\ExampleProjects\\Active\\ai-pet'),
+    'D:\\ExampleProjects\\Active\\Spectretta',
+  );
+  assert.equal(
+    legacyProjectAlias('D:\\ExampleProjects\\Active\\ai-pet.wt\\w-m-major-core'),
+    'D:\\ExampleProjects\\Active\\Spectretta.wt\\w-m-major-core',
+  );
+  const root = 'D:\\ExampleProjects\\Active\\Spectretta';
+  assert.equal(sameProjectFamily(root, 'D:\\ExampleProjects\\Active\\ai-pet'), true);
+  assert.equal(sameProjectFamily(root, 'E:\\Other\\Workspace'), false);
+  assert.equal(
+    sameProjectFamily(root, 'D:\\ExampleProjects\\.flasks\\Spectretta\\w-m-demo', {
+      sameRepo: (a, b) => /spectretta/i.test(a) && /flasks/i.test(b),
+    }),
+    true,
+  );
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-t275-'));
+  const day = path.join(home, 'sessions', '2026', '12', '10');
+  fs.mkdirSync(day, { recursive: true });
+  const now = Date.now();
+  const stamp = (ms) => new Date(now - ms).toISOString();
+  writeRollout(day, 'rollout-legacy-ai-pet.jsonl', subagentMeta(
+    '01a2557b-1128-7171-8e70-22654a27f0f3',
+    'D:\\ExampleProjects\\Active\\ai-pet',
+    'Cicero',
+    '01a253aa-777a-7333-a77b-493998ac88ec',
+  ), [
+    { timestamp: stamp(2000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-legacy' } },
+    { timestamp: stamp(500), type: 'event_msg', payload: { type: 'agent_message' } },
+  ]);
+  writeRollout(day, 'rollout-flask.jsonl', subagentMeta(
+    '01a2564f-68cb-7462-a8f8-09ae501c87ab',
+    'D:\\ExampleProjects\\.flasks\\Spectretta\\w-m-demo',
+    'Boyle',
+    '01a253aa-777a-7333-a77b-493998ac88ec',
+  ), [
+    { timestamp: stamp(1500), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-flask' } },
+    { timestamp: stamp(400), type: 'event_msg', payload: { type: 'agent_message' } },
+  ]);
+  writeRollout(day, 'rollout-other.jsonl', subagentMeta(
+    '01a25643-3029-7a53-ba87-fc8b85526369',
+    'E:\\Other\\Workspace',
+    'Newton',
+    '01a25be0-4e89-7f50-8998-19cd4556c274',
+  ), [
+    { timestamp: stamp(1000), type: 'event_msg', payload: { type: 'task_started', turn_id: 't-other' } },
+    { timestamp: stamp(300), type: 'event_msg', payload: { type: 'agent_message' } },
+  ]);
+
+  const items = ticketItems({
+    home,
+    projectRoot: root,
+    now,
+    sameRepo: (a, b) => {
+      const key = (p) => String(p || '').toLowerCase().replace(/\\/g, '/');
+      return key(a).includes('/active/spectretta') && key(b).includes('/.flasks/spectretta/');
+    },
+  });
+  const ids = new Set(items.map((item) => item.sessionId));
+  assert.equal(ids.has('01a2557b-1128-7171-8e70-22654a27f0f3'), true, '旧 ai-pet cwd 应收录');
+  assert.equal(ids.has('01a2564f-68cb-7462-a8f8-09ae501c87ab'), true, '同仓 flasks cwd 应收录');
+  assert.equal(ids.has('01a25643-3029-7a53-ba87-fc8b85526369'), false, '无关项目仍排除');
 });

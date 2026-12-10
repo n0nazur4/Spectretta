@@ -129,8 +129,9 @@ test('remaining 1% blocks only its pool; unknown or historical readings cannot d
   assert.equal(usage.antigravityQuotaSummary({ ok: true, windows: quotaRows([8, 6], [7, 9]) }).state, 'low');
 });
 
-test('only identified same-account or closed-window history can retain an observation', () => {
+test('same-account, closed panel, or temporary CLI failures retain the last good observation', () => {
   const saved = { ok: true, accountKey: 'first', at: 100, windows: quotaRows([60, 85], [40, 65]) };
+  const cliOnly = { ok: true, at: 200, source: 'cli', windows: quotaRows([28, 86], [63, 100]) };
   const closed = { ok: false, accountKey: null, discardPrevious: false, extra: { reason: 'panel-closed' } };
   assert.equal(routes.previousQuotaSnapshot(host, closed, saved).at, 100);
   assert.equal(routes.previousQuotaSnapshot(host, { ...closed, accountKey: 'second' }, saved), null);
@@ -138,4 +139,10 @@ test('only identified same-account or closed-window history can retain an observ
   assert.equal(routes.previousQuotaSnapshot(host, { ok: true, accountKey: 'second' }, saved), null);
   assert.equal(routes.previousQuotaSnapshot(host, { ...closed, discardPrevious: true }, saved), null);
   assert.equal(routes.previousQuotaSnapshot(host, { ok: false }, saved), null);
+  for (const reason of ['cli-timeout', 'cli-error', 'cli-missing', 'read-failed', 'models-closed']) {
+    assert.equal(routes.previousQuotaSnapshot(host, { ok: false, unconfigured: true, extra: { reason } }, cliOnly), cliOnly,
+      reason + ' must keep a CLI snapshot that has no accountKey');
+  }
+  assert.equal(routes.previousQuotaSnapshot(host, { ok: false, extra: { reason: 'cli-unauthenticated' } }, cliOnly), null);
+  assert.equal(routes.previousQuotaSnapshot(host, { ok: false, extra: { reason: 'cli-timeout' } }, { ...cliOnly, ok: false }), null);
 });

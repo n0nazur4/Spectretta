@@ -111,6 +111,18 @@ function rootCacheWrite(key, value, now) {
 
 // 只跑 git 两条命令：--git-common-dir 覆盖 worktree（返回主仓的 .git），
 // --show-toplevel 覆盖普通子目录（返回所在仓的根）。拿不到就返回空，不猜目录结构。
+/** 返回 git 主仓根（小写绝对路径）；不要求目录带 .team。失败返回 ''。 */
+function gitCommonRoot(dir) {
+  const raw = typeof dir === 'string' ? dir.trim() : '';
+  if (!raw) return '';
+  let common = '';
+  try { common = String(gitRunner(raw, ['rev-parse', '--git-common-dir']) || '').trim(); } catch (_) { return ''; }
+  if (!common) return '';
+  const abs = path.isAbsolute(common) ? common : path.resolve(raw, common);
+  const mainRoot = path.basename(abs).toLowerCase() === '.git' ? path.dirname(abs) : abs;
+  return path.resolve(mainRoot).toLowerCase();
+}
+
 function gitMainRoot(dir) {
   let common = '';
   try { common = String(gitRunner(dir, ['rev-parse', '--git-common-dir']) || '').trim(); } catch (_) { common = ''; }
@@ -256,7 +268,7 @@ function activeWorkspace(file, {
 
 module.exports = {
   MAX_AGE_MS, ACTIVE_WORKSPACE_CACHE_MS, ROOT_CACHE_MS,
-  hasTeam, teamRoot, gitMainRoot, resolveProject, fallbackProject,
+  hasTeam, teamRoot, gitMainRoot, gitCommonRoot, resolveProject, fallbackProject,
   isInsideDir, looksLikeEmptyWorkspace,
   setProjectTargetDeps, clearProjectTargetCache,
   activeWorkspaceFile, activeWorkspaceFromSetting, activeWorkspace,

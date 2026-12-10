@@ -150,6 +150,40 @@ function sameOrInside(root, candidate) {
 }
 
 /**
+ * 仓改名别名：ai-pet → Spectretta（及 .wt）。只改路径段，不碰盘。
+ * 迁移后子 Agent rollout 仍常写旧 cwd，值守条必须认新项目根。
+ */
+function legacyProjectAlias(dir) {
+  const raw = String(dir || '');
+  if (!raw) return '';
+  return raw
+    .replace(/([/\\])ai-pet\.wt(?=[/\\]|$)/gi, '$1Spectretta.wt')
+    .replace(/([/\\])ai-pet(?=[/\\]|$)/gi, '$1Spectretta');
+}
+
+/**
+ * 当前项目根是否应收录该子 Agent cwd：
+ * 1) 目录本身在根下；2) 旧名 ai-pet 别名后在根下；
+ * 3) 可选 sameRepo（同 git 主仓：flasks / Spectretta.wt 等自带 .team 的工作树）。
+ */
+function sameProjectFamily(projectRoot, cwd, options = {}) {
+  if (!projectRoot || !cwd) return false;
+  if (sameOrInside(projectRoot, cwd)) return true;
+  const aliasRoot = legacyProjectAlias(projectRoot);
+  const aliasCwd = legacyProjectAlias(cwd);
+  if (aliasCwd !== cwd && sameOrInside(projectRoot, aliasCwd)) return true;
+  if (aliasRoot !== projectRoot && sameOrInside(aliasRoot, cwd)) return true;
+  if (aliasRoot !== projectRoot && aliasCwd !== cwd && sameOrInside(aliasRoot, aliasCwd)) return true;
+  if (typeof options.sameRepo === 'function') {
+    try {
+      if (options.sameRepo(projectRoot, aliasCwd || cwd)) return true;
+      if (aliasRoot !== projectRoot && options.sameRepo(aliasRoot, aliasCwd || cwd)) return true;
+    } catch (_) { /* 同仓探测失败不放行 */ }
+  }
+  return false;
+}
+
+/**
  * 廉价尾部探测：Windows 可能冻住 LastWriteTimeUtc，不能靠 mtime 预筛。
  * 只读末尾 PEEK_BYTES，有 idle 窗口内的真实事件时间戳才值得做完整解析。
  */
@@ -429,6 +463,9 @@ function ticketItems(options = {}) {
   const index = readTicketIndex(projectRoot, now, options.tickets || null);
   const out = [];
   const seen = new Set();
+  const matchCwd = typeof options.matchCwd === 'function'
+    ? options.matchCwd
+    : (candidate) => sameProjectFamily(projectRoot, candidate, options);
 
   for (const file of rolloutFiles(home)) {
     let stat;
@@ -445,7 +482,7 @@ function ticketItems(options = {}) {
     // 必须以事件活动时间为准；无事件时间则视为无活跃证据（避免陈旧 mtime 冒充）。
     if (!turn.at || turn.at < now - idleMs || turn.at > now + 5000) continue;
     const cwd = turn.cwd || meta.cwd;
-    if (projectRoot && !sameOrInside(projectRoot, cwd)) continue;
+    if (projectRoot && !matchCwd(cwd)) continue;
     seen.add(meta.id.toLowerCase());
     const idleSec = Math.max(0, Math.round((now - turn.at) / 1000));
     const linked = resolveLinkedTicket(meta, index);
@@ -489,6 +526,8 @@ module.exports = {
   readFirstRecord,
   desktopSubagentMeta,
   sameOrInside,
+  legacyProjectAlias,
+  sameProjectFamily,
   hasRecentEventActivity,
   turnState,
   ticketItems,

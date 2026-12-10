@@ -10,7 +10,7 @@ function normalizeWorkspace(value) {
   return /^(?:[a-z]:[\\/]|\\\\)/i.test(s)?path.win32.normalize(s):s;
 }
 function referenceKey(ref) {
-  const m=/^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(String(ref));
+  const m=/^(zcode|cursor|minimax|qoder|antigravity):(.+?)(?:#([^#]+))?$/.exec(String(ref));
   let file=normalizeWorkspace(m?m[2]:ref).replace(/\\/g,'/');
   if(process.platform==='win32')file=file.toLowerCase();
   return (m?m[1]+':':'')+file+(m&&m[3]?'#'+m[3]:'');
@@ -35,12 +35,12 @@ function codexMetadata(file) {
 }
 function parseRef(value) {
   const raw = String(value || '').trim().replace(/^"(.*)"$/, '$1');
-  // qoder 引用直接指向 jsonl 文件，不需要 #id；zcode/cursor/minimax 是 sqlite 会话，必须带 #id。
-  const m = /^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(raw);
+  // qoder 引用直接指向 jsonl 文件，不需要 #id；zcode/cursor/minimax/antigravity 是 sqlite 会话，必须带 #id。
+  const m = /^(zcode|cursor|minimax|qoder|antigravity):(.+?)(?:#([^#]+))?$/.exec(raw);
   if (m && m[1] !== 'qoder' && !m[3]) throw new Error(`${m[1]}: 会话引用必须带 #会话 id`);
   const kind = m ? m[1] : /\.jsonl\.zstd$/i.test(raw) ? 'dsh' : 'jsonl';
   let file = localPath(m ? m[2] : raw);
-  if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax:/qoder: 会话引用');
+  if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax:/qoder:/antigravity: 会话引用');
   let repaired = false;
   if (!fs.existsSync(file)) {
     // 某些输入框吞掉 Users/<name> 与隐藏目录间的分隔符；只在唯一候选存在时修复。
@@ -101,11 +101,45 @@ function readSession(value, { limit = 18, maxBytes = MAX_BYTES } = {}) {
   limit = Math.max(2, Math.min(60, Number(limit) || 18));
   maxBytes = Math.max(4096, Math.min(MAX_BYTES, Number(maxBytes) || MAX_BYTES));
   const result = { ...ref, project: '', title: '', messages: [], workspaceHints: [], truncated: false, indexed: false };
-  if (ref.kind === 'zcode' || ref.kind === 'cursor' || ref.kind === 'minimax') {
+  if (ref.kind === 'zcode' || ref.kind === 'cursor' || ref.kind === 'minimax' || ref.kind === 'antigravity') {
     const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(ref.file, { readOnly: true });
     try {
-      if (ref.kind === 'zcode') {
+      if (ref.kind === 'antigravity') {
+        const session = db.prepare('select title, preview, workspace_uris from conversation_summaries where conversation_id = ?').get(ref.id);
+        if (!session) throw new Error('指定的 Antigravity 会话不存在');
+        const userText = (content) => {
+          const raw = String(content || '');
+          const m = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+          return (m ? m[1] : raw).replace(/\s+/g, ' ').trim();
+        };
+        result.title = String(session.title || '').trim() || userText(session.preview).slice(0, 80);
+        result.project = normalizeWorkspace((() => {
+          try { const uris = JSON.parse(String(session.workspace_uris || '[]')); return Array.isArray(uris) && uris[0] ? uris[0] : ''; }
+          catch (_) { return ''; }
+        })());
+        if (result.project) result.indexed = true;
+        const transcript = (() => {
+          const slim = path.join(path.dirname(ref.file), 'brain', ref.id, '.system_generated', 'logs', 'transcript.jsonl');
+          if (fs.existsSync(slim)) return slim;
+          return path.join(path.dirname(ref.file), 'brain', ref.id, '.system_generated', 'logs', 'transcript_full.jsonl');
+        })();
+        let text = '';
+        try { text = fs.readFileSync(transcript, 'utf8'); } catch (_) { text = ''; }
+        const msgs = [];
+        for (const line of text.split(/\r?\n/)) {
+          let o; try { o = JSON.parse(line); } catch (_) { continue; }
+          if (o.type === 'USER_INPUT') {
+            const t = userText(o.content);
+            if (t) msgs.push({ role: 'user', text: t.length > maxBytes ? t.slice(-maxBytes) : t });
+          } else if (o.type === 'PLANNER_RESPONSE') {
+            const t = String(o.content || o.text || o.response || '').trim();
+            if (t) msgs.push({ role: 'assistant', text: t.length > maxBytes ? t.slice(-maxBytes) : t });
+          }
+        }
+        result.truncated = msgs.length > limit;
+        result.messages.push(...msgs.slice(-limit));
+      } else if (ref.kind === 'zcode') {
         const session = db.prepare('select directory,title from session where id=?').get(ref.id);
         if (!session) throw new Error('指定的 ZCode 会话不存在');
         result.project = session.directory || ''; result.title = session.title || '';

@@ -21,7 +21,7 @@ const TOOLS = [
   { id:'qwen',name:'千问',home:'.qwen',activityKey:'qwenDir' },
   { id:'kimi',name:'Kimi',activityKey:'kimiDir' },
   { id:'grok',name:'Grok Bot',data:()=>path.join(APPDATA,'Grok Bot') },
-  ...AGENT_PRESETS.map(a=>({id:a.id,name:a.name,preset:a,home:'.'+a.id,transcript:['cursor','workbuddy','qoder'].includes(a.id)?a.id:(a.id==='minimax-code'?'minimax':null),
+  ...AGENT_PRESETS.map(a=>({id:a.id,name:a.name,preset:a,home:'.'+a.id,transcript:['cursor','workbuddy','qoder'].includes(a.id)?a.id:(a.id==='minimax-code'?'minimax':a.id==='antigravity'?'antigravity':null),
     data:a.id==='cursor'?()=>path.join(APPDATA,'Cursor','User','globalStorage','state.vscdb'):a.id==='workbuddy'?()=>path.join(HOME,'.workbuddy','workbuddy.db'):['minimax-code','antigravity'].includes(a.id)?()=>a.sessionDb:null})),
 ];
 function exists(p) { try { return !!p && fs.existsSync(p); } catch (_) { return false; } }
