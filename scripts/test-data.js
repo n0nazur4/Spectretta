@@ -10530,6 +10530,17 @@ test('Windows settings and explicit import retry after a failed config commit wi
     assert.deepEqual(fs.readFileSync(file), originalDisk);
     assert.equal(pushed.length, 0);
   } finally { fs.renameSync = rename; }
+  fs.renameSync = (from, to) => {
+    if (to === file + '.recovery') throw Object.assign(new Error('injected recovery rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try {
+    assert.throws(settings, /设置未能写入/);
+    await assert.rejects(importAccount, /导入结果未能写入/);
+    assert.equal(store.data.quips.apiKey, 'fixture-old');
+    assert.equal(store.data.providers.some((p) => p.id === 'fixture-import'), false);
+    assert.deepEqual(fs.readFileSync(file), originalDisk);
+  } finally { fs.renameSync = rename; }
   assert.equal(settings().quips.apiKey, 'fixture-edit');
   assert.deepEqual((await importAccount()).added, ['fixture-import']);
   assert.equal(store.data.providers.filter((p) => p.id === 'fixture-import').length, 1);

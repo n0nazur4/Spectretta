@@ -186,7 +186,7 @@ class JsonStore {
       throw error;
     }
     return files.filter((file) => file.startsWith(name + '.broken-') || file.startsWith(name + '.tmp-')
-      || file.startsWith(name + '.bak.tmp-')).map((file) => path.join(dir, file));
+      || file.startsWith(name + '.bak.tmp-') || file.startsWith(name + '.recovery.tmp-')).map((file) => path.join(dir, file));
   }
 
   _migrateConfigArtifacts() {
@@ -203,14 +203,27 @@ class JsonStore {
   _loadProtectedConfig() {
     let raw = null;
     let needsReload = false;
-    for (const file of [this.file, this.file + '.bak', this.file + '.tmp']) {
+    const recoveryFile = this.file + '.recovery';
+    let recoveryExists = false;
+    try { fs.statSync(recoveryFile); recoveryExists = true; }
+    catch (error) {
+      if (error.code !== 'ENOENT') recoveryExists = true;
+    }
+    // Once a committed recovery snapshot exists, older backups may contain revoked credentials.
+    const files = recoveryExists ? [this.file, recoveryFile] : [this.file, this.file + '.bak', this.file + '.tmp'];
+    for (const file of files) {
       try {
         const candidate = this._migrateConfigFile(file);
         raw ||= candidate?.raw;
+        if (file === recoveryFile && !candidate?.raw && !raw) needsReload = true;
       } catch (_) {
         if (!raw) needsReload = true;
         console.error('配置凭据无法读取，已保留可恢复文件:', path.basename(file));
       }
+    }
+    if (recoveryExists) {
+      try { this._migrateConfigFile(this.file + '.bak', false); }
+      catch (_) { console.error('配置备份暂未迁移:', path.basename(this.file + '.bak')); }
     }
     this._migrateConfigArtifacts();
     this._needsConfigReload = needsReload;
@@ -268,6 +281,14 @@ class JsonStore {
     if (this._needsConfigReload) throw new Error('须重新读取配置凭据才能保存');
     const next = this.secrets.transform(this.data, true);
     const previous = this._migrateConfigFile(this.file);
+    const recoveryFile = this.file + '.recovery';
+    let committedRecovery;
+    try { committedRecovery = this._migrateConfigFile(recoveryFile); }
+    catch (error) {
+      if (!previous?.raw) throw error;
+      const bytes = fs.readFileSync(recoveryFile);
+      writeJsonAtomic(this.file + '.broken-' + randomUUID(), this.secrets.archive(bytes));
+    }
     const backupFile = this.file + '.bak';
     let backup;
     let replaceBackup = true;
@@ -285,16 +306,25 @@ class JsonStore {
     }
     this._migrateConfigArtifacts();
 
-    for (const snapshot of [previous, backup]) {
+    for (const snapshot of [previous, backup, committedRecovery]) {
       if (snapshot && !snapshot.raw) writeJsonAtomic(this.file + '.broken-' + randomUUID(), snapshot.disk);
     }
-    // The primary rename is the commit point. Until it succeeds, leave the readable backup intact.
+    // Keep an authoritative committed recovery snapshot independent of the conventional backup.
+    // This prevents a stale .bak from reviving credentials when .bak replacement is denied.
+    const recovery = previous?.raw && !credentialsChanged(previous.raw, this.data) ? previous.disk : next;
     writeJsonAtomic(this.file, next);
+    try {
+      writeJsonAtomic(recoveryFile, recovery);
+    } catch (error) {
+      // Neither recovery nor backup has changed; restore the pre-save primary.
+      if (previous) writeJsonAtomic(this.file, previous.disk);
+      else fs.unlinkSync(this.file);
+      throw error;
+    }
+
     if (replaceBackup) {
-      // After a credential edit the backup must also carry the new value (including an explicit clear).
-      const recovery = previous?.raw && !credentialsChanged(previous.raw, this.data) ? previous.disk : next;
       try { writeJsonAtomic(backupFile, recovery); }
-      catch (_) { console.error('配置已保存，备份暂未更新:', path.basename(backupFile)); }
+      catch (_) { console.error('配置已保存，旧备份暂未更新，将使用已提交恢复副本:', path.basename(backupFile)); }
     }
 
     return true;
