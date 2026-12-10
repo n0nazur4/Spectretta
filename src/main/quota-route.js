@@ -362,12 +362,18 @@ function effectiveQuotaProviders(providers) {
   return (Array.isArray(providers) ? providers : []).filter((provider) => provider && provider.enabled);
 }
 
+const ANTIGRAVITY_TEMPORARY = new Set([
+  'panel-closed', 'models-closed', 'cli-timeout', 'cli-error', 'cli-missing', 'read-failed',
+]);
+
 function previousQuotaSnapshot(provider, current, saved) {
   if (provider.type !== 'antigravity' || !saved) return saved;
-  if (current.discardPrevious === true || !saved.accountKey) return null;
-  if (current.accountKey) return current.accountKey === saved.accountKey ? saved : null;
-  // A closed settings window can only retain a timestamped historical reading.
-  if (!current.ok && current.extra?.reason === 'panel-closed') return saved;
+  if (current.discardPrevious === true || !saved.ok) return null;
+  if (current.accountKey && saved.accountKey && current.accountKey !== saved.accountKey) return null;
+  // Same verified account can always keep the last good reading.
+  if (current.accountKey && saved.accountKey && current.accountKey === saved.accountKey) return saved;
+  // Temporary CLI/panel failures must keep CLI-native snapshots that have no accountKey.
+  if (!current.ok && ANTIGRAVITY_TEMPORARY.has(current.extra?.reason)) return saved;
   return null;
 }
 

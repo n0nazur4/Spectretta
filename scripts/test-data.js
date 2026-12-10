@@ -8943,6 +8943,7 @@ test('Qoder handoff lists sessions by human message time and reads qoder refs', 
   ]);
   const h = require('../src/main/handoff-api');
   assert.equal(h.KINDS.qoder, 'qoder');
+  assert.equal(h.KINDS.antigravity, 'antigravity');
   const list = h.recentSessions('qoder', [projects], 10);
   assert.deepEqual(list.map((s) => s.file), [`qoder:${newFile}`, `qoder:${oldFile}`]);
   assert.equal(list[0].name, '新会话的问题');
