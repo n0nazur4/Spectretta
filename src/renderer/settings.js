@@ -61,10 +61,28 @@
       const host = document.createElement('div');
       host.className = 'guard-overlay';
       host.innerHTML = `<div class="guard" role="alertdialog" aria-modal="true" aria-labelledby="guard-title"><h3 id="guard-title">有未保存的更改</h3><p class="hint">${esc(what)}</p><div class="guard-actions"><button type="button" data-guard="save">先保存</button><button type="button" data-guard="discard">放弃更改</button><button type="button" data-guard="cancel">取消</button></div></div>`;
-      const close = (choice) => { host.remove(); resolve(choice); };
+      const opener = document.activeElement;
+      const background = [...document.body.children].filter(el => !el.inert);
+      const close = (choice) => {
+        host.remove();
+        background.forEach(el => { el.inert = false; });
+        opener?.focus();
+        resolve(choice);
+      };
       host.addEventListener('click', (e) => { const choice = e.target.dataset.guard; if (choice) close(choice); });
-      host.addEventListener('keydown', (e) => { if (e.key === 'Escape') close('cancel'); });
+      host.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') close('cancel');
+        if (e.key === 'Tab') {
+          const controls = [...host.querySelectorAll('button')];
+          const first = controls[0], last = controls[controls.length - 1];
+          if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          }
+        }
+      });
       document.body.appendChild(host);
+      background.forEach(el => { el.inert = true; });
       const first = host.querySelector('[data-guard="save"]');
       if (first) first.focus();
     });
@@ -200,7 +218,7 @@
   window.addEventListener('hashchange', () => goto(location.hash.slice(1)));
   // tab 键盘可达：方向键在 tab 间移动焦点，空格切换；回车由原生 <a> 触发 click 走 navigateTo，不重复拦截。
   document.querySelector('#nav').addEventListener('keydown', (e) => {
-    const tabs = [...document.querySelectorAll('#nav a')];
+    const tabs = [...document.querySelectorAll('#nav a')].filter(a => a.getClientRects().length);
     const idx = tabs.indexOf(document.activeElement);
     if (e.key === 'ArrowDown' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
       if (idx < 0) return;
@@ -304,7 +322,7 @@
     if(action==='activity') { openFold('install-location'); document.querySelector(`[data-act="${t.activityKey}"]`)?.focus({ preventScroll: true }); }
   });
   const componentNames = ['modelApi', 'handoff', 'pm'];
-  function renderComponents() {
+  function renderComponents(statusOnly = false) {
     if (!cfg || !meta?.components) return;
     for (const name of componentNames) {
       const info = meta.components[name];
@@ -326,7 +344,11 @@
       } else {
         status.textContent = info.available ? '已启用' : '已安装，未启用';
       }
+      if (selected !== !!baseline?.components?.[name]) {
+        status.textContent += selected ? ' · 待保存后启用' : ' · 待保存后停用';
+      }
     }
+    if (statusOnly) return;
     const cliPathInput = $('#pm-cli-path');
     if (cliPathInput) cliPathInput.value = cfg.pmCliPath || '';
     document.querySelectorAll('[data-capability]').forEach((element) => {
@@ -338,6 +360,7 @@
   document.querySelectorAll('[data-component]').forEach((input) => input.addEventListener('change', () => {
     cfg.components = { ...(cfg.components || {}), [input.dataset.component]: input.checked };
     markDirty();
+    renderComponents(true);
   }));
   $('#pm-cli-path').addEventListener('input', (e) => {
     cfg.pmCliPath = e.target.value;
