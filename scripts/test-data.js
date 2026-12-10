@@ -7768,7 +7768,7 @@ test('T-101 import:run 写盘后触发一次强制额度刷新，且不等待刷
     settingsWin: { isDestroyed: () => false, webContents: settingsWeb },
     launcher: { discover: async () => [] },
     AGENT_PRESETS: [],
-    config: { data: { providers: [], autoImport: null }, save: () => {} },
+    config: { data: { providers: [], autoImport: null }, save: () => true },
     providersOff: () => [],
     pushData: () => {},
     // 永不 resolve 的刷新：handler 若 await 它，这条用例会超时。
@@ -7819,7 +7819,7 @@ test('T-101 import:run 默认 replace:false（冲突进 skipped），只有 repl
     settingsWin: { isDestroyed: () => false, webContents: settingsWeb },
     launcher: { discover: async () => [] },
     AGENT_PRESETS: [],
-    config: { data: { providers: [], autoImport: null }, save: () => {} },
+    config: { data: { providers: [], autoImport: null }, save: () => true },
     pushData: () => {},
     refreshAll: () => Promise.resolve(),
     importers: {
@@ -10131,7 +10131,7 @@ test('T-188 显式导入的源从墓碑里移除', async () => {
   vm.runInContext(T188_BLOCK, ctx);
   vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('import:run'"), t188Source.indexOf("ipcMain.handle('meta'")), ctx);
   await handlers['import:run']({ sender: win.webContents }, { ids: ['plan-1'] });
-  assert.deepEqual(Array.from(configData.providersOff), ['z'], '导入的源从墓碑里移除');
+  assert.deepEqual(Array.from(ctx.config.data.providersOff), ['z'], '导入的源从墓碑里移除');
   assert.equal(pushed.length, 1, '导入后推一次数据');
 });
 
@@ -10488,4 +10488,53 @@ test('Antigravity preset is a sessionDb tool without a session directory', () =>
   assert.ok(preset.sessionDb && preset.sessionDb.includes('conversation_summaries.db'), '活动来源是 conversation_summaries.db');
   assert.equal(preset.dir, undefined, 'Antigravity 不填 dir');
   assert.equal(preset.process, 'Antigravity.exe');
+});
+
+test('Windows settings and explicit import retry after a failed config commit without applying drafts twice', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-ipc-write-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const store = new JsonStore(file, defaultConfig);
+  store.load();
+  store.data.quips.apiKey = 'fixture-old';
+  assert.equal(store.save(), true);
+  const originalDisk = fs.readFileSync(file);
+  const box = t190HandlerSandbox();
+  const { ctx, handlers, pushed, win } = box;
+  ctx.config = store;
+  ctx.importPlanOptions = () => ({});
+  ctx.importers = { applyPlan(_ids, { config: draft }) {
+    draft.providers.push({ id: 'fixture-import', apiKey: 'fixture-import-key' });
+    return { added: ['fixture-import'], updated: [], skipped: [] };
+  } };
+  ctx.readImportSummary = async () => ({ accounts: [], tools: [] });
+  ctx.importSummaryCache = { accounts: [] };
+  vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('import:run'"), t188Source.indexOf("ipcMain.handle('meta'")), ctx);
+  const sender = { sender: win.webContents };
+  const settings = () => handlers['config:set'](sender, { quips: { apiKey: 'fixture-edit' }, appearance: { scale: 1.5 } });
+  const importAccount = () => handlers['import:run'](sender, { ids: ['plan-1'] });
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('injected primary rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try {
+    assert.throws(settings, /设置未能写入/);
+    await assert.rejects(importAccount, /导入结果未能写入/);
+    assert.equal(store.data.quips.apiKey, 'fixture-old');
+    assert.equal(store.data.appearance.scale, 1.25);
+    assert.equal(store.data.providers.some((p) => p.id === 'fixture-import'), false);
+    assert.deepEqual(fs.readFileSync(file), originalDisk);
+    assert.equal(pushed.length, 0);
+  } finally { fs.renameSync = rename; }
+  assert.equal(settings().quips.apiKey, 'fixture-edit');
+  assert.deepEqual((await importAccount()).added, ['fixture-import']);
+  assert.equal(store.data.providers.filter((p) => p.id === 'fixture-import').length, 1);
+  const loaded = new JsonStore(file, defaultConfig).load();
+  assert.equal(loaded.quips.apiKey, 'fixture-edit');
+  assert.equal(loaded.appearance.scale, 1.5);
+  assert.equal(loaded.providers.find((p) => p.id === 'fixture-import').apiKey, 'fixture-import-key');
 });

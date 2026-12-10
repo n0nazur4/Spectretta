@@ -155,7 +155,7 @@ class JsonStore {
     this._needsConfigReload = false;
   }
 
-  _migrateConfigFile(file) {
+  _migrateConfigFile(file, decode = true) {
     let bytes;
     try { bytes = fs.readFileSync(file); }
     catch (error) {
@@ -173,7 +173,7 @@ class JsonStore {
     if (Object.hasOwn(disk, ARCHIVE)) return { disk, raw: null };
     const protectedData = this.secrets.transform(disk, true);
     if (protectedData !== disk) writeJsonAtomic(file, protectedData);
-    return { disk: protectedData, raw: this.secrets.transform(protectedData, false) };
+    return { disk: protectedData, raw: decode ? this.secrets.transform(protectedData, false) : null };
   }
 
   _configArtifacts() {
@@ -189,6 +189,17 @@ class JsonStore {
       || file.startsWith(name + '.bak.tmp-')).map((file) => path.join(dir, file));
   }
 
+  _migrateConfigArtifacts() {
+    try {
+      for (const artifact of [...this._configArtifacts(), this.file + '.tmp']) {
+        try { this._migrateConfigFile(artifact, false); }
+        catch (_) { console.error('配置恢复文件暂未迁移:', path.basename(artifact)); }
+      }
+    } catch (_) {
+      console.error('暂时无法检查配置恢复目录:', path.dirname(this.file));
+    }
+  }
+
   _loadProtectedConfig() {
     let raw = null;
     let needsReload = false;
@@ -201,14 +212,7 @@ class JsonStore {
         console.error('配置凭据无法读取，已保留可恢复文件:', path.basename(file));
       }
     }
-    try {
-      for (const artifact of this._configArtifacts()) {
-        try { this._migrateConfigFile(artifact); }
-        catch (_) { console.error('配置恢复文件暂未迁移:', path.basename(artifact)); }
-      }
-    } catch (_) {
-      console.error('暂时无法检查配置恢复目录:', path.dirname(this.file));
-    }
+    this._migrateConfigArtifacts();
     this._needsConfigReload = needsReload;
     return raw;
   }
@@ -264,20 +268,35 @@ class JsonStore {
     if (this._needsConfigReload) throw new Error('须重新读取配置凭据才能保存');
     const next = this.secrets.transform(this.data, true);
     const previous = this._migrateConfigFile(this.file);
-    const backup = this._migrateConfigFile(this.file + '.bak');
-    this._migrateConfigFile(this.file + '.tmp');
-    for (const artifact of this._configArtifacts()) this._migrateConfigFile(artifact);
+    const backupFile = this.file + '.bak';
+    let backup;
+    let replaceBackup = true;
+    try { backup = this._migrateConfigFile(backupFile); }
+    catch (error) {
+      if (!previous?.raw) throw error;
+      // Keep the original bytes before restoring the normal backup chain.
+      // If quarantine also fails, the valid primary can still be updated independently.
+      try {
+        const bytes = fs.readFileSync(backupFile);
+        writeJsonAtomic(this.file + '.broken-' + randomUUID(), this.secrets.archive(bytes));
+      } catch (_) {
+        replaceBackup = false;
+      }
+    }
+    this._migrateConfigArtifacts();
 
     for (const snapshot of [previous, backup]) {
       if (snapshot && !snapshot.raw) writeJsonAtomic(this.file + '.broken-' + randomUUID(), snapshot.disk);
     }
-    // When credentials change, the recovery copy must not resurrect a revoked or cleared value.
-    if (previous?.raw && !credentialsChanged(previous.raw, this.data)) {
-      writeJsonAtomic(this.file + '.bak', previous.disk);
-    } else {
-      writeJsonAtomic(this.file + '.bak', next);
-    }
+    // The primary rename is the commit point. Until it succeeds, leave the readable backup intact.
     writeJsonAtomic(this.file, next);
+    if (replaceBackup) {
+      // After a credential edit the backup must also carry the new value (including an explicit clear).
+      const recovery = previous?.raw && !credentialsChanged(previous.raw, this.data) ? previous.disk : next;
+      try { writeJsonAtomic(backupFile, recovery); }
+      catch (_) { console.error('配置已保存，备份暂未更新:', path.basename(backupFile)); }
+    }
+
     return true;
   }
 

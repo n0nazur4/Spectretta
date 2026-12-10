@@ -868,3 +868,55 @@ test('Windows config never overwrites unreadable ciphertext and can retry a fail
   assert.equal(reload.save(), true);
   assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, '');
 });
+
+test('Windows private provider URLs migrate without changing the original endpoint or relay label', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-url-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const baseUrl = 'https://fixture-user:fixture-pass@example.test/custom';
+  const usageUrl = 'https://example.test/api?key=fixture-query';
+  const name = '中转站 ' + baseUrl.replace(/^https:\/\//, '');
+  const providers = [{ id: 'fixture', type: 'custom', name, baseUrl, usageUrl },
+    { id: 'plain', type: 'custom', baseUrl: 'https://public.example.test/api' }];
+  fs.writeFileSync(file, JSON.stringify({ providers }));
+  fs.writeFileSync(file + '.bak', JSON.stringify({ providers }));
+  const data = new JsonStore(file, defaultConfig).load();
+  assert.deepEqual(data.providers.find((p) => p.id === 'fixture'), providers[0]);
+  for (const snapshot of [file, file + '.bak']) {
+    const disk = fs.readFileSync(snapshot, 'utf8');
+    assert.ok(/public\.example\.test/.test(disk));
+    assert.doesNotMatch(disk, /fixture-user|fixture-pass|fixture-query/);
+  }
+  fs.unlinkSync(file);
+  assert.deepEqual(new JsonStore(file, defaultConfig).load().providers.find((p) => p.id === 'fixture'), providers[0]);
+});
+
+test('Windows failed primary rename leaves the sole readable backup available for restart', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-fallback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const backup = file + '.bak';
+  fs.writeFileSync(backup, JSON.stringify({ quips: { apiKey: 'fixture-old-key' } }));
+  const store = new JsonStore(file, defaultConfig);
+  assert.equal(store.load().quips.apiKey, 'fixture-old-key');
+  const previous = fs.readFileSync(backup);
+  store.data.quips.apiKey = 'fixture-new-key';
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('injected primary rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try { assert.equal(store.save(), false); }
+  finally { fs.renameSync = rename; }
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(fs.readFileSync(backup), previous);
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, 'fixture-old-key');
+  assert.equal(store.save(), true);
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, 'fixture-new-key');
+});
