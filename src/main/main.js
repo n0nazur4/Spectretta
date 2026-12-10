@@ -2358,8 +2358,15 @@ async function refreshCharRail(options = {}) {
     let sessionTickets = [];
     try {
       if (root) {
+        const sameRepo = (a, b) => {
+          try {
+            const ga = projectTarget.gitCommonRoot(a);
+            const gb = projectTarget.gitCommonRoot(b);
+            return !!(ga && gb && ga === gb);
+          } catch (_) { return false; }
+        };
         sessionTickets = codexSessions.ticketItems({
-          home: codexHome(), projectRoot: root, now,
+          home: codexHome(), projectRoot: root, now, sameRepo,
         });
       }
     } catch (error) {
