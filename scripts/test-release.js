@@ -6,6 +6,63 @@ const os = require('node:os');
 const path = require('node:path');
 const { defaultConfig } = require('../src/main/config');
 const { filesForRelease, scanRelease } = require('./release-files');
+if (process.argv[2] === '--packed-smoke') {
+  const [, , , exe, profile, mode] = process.argv;
+  if (!exe || !profile || !['fresh', 'upgrade'].includes(mode)) {
+    throw new Error('Usage: node scripts/test-release.js --packed-smoke <exe> <new-profile> fresh|upgrade');
+  }
+  runPackedSmoke(path.resolve(exe), path.resolve(profile), mode);
+  return;
+}
+
+function runPackedSmoke(exe, profile, mode) {
+  const { spawnSync } = require('node:child_process');
+  // Require a new directory so the smoke run cannot consume or overwrite a real profile.
+  fs.mkdirSync(profile);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-smoke-home-'));
+  const roaming = path.join(home, 'AppData', 'Roaming');
+  const local = path.join(home, 'AppData', 'Local');
+  const temp = path.join(home, 'Temp');
+
+  try {
+    for (const dir of [roaming, local, temp]) fs.mkdirSync(dir, { recursive: true });
+    // Carry only Windows runtime settings into Electron, excluding host CLI paths and credentials.
+    const env = {
+      SystemRoot: process.env.SystemRoot, SystemDrive: process.env.SystemDrive,
+      ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
+      // A clean PATH also keeps the Claude importer from enumerating real WSL users via reg.exe.
+      PATH: home, ProgramFiles: path.join(home, 'Programs'),
+      USERPROFILE: home, HOME: home, APPDATA: roaming, LOCALAPPDATA: local,
+      TEMP: temp, TMP: temp,
+      HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1',
+    };
+    const disabled = { modelApi: false, handoff: false, pm: false };
+    const configFile = path.join(profile, 'config.json');
+    if (mode === 'upgrade') {
+      fs.writeFileSync(configFile, JSON.stringify({ firstRunDone: true, components: disabled }));
+    }
+
+    const args = ['--data-dir=' + profile, '--smoke-test', '--proxy-server=http://127.0.0.1:1'];
+    if (mode === 'upgrade') args.push('--smoke-upgrade');
+    const result = spawnSync(exe, args, { env, cwd: home, stdio: 'inherit', timeout: 60000 });
+    const reportFile = path.join(profile, 'smoke-report.json');
+    assert.ifError(result.error);
+    assert.ok(fs.existsSync(reportFile), 'Electron did not write a smoke report, exit status ' + result.status);
+    const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+    console.log(JSON.stringify(report, null, 2));
+    assert.equal(result.status, 0, report.error);
+    assert.equal(report.ok, true);
+    assert.equal(report.mode, mode);
+    if (mode === 'upgrade') {
+      const saved = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      assert.deepEqual(saved.components, disabled);
+      assert.ok(!saved.autoImport);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 test('fresh installs require explicit provider and paid quip opt-in', () => {
   const config = defaultConfig();
   // Qoder 是本地只读日志源：不需要 Key/令牌、不联网，默认启用不涉及代用户开通付费服务。

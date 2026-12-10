@@ -71,14 +71,11 @@ jobs:
 
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'toolperch-roaming'
           $profile = Join-Path $env:APPDATA 'AI 桌宠'
-          New-Item -ItemType Directory -Path $profile -Force | Out-Null
+          New-Item -ItemType Directory -Path $env:APPDATA -Force | Out-Null
           $exe = Join-Path $install 'Spectretta.exe'
           if (!(Test-Path -LiteralPath (Join-Path $install 'resources/component-catalog.json'))) { throw 'Missing bundled trusted catalog.' }
-          $smoke = Start-Process -FilePath $exe -ArgumentList "--data-dir=`"$profile`" --smoke-test" -Wait -PassThru -WindowStyle Hidden
-          if ($smoke.ExitCode -ne 0) {
-            Get-Content -LiteralPath (Join-Path $profile 'smoke-report.json') -ErrorAction SilentlyContinue
-            throw "Packed base smoke test exited with $($smoke.ExitCode)"
-          }
+          node scripts/test-release.js --packed-smoke $exe $profile fresh
+          if ($LASTEXITCODE -ne 0) { throw 'Packed fresh profile smoke failed.' }
 
           foreach ($label in @('Model-API', 'Relay')) {
             $zip = Join-Path 'dist/editions' "Spectretta-$label-$($manifest.version).zip"
@@ -118,6 +115,9 @@ jobs:
             if (Test-Path -LiteralPath (Join-Path $upgrade $obsolete)) { throw "Obsolete install entry remains: $obsolete" }
           }
           if ((Get-Content -LiteralPath $sentinel) -ne 'preserve me') { throw 'Upgrade rewrote user data.' }
+          $smokeProfile = Join-Path $env:RUNNER_TEMP 'toolperch-upgrade-smoke-profile'
+          node scripts/test-release.js --packed-smoke (Join-Path $upgrade 'Spectretta.exe') $smokeProfile upgrade
+          if ($LASTEXITCODE -ne 0) { throw 'Packed upgrade profile smoke failed.' }
       - uses: actions/upload-artifact@v4
         with:
           name: spectretta-windows
