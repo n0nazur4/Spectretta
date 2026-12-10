@@ -9,7 +9,8 @@
 <link rel="stylesheet" href="settings.css">
 </head>
 <body>
-<aside id="nav" role="tablist" aria-label="设置页导航">
+<aside id="nav">
+  <div class="nav-scroll" role="tablist" aria-label="设置页导航">
   <div class="brand">Spectretta<small id="brand-who">AI 桌宠</small></div>
   <div class="nav-label">桌宠</div>
   <a href="#appearance" data-tab="appearance" role="tab" aria-selected="false">外观</a>
@@ -23,7 +24,9 @@
   <div class="nav-label">扩展</div>
   <a href="#components" data-tab="components" role="tab" aria-selected="false">扩展组件</a>
   <a href="#takeover" data-tab="takeover" data-capability="handoff" class="hidden" role="tab" aria-selected="false">接手与转接</a>
-  <div class="nav-foot"><a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a><button id="save" class="primary">保存设置</button><div id="save-msg" role="status"></div></div>
+  <a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a>
+  </div>
+  <div class="nav-foot"><button id="save" class="primary">保存设置</button><div id="save-msg" role="status"></div></div>
 </aside>
 <main>
   <section id="tab-tools" class="tab">
