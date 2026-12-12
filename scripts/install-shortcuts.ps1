@@ -12,15 +12,53 @@ if ($Mode -eq 'Development') {
     $InstallRoot = Split-Path -Parent $PSScriptRoot
 }
 if (!$InstallRoot -or ![IO.Path]::IsPathRooted($InstallRoot)) { throw 'An absolute installation path is required.' }
-$InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+Add-Type -Namespace Spectretta -Name InstallPaths -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetLongPathName(string path, System.Text.StringBuilder result, uint capacity);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetShortPathName(string path, System.Text.StringBuilder result, uint capacity);
+'@
+
+function Get-LongPath([string]$Path) {
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $buffer = New-Object Text.StringBuilder 32768
+    $length = [Spectretta.InstallPaths]::GetLongPathName($fullPath, $buffer, $buffer.Capacity)
+    if ($length -and $length -lt $buffer.Capacity) { return $buffer.ToString() }
+
+    # A shortcut may point to an executable removed by an earlier upgrade.
+    # Expand its existing parent even when the executable cannot be resolved.
+    $parent = [IO.Path]::GetDirectoryName($fullPath)
+    if ($parent) {
+        $length = [Spectretta.InstallPaths]::GetLongPathName($parent, $buffer, $buffer.Capacity)
+        if ($length -and $length -lt $buffer.Capacity) {
+            return [IO.Path]::Combine($buffer.ToString(), [IO.Path]::GetFileName($fullPath))
+        }
+    }
+    return $fullPath
+}
+
+$InstallRoot = Get-LongPath $InstallRoot
 $legacyNames = @('ToolPerch', 'AI 桌宠', 'AI桌宠')
 $currentName = 'Spectretta'
 $target = Join-Path $InstallRoot 'Spectretta.exe'
 $ownedTargets = @($target) + @($legacyNames | ForEach-Object { Join-Path $InstallRoot ($_ + '.exe') })
+
+function Test-OwnedTarget([string]$Path) {
+    return $Path -and [IO.Path]::IsPathRooted($Path) -and $ownedTargets -contains (Get-LongPath $Path)
+}
+
 if ($Mode -eq 'Stop') {
+    $processNames = @($currentName) + $legacyNames
+    foreach ($exe in $ownedTargets) {
+        $buffer = New-Object Text.StringBuilder 32768
+        $length = [Spectretta.InstallPaths]::GetShortPathName($exe, $buffer, $buffer.Capacity)
+        if ($length -and $length -lt $buffer.Capacity) {
+            $processNames += [IO.Path]::GetFileNameWithoutExtension($buffer.ToString())
+        }
+    }
     # Match both name and full executable path; other installations can keep running.
-    foreach ($process in Get-Process -Name (@($currentName) + $legacyNames) -ErrorAction SilentlyContinue) {
-        if ($process.Path -and $ownedTargets -contains $process.Path) {
+    foreach ($process in Get-Process -Name $processNames -ErrorAction SilentlyContinue) {
+        if (Test-OwnedTarget $process.Path) {
             try {
                 [void]$process.CloseMainWindow()
                 if (!$process.WaitForExit(1500)) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
@@ -29,8 +67,8 @@ if ($Mode -eq 'Stop') {
             }
         }
     }
-    foreach ($process in Get-Process -Name (@($currentName) + $legacyNames) -ErrorAction SilentlyContinue) {
-        if ($ownedTargets -contains $process.Path) { throw 'Exit the running application before continuing.' }
+    foreach ($process in Get-Process -Name $processNames -ErrorAction SilentlyContinue) {
+        if (Test-OwnedTarget $process.Path) { throw 'Exit the running application before continuing.' }
     }
     exit 0
 }
@@ -43,7 +81,7 @@ if ($Mode -eq 'Development') {
     $ownedTargets = @($target)
 }
 function Test-OwnedLink($Link) {
-    return $ownedTargets -contains $Link.TargetPath -and
+    return (Test-OwnedTarget $Link.TargetPath) -and
         ($Mode -ne 'Development' -or $Link.Arguments -eq $arguments)
 }
 

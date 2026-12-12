@@ -39,16 +39,31 @@ FunctionEnd
 
   !ifndef BUILD_UNINSTALLER
     ; Earlier uninstallers use WMI or terminate by executable name. Only bypass one
-    ; registered to this exact legacy installation. Keep the registration on failure.
+    ; registered to this exact legacy installation, including its 8.3 alias.
     ReadRegStr $R1 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
-    ${If} $R1 == $INSTDIR
+    System::Call 'kernel32::GetLongPathNameW(w "$INSTDIR", w .r14, i ${NSIS_MAX_STRLEN}) i.r13'
+    ${If} $R3 == 0
+    ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+      StrCpy $R4 "$INSTDIR"
+    ${EndIf}
+    System::Call 'kernel32::GetLongPathNameW(w "$R1", w .r15, i ${NSIS_MAX_STRLEN}) i.r13'
+    ${If} $R3 == 0
+    ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+      StrCpy $R5 $R1
+    ${EndIf}
+    ${If} $R5 == $R4
     ${AndIf} ${FileExists} "$INSTDIR\resources\app.asar"
       ReadRegStr $R1 SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" UninstallString
       ${If} $R1 != ""
         !insertmacro GetInQuotes $R2 "$R1"
-        ${If} $R2 == "$INSTDIR\Uninstall AI桌宠.exe"
-        ${OrIf} $R2 == "$INSTDIR\Uninstall AI 桌宠.exe"
-        ${OrIf} $R2 == "$INSTDIR\Uninstall ToolPerch.exe"
+        System::Call 'kernel32::GetLongPathNameW(w "$R2", w .r15, i ${NSIS_MAX_STRLEN}) i.r13'
+        ${If} $R3 == 0
+        ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+          StrCpy $R5 $R2
+        ${EndIf}
+        ${If} $R5 == "$R4\Uninstall AI桌宠.exe"
+        ${OrIf} $R5 == "$R4\Uninstall AI 桌宠.exe"
+        ${OrIf} $R5 == "$R4\Uninstall ToolPerch.exe"
           StrCpy $SpectrettaLegacyUninstaller $R2
           StrCpy $SpectrettaLegacyCommand $R1
           StrCpy $SpectrettaLegacyKey "${UNINSTALL_REGISTRY_KEY}"
