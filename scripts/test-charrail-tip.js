@@ -960,6 +960,22 @@ test('T-090 mousemove 同一目标只判定一次；穿透结果与逐事件判�
     '穿透判定序列不得因为去重而改变');
 });
 
+test('T-298 离开窗口后同点重入原头像，立即恢复点击并继续去重', () => {
+  const h = probeHarness();
+  h.push(payload([fullEntry()]));
+  const face = h.hosts()[0].querySelector('.face');
+  assert.ok(face);
+  const before = h.sent.ignore.length;
+  dispatchMove(h, face, 126, 98);
+  for (const fn of h.doc.listeners.mouseleave) fn({ type: 'mouseleave', target: h.doc });
+  assert.deepEqual(h.sent.ignore.slice(before), [false, true]);
+  dispatchMove(h, face, 126, 98);
+  assert.deepEqual(h.sent.ignore.slice(before), [false, true, false], '重入第一帧就必须取消穿透');
+  dispatchMove(h, face, 128, 98);
+  assert.equal(h.sent.ignore.length - before, 3, '同一头像内移动不重复发 IPC');
+  assert.equal(h.tip().hidden, false);
+});
+
 /* ---------- F.4 截断才给 title ---------- */
 
 test('T-090 只有真的被截断才补 title：超宽/超高给全文，恢复后撤掉', () => {
