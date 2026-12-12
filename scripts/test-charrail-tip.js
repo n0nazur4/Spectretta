@@ -692,8 +692,8 @@ test('T-304 无工单子 Agent 显示其身份并始终打开当前子会话', (
   h.push(payload([entryFor(firstSession)]));
   h.hover('codex');
   const work = h.tip().querySelector('.tip-work');
-  assert.equal(work.querySelector('.tip-task').textContent, '打开管理会话');
-  assert.equal(work.getAttribute('aria-label'), '打开管理会话');
+  assert.equal(work.querySelector('.tip-task').textContent, '打开子 Agent 会话');
+  assert.equal(work.getAttribute('aria-label'), '打开子 Agent 会话');
   work.emit('click');
   assert.equal(plain(h.sent.open.at(-1)).sessionId, firstSession,
     '无票悬停入口必须打开对应子会话');
@@ -701,9 +701,11 @@ test('T-304 无工单子 Agent 显示其身份并始终打开当前子会话', (
 
   h.hosts()[0].emit('click');
   const row = h.ids['host-list'].querySelector('.subagent');
+  assert.match(h.ids['host-list'].querySelector('.who').textContent, /1 个会话/);
+  assert.doesNotMatch(h.ids['host-list'].querySelector('.who').textContent, /张工单/);
   assert.ok(row, '无票子会话应明确采用子 Agent 行样式');
   assert.equal(row.querySelector('.tid').textContent, '子 Agent');
-  assert.equal(row.querySelector('.ttl').textContent, '检查气泡事件');
+  assert.equal(row.querySelector('.ttl').textContent, 'Cicero · 检查气泡事件');
   assert.equal(row.getAttribute('data-focus'), 'session:' + firstSession);
   row.emit('click');
   assert.equal(plain(h.sent.open.at(-1)).sessionId, firstSession);
@@ -715,6 +717,14 @@ test('T-304 无工单子 Agent 显示其身份并始终打开当前子会话', (
   refreshed.emit('click');
   assert.equal(plain(h.sent.open.at(-1)).sessionId, nextSession,
     '同名子 Agent 更新后必须打开本轮会话');
+
+  const parallel = entryFor(nextSession);
+  parallel.tickets.unshift(entryFor(firstSession).tickets[0]);
+  h.push(payload([parallel]));
+  h.hover('codex');
+  h.tip().querySelector('.tip-work').emit('click');
+  assert.equal(plain(h.sent.open.at(-1)).sessionId, nextSession,
+    '并发同名子 Agent 必须按当前会话定位');
 });
 
 test('T-258 有票 T-248：蓝行真实票名且票号仅一次，点击载荷保留 sessionId', () => {

@@ -643,13 +643,11 @@ test('D1: bubble outline, anchors and box are untouched by the typography work',
 });
 
 test('普通大气泡轮廓与尾部同一拍出现，不再分层闪出', () => {
-  assert.match(petCss, /\.bubble\.open \.bshape, \.bubble\.open \.b1, \.bubble\.open \.b2 \{ opacity: 1; transform: none; \}/);
-  assert.doesNotMatch(petCss, /\.bubble(?:\.open)? \.b(?:shape|1|2) \{[^}]*transition-delay/,
-    'normal bubble outline parts must not stagger on open or close');
-  assert.doesNotMatch(petCss, /\.bubble\.open \.text \{[^}]*var\(--dur-base\)/,
-    'normal bubble copy must not wait for its cloud to appear');
-  assert.doesNotMatch(petCss, /\.bubble\.open\.compact \.puff(?:-text)? \{[^}]*transition-delay/,
-    'compact bubble and its puff copy must appear together');
+  assert.match(petCss, /\.bubble \{[^}]*opacity: 0;/);
+  assert.match(petCss, /\.bubble\.open \{[^}]*opacity: 1;/);
+  assert.doesNotMatch(petCss, /\.(?:bshape|b1|b2|puff|puff-text|text|handoff-shape)\s*\{[^}]*(?:transition|animation|opacity)\s*:\s*(?!none\b)[\w.]/,
+    'the outline, tail and copy should transition only as part of their parent');
+  assert.match(petCss, /\.bubble \.halo use \{ fill: none; stroke: var\(--line\); \}/);
   assert.match(petCss, /\.bubble \.halo \{[^}]*opacity: 0/,
     'the shadow copy must stay hidden outside hover');
   assert.match(petCss, /\.bubble\.open:hover \.halo \{ opacity: 1; \}/,

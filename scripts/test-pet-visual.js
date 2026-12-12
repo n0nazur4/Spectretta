@@ -25,6 +25,77 @@ const pet = read('pet.css').replace(/\/\*[\s\S]*?\*\//g, '');
 const bubble = read('pet-bubble.css').replace(/\/\*[\s\S]*?\*\//g, '');
 const html = read('pet.html');
 
+// electron scripts/test-pet-visual.js --frames。独立配置、隐藏窗口，默认 node 测试不启动 Electron。
+if (process.versions.electron && process.argv.includes('--frames')) {
+  const { app, BrowserWindow } = require('electron');
+  const out = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'spectretta-bubble-'));
+  app.setPath('userData', out);
+  app.disableHardwareAcceleration();
+  app.whenReady().then(async () => {
+    const timeout = setTimeout(() => { console.error('Bubble frame check timed out'); app.exit(1); }, 10000);
+    const win = new BrowserWindow({
+      ...geometry.windowSize(1.5), show: false, frame: false, transparent: true,
+      webPreferences: { backgroundThrottling: false },
+    });
+    const wc = win.webContents;
+    await win.loadURL('about:blank');
+    wc.debugger.attach();
+    await wc.debugger.sendCommand('Page.enable');
+    await wc.debugger.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: `
+      const listeners = new Map();
+      window.pet = { assetsDir: '', send() {}, async invoke() {},
+        on(key, fn) { listeners.set(key, fn); } };
+      window.emit = (key, data) => listeners.get(key)(data);
+    ` });
+    await wc.debugger.sendCommand('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+    });
+    await win.loadFile(path.join(dir, 'pet.html'));
+    await wc.executeJavaScript(`
+      document.querySelector('#char-img').src = '../../assets/characters/deepseek-classic.png';
+      window.say = amount => emit('cmd', { name: 'say', seconds: 30,
+        lines: [{t: '示例余额', s: 'A'}, {t: amount, s: 'B'}, {t: '今日已用 ¥1.20', s: 'C'}] });
+      window.cloud = document.querySelector('#bubble');
+      document.fonts.ready.then(() => true);
+    `);
+    for (const open of [true, false]) {
+      const frames = await wc.executeJavaScript(`(async () => {
+        const frames = [];
+        const parts = [...cloud.querySelectorAll('.bshape, .b1, .b2, #text')];
+        const open = ${open};
+        if (open) say('¥12.34'); else emit('cmd', {name: 'hide'});
+        let updated = false;
+        do {
+          const opacity = Number(getComputedStyle(cloud).opacity);
+          if (open && !updated && opacity > 0 && opacity < 1) { say('¥12.30'); updated = true; }
+          frames.push([opacity, ...parts.map(p => Number(getComputedStyle(p).opacity))]);
+          if (opacity === Number(open)) break;
+          await new Promise(requestAnimationFrame);
+        } while (frames.length < 120);
+        return frames;
+      })()`);
+      assert.ok(frames.some(([v]) => v > 0 && v < 1), JSON.stringify(frames));
+      assert.equal(frames.at(-1)[0], Number(open));
+      for (const [, ...parts] of frames) assert.deepEqual(parts, [1, 1, 1, 1]);
+      console.log(open ? 'open' : 'close', frames.length, 'frames', out);
+      if (open) {
+        assert.equal(await wc.executeJavaScript("document.querySelector('#l2').textContent"), '¥12.30');
+        const {x, y} = await wc.executeJavaScript(`(() => {
+          const r = cloud.querySelector('.bshape').getBoundingClientRect();
+          return {x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2)};
+        })()`);
+        await wc.debugger.sendCommand('Input.dispatchMouseEvent', {type: 'mouseMoved', x, y});
+        await new Promise(resolve => setTimeout(resolve, 250));
+        assert.ok(await wc.executeJavaScript("cloud.matches(':hover')"));
+        assert.equal(await wc.executeJavaScript("getComputedStyle(cloud.querySelector('.halo-normal')).fill"), 'none');
+        fs.writeFileSync(path.join(out, 'bubble.png'), (await wc.capturePage()).toPNG());
+      }
+    }
+    clearTimeout(timeout);
+    app.exit(0);
+  }).catch(error => { console.error(error); app.exit(1); });
+}
+
 function mediaRanges(css, condition) {
   const ranges = [];
   let from = 0;
@@ -63,7 +134,7 @@ test('bubble outline, anchor geometry and mirrored layout are unchanged', () => 
 
 test('bubble stays click-through until open and keeps its pointer hit areas', () => {
   assert.match(pet, /\.bubble \{[^}]*pointer-events: none/);
-  assert.match(pet, /\.bubble\.open \{\s*pointer-events: auto;\s*\}/);
+  assert.match(pet, /\.bubble\.open \{\s*opacity: 1;\s*pointer-events: auto;\s*\}/);
   assert.match(pet, /\.bubble\.open svg path, \.bubble\.open svg ellipse \{ pointer-events: visiblePainted; cursor: pointer; \}/);
 });
 
@@ -261,7 +332,7 @@ test('bubble text hierarchy is driven by the new pet tokens', () => {
 test('bubble appear/collapse moves inward only, never scales outward', () => {
   const [motion] = mediaRanges(pet, NO_PREF);
   const body = pet.slice(motion[0], motion[1]);
-  assert.match(body, /\.bubble \{ translate: 0 calc\(var\(--u\) \* 18\); transition: translate var\(--dur-bubble-in\)/);
+  assert.match(body, /\.bubble \{ translate: 0 calc\(var\(--u\) \* 18\); transition: translate var\(--dur-bubble-in\) var\(--ease-out-soft\), opacity var\(--dur-bubble-in\) var\(--ease-out-soft\); \}/);
   assert.match(body, /\.bubble\.open \{ translate: 0 0; \}/);
   assert.doesNotMatch(body, /scale\(/, 'bubble motion must not scale');
   const scaled = pet.split('\n').filter((line) => /\.bubble|\.puff/.test(line) && /scale\(/.test(line));

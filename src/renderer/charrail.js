@@ -273,6 +273,10 @@
     return /^T-\d+$/i.test(String(id || ''));
   }
 
+  function isChildSession(item) {
+    return item.source === 'codex' && item.sessionId && item.parentSession && !isBoundTicketId(item.id);
+  }
+
   // T-078：「在干什么」一行 —— 用户最想先看到的信息，放在位置与时间之下、额度之上。
   // 有票写票号+标题并可点；无票管理会话蓝行只写「打开管理会话」，不回填昵称/工单/UUID。
   function workRow(entry) {
@@ -281,22 +285,26 @@
     const chip = entry.chip || null;
     const ticket = chip || (Array.isArray(entry.tickets) ? entry.tickets[0] : null) || null;
     const bound = !!(ticket && isBoundTicketId(ticket.id));
+    // 同名子会话可能并行，先按当前会话定位完整记录。
+    const matches = ticket ? (entry.tickets || []).filter(item => item.id === ticket.id && item.source === ticket.source) : [];
+    const original = matches.find(item => item.sessionId && item.sessionId === entry.sessionId) || matches[0] || ticket;
+    const child = original && isChildSession(original);
     if (bound) {
       const task = tipPart('div', 'tip-task', [ticket.id, ticket.title].filter(Boolean).join(' · '));
       watchTruncation(task, task.textContent, 'height');
       row.append(task);
+    } else if (child) {
+      row.append(tipPart('div', 'tip-task', '打开子 Agent 会话'));
     } else if (ticket && ticket.id) {
       row.append(tipPart('div', 'tip-task', '打开管理会话'));
     }
     const progress = progressText(entry);
     if (progress) row.append(tipPart('div', 'tip-progress', progress));
     if (!ticket || !ticket.id) return row;
-    // chip 只有 id/source/title：泳道从 tickets 里同一张工单取，保证与工单卡的载荷一致。
-    const original = (entry.tickets || []).find(item => item.id === ticket.id && item.source === ticket.source) || ticket;
     const lane = original.lane;
     const openLabel = bound
       ? ['打开工单 ' + ticket.id, ticket.title, progress].filter(Boolean).join(' · ')
-      : '打开管理会话';
+      : child ? '打开子 Agent 会话' : '打开管理会话';
     return makeClickable(row, openLabel, {
       kind: 'item', id: ticket.id, source: ticket.source, host: original.host || entry.host,
       character: original.character || entry.character, lane, project: original.project || entry.project || '',
@@ -874,6 +882,7 @@
       return;
     }
     const tickets = entry.tickets.slice(0, 4);
+    const sessionCount = entry.tickets.filter(item => item.source === 'codex' && !isBoundTicketId(item.id)).length;
     const externalSessions = entry.external ? (entry.externalSessions || []).slice(0, 4) : [];
     const linkedTickets = entry.external ? (entry.linkedTickets || []).slice(0, 4) : [];
     const projectName = entry.project ?? model?.project?.name ?? '';
@@ -882,7 +891,7 @@
     const projectMode = model && model.projectMode === 'locked' ? 'locked' : 'auto';
     const projectModeLabel = projectMode === 'locked' ? '已锁定' : '跟随最近输入';
     // 轮询重建行时不重造卡片：内容没变就复用旧节点，避免白底和文字在数据刷新时闪一下。
-    const signature = [entry.host, entry.label, projectName, projectMode, tickets.map((ticket) =>
+    const signature = [entry.host, entry.label, projectName, projectMode, entry.tickets.length, sessionCount, tickets.map((ticket) =>
       [ticket.id, ticket.source, ticket.lane, ticket.title, ticket.worktree, ticket.sessionLabel,
         ticket.sessionId, ticket.parentSession].join('\u0001')).join('\u0002'),
     externalSessions.map((session) => [session.project, session.title, session.active].join('\u0001')).join('\u0002'),
@@ -897,6 +906,10 @@
       if (entry.external) {
         who.textContent = [entry.label, (externalSessions[0] && (externalSessions[0].projectName || externalSessions[0].project)) || projectName,
           externalSessions.length + ' 个会话'].filter(Boolean).join(' · ');
+      } else if (sessionCount) {
+        const ticketCount = entry.tickets.length - sessionCount;
+        who.textContent = [entry.label, projectName, ticketCount && ticketCount + ' 张工单',
+          sessionCount + ' 个会话'].filter(Boolean).join(' · ');
       } else {
         who.textContent = [entry.label, projectName, entry.tickets.length + ' 张工单'].filter(Boolean).join(' · ');
       }
@@ -950,8 +963,7 @@
       }
       for (const ticket of tickets) {
         const button = document.createElement('button');
-        const boundTicket = isBoundTicketId(ticket.id);
-        const subagent = ticket.source === 'codex' && ticket.sessionId && !boundTicket;
+        const subagent = isChildSession(ticket);
         button.className = subagent ? 'ticket session subagent' : 'ticket';
         button.type = 'button';
         button.dataset.lane = ticket.lane;
@@ -966,7 +978,7 @@
         const title = document.createElement('span');
         title.className = 'ttl';
         title.textContent = subagent
-          ? (ticket.title || ticket.sessionLabel || '子会话')
+          ? ([...new Set([ticket.sessionLabel, ticket.title].filter(Boolean))].join(' · ') || '子会话')
           : ticket.title;
         // 工单标题是 nowrap + ellipsis：真被截断时才补 title，未截断不给（否则满屏 tooltip）。
         watchTruncation(title, title.textContent);
@@ -975,8 +987,7 @@
         lane.textContent = ticket.laneLabel;
         button.append(id, title, lane);
         button.setAttribute('aria-label', [
-          subagent ? ticket.sessionLabel : ticket.id,
-          subagent ? '无工单子 Agent' : '',
+          subagent ? '无工单子 Agent' : ticket.id,
           title.textContent, ticket.laneLabel, entry.label, projectName, ticket.worktree,
         ].filter(Boolean).join(' · '));
         button.addEventListener('click', (event) => {
