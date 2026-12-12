@@ -530,7 +530,8 @@
     document.querySelectorAll('.prov').forEach((card) => {
       const p = cfg.providers[+card.dataset.i], out = card.querySelector('.prov-status');
       if (!p || !out) return;
-      const s = data && data.snapshots && data.snapshots[p.id];
+      const usage = window.PetUsage;
+      const s = usage.quotaSnapshot(p, data?.snapshots?.[p.id], data?.config?.refresh?.intervalSec ?? cfg.refresh?.intervalSec);
       out.removeAttribute('title');
       if (!p.enabled) { out.textContent = '已停用'; return; }
       if (p.type === 'antigravity' && (!s || (!s.ok && !s.stale))) {
@@ -538,15 +539,14 @@
         return;
       }
       if (!s) { out.textContent = ''; return; }
-      const usage = window.PetUsage;
+      const source = usage.quotaSource(p, s);
       if (s.error) out.title = s.error;
-      if (!s.ok && !s.stale) { out.textContent = usage.errorKind(s.error).label; return; }
+      if (!s.ok && !s.stale) { out.textContent = [source, usage.errorKind(s.error).label].filter(Boolean).join(' · '); return; }
       const fmt = n => (s.currency === 'CNY' ? '¥' : s.currency === 'USD' ? '$' : s.currency ? s.currency + ' ' : '') + n.toFixed(2);
       const parts = [];
       if (usage.isRelay(p, s)) {
         const metric = usage.relayMetric(s, data.ledgers?.[p.id]);
         if (Number.isFinite(metric.value)) parts.push(metric.label + ' ' + fmt(metric.value));
-        if (metric.kind === 'used') parts.push(usage.providerHostname(p));
         if (metric.kind === 'unknown') parts.push(metric.hint);
       } else if (Number.isFinite(s.balance)) {
         parts.push('余额 ' + fmt(s.balance));
@@ -563,12 +563,11 @@
           parts.push([w.label, state].filter(Boolean).join(' '));
         }
       }
-      const note = window.PetUsage.staleNote(s, p);
+      const note = s.error || !s.ok ? window.PetUsage.staleNote(s, null) : s.stale ? '记录陈旧' : '';
       if (!parts.length && !note) { out.textContent = ''; return; }
-      const source = ['local', 'session-log'].includes(s.source) ? '本地记录' : s.source === 'relay' ? '中转站' : '';
-      const time = !(p.type === 'antigravity' && s.stale) && s.at && Number.isFinite(new Date(s.at).getTime()) ? usage.recordTime(s) : '';
+      const time = usage.successTime(s);
       const tool = data.quotaRoute?.mode === 'matched' && data.quotaRoute.id === p.id && data.quotaRoute.tool;
-      out.textContent = [...parts, note || source, time, tool && '当前工具 ' + tool].filter(Boolean).join(' · ');
+      out.textContent = [...parts, source, note, time ? '上次成功 ' + time : '记录时间未知', tool && '当前工具 ' + tool].filter(Boolean).join(' · ');
     });
   }
   // 启用开关是用户的显式动作：主进程当场入/出墓碑（墓碑只由这一步产生）。

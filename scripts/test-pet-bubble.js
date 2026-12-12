@@ -536,18 +536,52 @@ test('quota pages show verified metrics, keep source attribution, and preserve t
   assert.equal(ctx.pageIdx, 0);
 });
 
+test('T-299: quota age honors scheduling, provider cadence and success timestamps without rewriting saved data', () => {
+  const { quotaSnapshot, quotaIntervalSec } = require('../src/shared/usage');
+  const { quotaView, ratesByHost } = require('../src/main/quota-freshness');
+  const now = Date.now();
+  const stale = (type, age, sec) => !!quotaSnapshot({ type }, { ok: true, at: now - age }, sec, now).stale;
+  assert.equal(quotaIntervalSec(0), 300);
+  assert.equal(stale('newapi', 119999, 20), false);
+  assert.equal(stale('newapi', 120000, 20), true);
+  assert.equal(stale('newapi', 600000, 900), false);
+  assert.equal(stale('newapi', 1800000, 900), true);
+  const qoder = require('../src/main/providers/qoder').STALE_MS;
+  const gravity = require('../src/main/providers/antigravity').STALE_MS;
+  assert.equal(stale('qoder', qoder, 60), false);
+  assert.equal(stale('qoder', qoder + 1, 60), true);
+  assert.equal(stale('antigravity', gravity - 1, 300), false);
+  assert.equal(stale('antigravity', gravity, 900), true);
+  const old = Object.freeze({ ok: true, at: now - 48 * 86400000, lastTry: now, balance: 0, stale: false,
+    windows: [{ expired: true, resetsAt: Math.floor(now / 1000) - 1 }] });
+  const saved = { old, fresh: { ok: true, at: new Date(now).toISOString() }, unknown: { ok: true },
+    failed: { ok: true, at: now, error: 'HTTP 429' }, explicit: { ok: true, at: now, stale: true }, future: { ok: true, at: now + 1 } };
+  const providers = Object.keys(saved).map(id => ({ id, type: 'newapi' }));
+  const rates = Object.fromEntries(providers.map(p => [p.id, { perHour: 2 }]));
+  const view = quotaView(providers, saved, rates, 300, now);
+  assert.deepEqual(view.snapshots.old, { ...old, stale: true });
+  assert.equal(view.snapshots.failed.stale, true);
+  assert.equal(view.snapshots.explicit.stale, true);
+  assert.equal(old.stale, false);
+  assert.deepEqual(view.usageRates, { fresh: rates.fresh });
+  assert.deepEqual(ratesByHost({ hosts: [{ host: 'claude', provider: 'old' }, { host: 'codex', provider: 'fresh' }] },
+    view.usageRates), { codex: rates.fresh });
+});
+
 test('T-286: a verified shared wallet uses its newest balance while keeping the focused route and failures visible', () => {
   const provider = (id, walletGroup, extra = {}) => ({ id, name: id, type: 'newapi', baseUrl: 'https://relay.invalid/v1', enabled: true, walletGroup, ...extra });
   const providers = [provider('A', 'shared'), provider('B', 'shared'), provider('C', 'separate'),
     provider('D', '', { userId: 'alice' }), provider('E', '', { userId: 'bob' }),
     provider('F', 'shared', { baseUrl: 'https://elsewhere.invalid/v1' }), provider('G', 'shared')];
-  const snap = (balance, at, extra = {}) => ({ ok: true, balance, at, currency: 'USD', ...extra });
+  const base = Date.now() - 10000;
+  const snap = (balance, at, extra = {}) => ({ ok: true, balance, at: base + at, currency: 'USD', ...extra });
+  const clock = (offset) => require('../src/shared/usage').snapshotClock(base + offset);
   const data = {
     config: { providers }, ledgers: {}, activeProviders: providers.map(p => p.id),
     quotaRoute: { mode: 'matched', tool: 'codex', id: 'A' },
     currentHarness: { kind: 'exclusive', host: 'codex', label: 'Codex' },
     snapshots: {
-      A: snap(0, 1000, { stale: true, error: 'network timeout', lastTry: 9000 }),
+      A: snap(0, 1000, { stale: true, error: 'network timeout', lastTry: base + 9000 }),
       B: snap(12.5, 2000), C: snap(20, 2000), D: snap(30, 3000, { extra: { mode: 'user' } }),
       E: snap(40, 4000, { extra: { mode: 'user' } }), F: snap(50, 5000), G: snap(60, 6000, { currency: 'EUR' }),
     },
@@ -561,14 +595,16 @@ test('T-286: a verified shared wallet uses its newest balance while keeping the 
   ]) vm.runInContext(petSource.slice(petSource.indexOf(start), petSource.indexOf(end)), ctx);
   const pages = () => plain(vm.runInContext('buildPages()', ctx));
   assert.deepEqual(pages().map(page => page.pid), ['A', 'C', 'D', 'E', 'F', 'G']);
-  assert.deepEqual(pages()[0].lines.map(line => line.t), ['Codex · A', 'USD 12.50', '取自 B · 当前刷新失败（网络失败）']);
+  assert.deepEqual(pages()[0].lines.map(line => line.t), ['Codex · A', 'USD 12.50', '取自 B · ' + clock(2000) + ' · 当前刷新失败（网络失败）']);
   data.snapshots.B = snap(0, 3000);
   assert.equal(pages()[0].lines[1].t, 'USD 0.00');
   data.snapshots.A = snap(8, 4000);
   assert.equal(pages()[0].lines[1].t, 'USD 8.00');
+  data.snapshots.B = snap(99, 86400000);
+  assert.equal(pages()[0].lines[1].t, 'USD 8.00', 'a future clock cannot supersede the last known observation');
   data.snapshots.B = snap(9, 5000);
   assert.equal(pages()[0].lines[1].t, 'USD 9.00');
-  assert.equal(pages()[0].lines[2].t, '取自 B');
+  assert.equal(pages()[0].lines[2].t, '取自 B · ' + clock(5000));
   data.snapshots.A = { ok: false, error: 'network timeout', stale: false };
   assert.deepEqual(pages()[0].lines.map(line => line.t), ['Codex', '额度读取失败', 'A · 网络失败']);
   assert.equal(pages()[1].pid, 'B', 'a failed first read does not prove two snapshots share a wallet');
@@ -801,7 +837,7 @@ test('T-158 B: the bubble stale note stays short and provider-independent, so it
   const ctx = vm.createContext({ window: { PetUsage: require('../src/shared/usage') } });
   vm.runInContext(petSource.slice(start, end) + '\nglobalThis.bubbleStaleNote = bubbleStaleNote;', ctx);
   const bubbleStaleNote = ctx.bubbleStaleNote;
-  const at = new Date(2026, 11, 7, 13, 16).getTime();
+  const at = new Date(new Date().getFullYear() - 1, 11, 7, 13, 16).getTime();
 
   const note = bubbleStaleNote({ ok: true, stale: true, at, error: null }, { name: 'Qoder' });
   assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
@@ -849,11 +885,11 @@ test('T-158 B: the bubble stale note stays short and provider-independent, so it
 
 test('T-162 A: the bubble pages get their stale note from bubbleStaleNote, never the shared provider copy', () => {
   const providers = [{ id: 'relay', type: 'newapi', name: 'Qoder 中转站', baseUrl: 'https://relay.example/v1', enabled: true }];
-  const at = new Date(2026, 11, 7, 13, 16).getTime();
+  const at = Date.now() - 48 * 86400000;
   const ctx = vm.createContext({
     data: {
       config: { providers }, ledgers: {},
-      snapshots: { relay: { ok: true, stale: true, at, error: null, balance: 12.3, currency: 'USD' } },
+      snapshots: { relay: { ok: true, stale: false, at, error: null, balance: 12.3, currency: 'USD' } },
       quotaProviderIds: ['relay'], activeProviders: ['relay'], quotaRoute: null,
     },
     character: 'claude', fmtMoney: (v) => '$' + v.toFixed(2), fmtLeft: () => '',
@@ -863,11 +899,11 @@ test('T-162 A: the bubble pages get their stale note from bubbleStaleNote, never
   vm.runInContext(petSource.slice(petSource.indexOf('  function amountStyle('), petSource.indexOf('  function randomLines(')), ctx);
   const pages = JSON.parse(vm.runInContext('JSON.stringify(buildPages())', ctx));
   const copy = pages.flatMap((page) => page.lines.map((line) => line.t));
-  const notes = copy.filter((text) => text.includes('记录'));
+  const notes = copy.filter((text) => text.includes('陈旧'));
 
   assert.ok(notes.length > 0, 'a stale snapshot must show its observation date');
   for (const note of notes) {
-    assert.equal(note, require('../src/shared/usage').recordTime({at}), 'the call site must use the short bubble note');
+    assert.equal(note, '陈旧 ' + require('../src/shared/usage').successTime({ ok: true, at }), 'the call site must use the short bubble note');
     assert.ok(note.length <= 20, 'the bubble note must stay short, got ' + note.length + '「' + note + '」');
   }
   assert.ok(!copy.some((text) => text.includes('下次取数后自动更新')),
