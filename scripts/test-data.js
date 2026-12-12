@@ -6459,8 +6459,14 @@ test('acceptance deliverable bridge rejects traversal, streams and non-http prot
   fs.writeFileSync(inside, '# ok');
   fs.mkdirSync(path.dirname(outside), { recursive: true });
   fs.writeFileSync(outside, 'secret');
+  const insideStat = fs.statSync(inside, { bigint: true });
+  function assertSameFile(candidate) {
+    const actual = fs.statSync(candidate, { bigint: true });
+    assert.equal(actual.dev, insideStat.dev);
+    assert.equal(actual.ino, insideStat.ino);
+  }
   try {
-    assert.equal(await components.resolveDeliverable(repo, 'docs/note.md'), inside);
+    assertSameFile(await components.resolveDeliverable(repo, 'docs/note.md'));
     assert.equal(await components.resolveDeliverable(repo, '../' + path.basename(outside)), '');
     assert.equal(await components.resolveDeliverable(repo, 'docs/note.md:alt'), '');
     assert.equal(components.resolveDeliverableUrl('file:///etc/passwd'), '');
@@ -6475,7 +6481,8 @@ test('acceptance deliverable bridge rejects traversal, streams and non-http prot
       project: repo, value: 'docs/note.md',
       shell: { openExternal: () => {}, openPath: (p) => { opened.push(p); return ''; } },
     }), true);
-    assert.deepEqual(opened, [inside]);
+    assert.equal(opened.length, 1);
+    assertSameFile(opened[0]);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(path.dirname(outside), { recursive: true, force: true });
@@ -8619,15 +8626,21 @@ test('T-246 内置 PM：source=schlenk 时部署 bin/schlenk.mjs 并校验关键
   assert.equal(fs.readFileSync(result.cli, 'utf8'), 'schlenk launcher\n');
 });
 
-test('T-246 pmSourceDir：无 TEAM_PM_SRC 时可落到 Active/schlenk 候选', () => {
+test('T-246 pmSourceDir：无 TEAM_PM_SRC 时可落到 Active/schlenk 候选', (t) => {
   const { pmSourceDir } = require('./build-components');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-pm-source-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const root = path.join(fixture, '.flasks', 'Spectretta', 'worker');
+  const source = path.join(fixture, 'Active', 'schlenk');
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(path.join(source, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'bin', 'schlenk.mjs'), '// fixture\n');
   const previous = process.env.TEAM_PM_SRC;
   try {
     delete process.env.TEAM_PM_SRC;
-    const root = path.resolve(__dirname, '..');
     const resolved = pmSourceDir(root);
+    assert.equal(resolved, source);
     assert.ok(fs.existsSync(path.join(resolved, 'bin', 'schlenk.mjs')), '能解析到带 schlenk.mjs 的源');
-    assert.match(resolved.replace(/\\/g, '/'), /schlenk$/i);
   } finally {
     if (previous === undefined) delete process.env.TEAM_PM_SRC;
     else process.env.TEAM_PM_SRC = previous;

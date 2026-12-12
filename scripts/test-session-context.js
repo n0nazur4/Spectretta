@@ -178,9 +178,11 @@ test('默认首读概览提供真实 HEAD、分支及来自当前会话和暂存
   const selected = path.join(root, 'src', 'selected.js');
   fs.writeFileSync(outside, 'outside worktree');
   fs.writeFileSync(selected, 'current implementation');
+  const linked = path.join(root, 'linked');
+  fs.symlinkSync(path.join(root, 'src'), linked, process.platform === 'win32' ? 'junction' : 'dir');
   fs.writeFileSync(path.join(root, 'src', 'next.js'), 'staged implementation');
   git(root, 'add', 'src/next.js');
-  for (const file_path of [outside, selected]) {
+  for (const file_path of [outside, path.join(linked, 'selected.js'), selected]) {
     fs.appendFileSync(from, '\n' + JSON.stringify({
       type: 'response_item', payload: { type: 'function_call', arguments: JSON.stringify({ file_path }) }
     }));
@@ -201,6 +203,32 @@ test('默认首读概览提供真实 HEAD、分支及来自当前会话和暂存
   const limited = JSON.parse(run('--overview').stdout).navigation;
   assert.equal(limited.scopes.length, 12);
   assert.equal(limited.limited, true);
+});
+
+test('Windows 会话仅记录 8.3 短路径时仍能定位当前工作树文件', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { from, root, run, git } = fixture(t);
+  const result = spawnSync('cmd.exe', ['/d', '/u', '/c', 'for %I in (.) do @echo %~sI'], {
+    cwd: root, encoding: 'utf16le', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const shortRoot = result.stdout.trim();
+  const longRoot = fs.realpathSync.native(root);
+  assert.equal(fs.realpathSync.native(shortRoot), longRoot);
+  if (!path.relative(longRoot, shortRoot)) return t.skip('当前卷没有生成 8.3 别名');
+  git(longRoot, 'init', '-q');
+  fs.writeFileSync(path.join(longRoot, 'src', 'selected.js'), 'current implementation');
+  fs.appendFileSync(from, '\n' + JSON.stringify({
+    type: 'response_item', payload: {
+      type: 'function_call', arguments: JSON.stringify({ file_path: path.join(shortRoot, 'src', 'selected.js') })
+    }
+  }));
+  const read = run('--overview', '--workspace', longRoot);
+  assert.equal(read.status, 0, read.stderr);
+  assert.deepEqual(JSON.parse(read.stdout).navigation.scopes, [
+    { scope: 'src/selected.js', evidence: ['session'] }
+  ]);
 });
 
 test('无法确定 Git 工作树时首读仍返回会话正文', t => {

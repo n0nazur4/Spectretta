@@ -758,12 +758,13 @@ test('MiniMax plan page drops the source badge and M4 keeps only the weekly wind
 
 test('Windows config protects legacy credentials, recovery files, and account edits across Electron restarts', {
   skip: process.platform !== 'win32',
-}, (t) => {
+}, async (t) => {
   const { spawnSync } = require('node:child_process');
+  const { setTimeout: delay } = require('node:timers/promises');
   const electron = require('electron');
   const modulePath = require.resolve('../src/main/config');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-dpapi-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const file = path.join(dir, 'config.json');
   const first = 'fixture-key-初始';
   const second = 'fixture-key-updated';
@@ -815,22 +816,30 @@ test('Windows config protects legacy credentials, recovery files, and account ed
   `);
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  const launch = (mode) => {
-    const result = spawnSync(electron, [appFile, mode], { env, timeout: 30000, encoding: 'utf8', windowsHide: true });
+  const launch = async (mode) => {
+    const args = [appFile, mode];
+    const options = { cwd: dir, env, timeout: 30000, encoding: 'utf8', windowsHide: true };
+    let result = spawnSync(electron, args, options);
+    // Windows can briefly hold the executable after extraction or a previous exit.
+    // EBUSY means the child never started. Do not retry a crash or failed assertion.
+    for (let attempt = 0; result.error?.code === 'EBUSY' && attempt < 8; attempt++) {
+      await delay(Math.min(100 * 2 ** attempt, 1000));
+      result = spawnSync(electron, args, options);
+    }
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
   };
-  launch('migrate');
+  await launch('migrate');
   for (const name of fs.readdirSync(dir).filter((name) => name.startsWith('config.json'))) {
     const disk = fs.readFileSync(path.join(dir, name), 'utf8');
     for (const secret of [first, second, token, cookie, quips, oldBackup]) assert.ok(!disk.includes(secret), name);
   }
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).projectLock, 'fixture-project');
-  launch('restart');
+  await launch('restart');
 
   // Corrupt the primary after a successful write and recover the cleared value from the backup.
   fs.writeFileSync(file, '{"apiKey":"' + first);
-  launch('recover');
+  await launch('recover');
   assert.ok(fs.readdirSync(dir).some((name) => name.startsWith('config.json.broken-') && name !== 'config.json.broken-fixture'));
   for (const name of fs.readdirSync(dir).filter((name) => name.startsWith('config.json'))) {
     assert.ok(!fs.readFileSync(path.join(dir, name), 'utf8').includes(first), name);
