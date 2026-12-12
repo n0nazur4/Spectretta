@@ -642,6 +642,20 @@ test('D1: bubble outline, anchors and box are untouched by the typography work',
   assert.match(bubbleCss, /\.root\.left \.bubble \.handoff-actions button \{[^}]*scaleX\(-1\)/);
 });
 
+test('普通大气泡轮廓与尾部同一拍出现，不再分层闪出', () => {
+  assert.match(petCss, /\.bubble\.open \.bshape, \.bubble\.open \.b1, \.bubble\.open \.b2 \{ opacity: 1; transform: none; \}/);
+  assert.doesNotMatch(petCss, /\.bubble(?:\.open)? \.b(?:shape|1|2) \{[^}]*transition-delay/,
+    'normal bubble outline parts must not stagger on open or close');
+  assert.doesNotMatch(petCss, /\.bubble\.open \.text \{[^}]*var\(--dur-base\)/,
+    'normal bubble copy must not wait for its cloud to appear');
+  assert.doesNotMatch(petCss, /\.bubble\.open\.compact \.puff(?:-text)? \{[^}]*transition-delay/,
+    'compact bubble and its puff copy must appear together');
+  assert.match(petCss, /\.bubble \.halo \{[^}]*opacity: 0/,
+    'the shadow copy must stay hidden outside hover');
+  assert.match(petCss, /\.bubble\.open:hover \.halo \{ opacity: 1; \}/,
+    'the outline shadow may appear on hover only');
+});
+
 // ---------------------------------------------------------------- T-091
 // 样式令牌 / reduced-motion / filter 过渡的源码契约（只追加，上面任何断言未改动）
 

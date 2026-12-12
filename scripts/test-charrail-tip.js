@@ -674,6 +674,49 @@ test('T-258 无票管理会话：蓝行/aria 均为「打开管理会话」，�
   });
 });
 
+test('T-304 无工单子 Agent 显示其身份并始终打开当前子会话', () => {
+  const firstSession = '01a2557b-1128-7171-8e70-22654a27f0f3';
+  const nextSession = '01a2564f-68cb-7462-a8f8-09ae501c87ab';
+  const entryFor = (sessionId) => fullEntry({
+    host: 'codex', label: 'Codex', harness: 'codex', harnessLabel: 'Codex', character: 'codex',
+    project: 'Spectretta', session: 'Cicero', sessionLabel: 'Cicero', sessionId,
+    chip: { id: 'Cicero', source: 'codex', title: '检查气泡事件' },
+    tickets: [{
+      id: 'Cicero', source: 'codex', title: '检查气泡事件', lane: 'working', laneLabel: '执行中',
+      host: 'codex', character: 'codex', project: 'Spectretta', sessionLabel: 'Cicero',
+      sessionId, parentSession: '01a253aa-777a-7333-a77b-493998ac88ec', worktree: 'D:/repo',
+    }],
+    count: 1, extra: 0, workingCount: 1, pendingCount: 0, confirmCount: 0,
+  });
+  const h = railHarness();
+  h.push(payload([entryFor(firstSession)]));
+  h.hover('codex');
+  const work = h.tip().querySelector('.tip-work');
+  assert.equal(work.querySelector('.tip-task').textContent, '打开管理会话');
+  assert.equal(work.getAttribute('aria-label'), '打开管理会话');
+  work.emit('click');
+  assert.equal(plain(h.sent.open.at(-1)).sessionId, firstSession,
+    '无票悬停入口必须打开对应子会话');
+  assert.equal(plain(h.sent.open.at(-1)).parentSession, '01a253aa-777a-7333-a77b-493998ac88ec');
+
+  h.hosts()[0].emit('click');
+  const row = h.ids['host-list'].querySelector('.subagent');
+  assert.ok(row, '无票子会话应明确采用子 Agent 行样式');
+  assert.equal(row.querySelector('.tid').textContent, '子 Agent');
+  assert.equal(row.querySelector('.ttl').textContent, '检查气泡事件');
+  assert.equal(row.getAttribute('data-focus'), 'session:' + firstSession);
+  row.emit('click');
+  assert.equal(plain(h.sent.open.at(-1)).sessionId, firstSession);
+  assert.equal(plain(h.sent.open.at(-1)).parentSession, '01a253aa-777a-7333-a77b-493998ac88ec');
+
+  h.push(payload([entryFor(nextSession)]));
+  const refreshed = h.ids['host-list'].querySelector('.subagent');
+  assert.equal(refreshed.getAttribute('data-focus'), 'session:' + nextSession);
+  refreshed.emit('click');
+  assert.equal(plain(h.sent.open.at(-1)).sessionId, nextSession,
+    '同名子 Agent 更新后必须打开本轮会话');
+});
+
 test('T-258 有票 T-248：蓝行真实票名且票号仅一次，点击载荷保留 sessionId', () => {
   const sessionId = '01a2564f-68cb-7462-a8f8-09ae501c87ab';
   const title = '实票验证 Codex GPT 子会话的可见证据';

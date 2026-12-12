@@ -883,7 +883,8 @@
     const projectModeLabel = projectMode === 'locked' ? '已锁定' : '跟随最近输入';
     // 轮询重建行时不重造卡片：内容没变就复用旧节点，避免白底和文字在数据刷新时闪一下。
     const signature = [entry.host, entry.label, projectName, projectMode, tickets.map((ticket) =>
-      [ticket.id, ticket.lane, ticket.title, ticket.worktree].join('\u0001')).join('\u0002'),
+      [ticket.id, ticket.source, ticket.lane, ticket.title, ticket.worktree, ticket.sessionLabel,
+        ticket.sessionId, ticket.parentSession].join('\u0001')).join('\u0002'),
     externalSessions.map((session) => [session.project, session.title, session.active].join('\u0001')).join('\u0002'),
     linkedTickets.map((ticket) => [ticket.id, ticket.status].join('\u0001')).join('\u0002')].join('\u0003');
     const changed = signature !== listSignature;
@@ -949,25 +950,35 @@
       }
       for (const ticket of tickets) {
         const button = document.createElement('button');
-        button.className = 'ticket';
+        const boundTicket = isBoundTicketId(ticket.id);
+        const subagent = ticket.source === 'codex' && ticket.sessionId && !boundTicket;
+        button.className = subagent ? 'ticket session subagent' : 'ticket';
         button.type = 'button';
         button.dataset.lane = ticket.lane;
         button.dataset.host = ticket.host || entry.host;
         button.dataset.project = ticket.project || projectName;
-        button.setAttribute('data-focus', 'ticket:' + [ticket.source, ticket.id].join(':'));
+        button.setAttribute('data-focus', subagent
+          ? 'session:' + ticket.sessionId
+          : 'ticket:' + [ticket.source, ticket.id].join(':'));
         const id = document.createElement('span');
         id.className = 'tid';
-        id.textContent = ticket.id;
+        id.textContent = subagent ? '子 Agent' : ticket.id;
         const title = document.createElement('span');
         title.className = 'ttl';
-        title.textContent = ticket.title;
+        title.textContent = subagent
+          ? (ticket.title || ticket.sessionLabel || '子会话')
+          : ticket.title;
         // 工单标题是 nowrap + ellipsis：真被截断时才补 title，未截断不给（否则满屏 tooltip）。
-        watchTruncation(title, ticket.title);
+        watchTruncation(title, title.textContent);
         const lane = document.createElement('span');
         lane.className = 'lane';
         lane.textContent = ticket.laneLabel;
         button.append(id, title, lane);
-        button.setAttribute('aria-label', [ticket.id, ticket.title, ticket.laneLabel, entry.label, projectName, ticket.worktree].filter(Boolean).join(' · '));
+        button.setAttribute('aria-label', [
+          subagent ? ticket.sessionLabel : ticket.id,
+          subagent ? '无工单子 Agent' : '',
+          title.textContent, ticket.laneLabel, entry.label, projectName, ticket.worktree,
+        ].filter(Boolean).join(' · '));
         button.addEventListener('click', (event) => {
           event.stopPropagation();
           api.open({
