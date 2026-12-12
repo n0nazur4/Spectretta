@@ -3706,14 +3706,15 @@ test('Codex ccs model routes only through its project model and matching CC Swit
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec('create table providers (id text, app_type text, name text, settings_config text, meta text, is_current integer)');
-  db.exec('create table proxy_request_logs (provider_id text, app_type text, request_model text, status_code integer, data_source text)');
+  db.exec('create table proxy_request_logs (provider_id text, app_type text, request_model text, status_code integer, data_source text, created_at integer)');
   db.prepare('insert into providers values (?, ?, ?, ?, ?, ?)').run('relay-account', 'codex', 'fixture', JSON.stringify({
     config: 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\n',
     auth: { OPENAI_API_KEY: 'fixture-key' },
   }), '{}', 0);
-  const insert = db.prepare('insert into proxy_request_logs values (?, ?, ?, ?, ?)');
-  for (let index = 0; index < 4; index++) insert.run('relay-account', 'codex', model, 200, 'proxy');
-  insert.run('relay-account', 'codex', 'ccs-superahhil/gpt-6.2-sol', 200, 'proxy');
+  const insert = db.prepare('insert into proxy_request_logs values (?, ?, ?, ?, ?, ?)');
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  for (let index = 0; index < 4; index++) insert.run('relay-account', 'codex', model, 200, 'proxy', nowSeconds - index);
+  insert.run('relay-account', 'codex', 'ccs-superahhil/gpt-6.2-sol', 200, 'proxy', nowSeconds);
   db.close();
 
   const relay = { id: 'quota-relay', type: 'custom', adapter: 'ccswitch-usage', baseUrl: 'https://relay.example/v1', apiKey: 'fixture-key', enabled: true };
@@ -3732,7 +3733,49 @@ test('Codex ccs model routes only through its project model and matching CC Swit
   updated.prepare('update proxy_request_logs set status_code = 503 where rowid = (select max(rowid) from proxy_request_logs where request_model = ?)').run(model);
   updated.close();
   assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
-    { mode: 'unmatched' }, 'a failed newest proxy sample cannot confirm the route');
+    { mode: 'matched', id: 'quota-relay' }, 'a temporary newest failure does not hide recent successful evidence for the same model and account');
+
+  const samples = new DatabaseSync(dbPath);
+  samples.prepare('update proxy_request_logs set status_code = 503 where request_model = ?').run(model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'failed requests alone cannot confirm a route');
+  samples.prepare('update proxy_request_logs set status_code = 200, created_at = ? where rowid = (select min(rowid) from proxy_request_logs where request_model = ?)')
+    .run(nowSeconds - 86400, model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'one recent successful sample remains valid when later temporary failures occur');
+  samples.prepare('update proxy_request_logs set created_at = ? where request_model = ?').run(nowSeconds - 8 * 86400, model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'proxy evidence older than seven days expires');
+  samples.prepare('update proxy_request_logs set created_at = ? where request_model = ?').run(nowSeconds + 3600, model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'future-dated proxy evidence is rejected');
+  samples.prepare('update proxy_request_logs set created_at = NULL where request_model = ?').run(model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'missing timestamps cannot confirm a route');
+  samples.prepare('delete from proxy_request_logs where request_model = ?').run(model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'missing model records cannot confirm a route');
+  samples.close();
+
+  const customCodexHome = path.join(home, 'custom-codex-home');
+  fs.writeFileSync(rollout, [
+    { type: 'session_meta', payload: { cwd: project, model_provider: 'openai' } },
+    { type: 'turn_context', payload: { cwd: project, model: 'gpt-6.3-astra' } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const customDay = path.join(customCodexHome, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+  fs.mkdirSync(customDay, { recursive: true });
+  fs.writeFileSync(path.join(customDay, 'rollout-custom.jsonl'), [
+    { type: 'session_meta', payload: { cwd: project, model_provider: 'openai' } },
+    { type: 'turn_context', payload: { cwd: project, model } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const customDb = new DatabaseSync(dbPath);
+  customDb.prepare('insert into proxy_request_logs values (?, ?, ?, ?, ?, ?)').run('relay-account', 'codex', model, 200, 'proxy', nowSeconds);
+  customDb.close();
+  fs.writeFileSync(path.join(customCodexHome, 'config.toml'), 'model_provider = "openai"\nmodel = "gpt-6.3-astra"\n');
+  harnessModel.clearCache();
+  const staleDefaultCodexDir = { ...config, activity: { codexDir: path.join(home, '.codex') } };
+  assert.deepEqual(detectQuotaRoutes(staleDefaultCodexDir, { home, projectRoot: project, env: { CODEX_HOME: customCodexHome } }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'CODEX_HOME overrides a stale default Codex directory for both model observations and config');
 
   harnessModel.clearCache();
   assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: path.join(home, 'other-project'), env: {} }).codex,
@@ -3754,9 +3797,23 @@ test('Codex ccs model routes only through its project model and matching CC Swit
   assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
     { mode: 'official' }, 'sub-agent proxy model evidence cannot change the main session route');
 
-  const restored = new DatabaseSync(dbPath);
-  restored.prepare('update proxy_request_logs set status_code = 200 where rowid = (select max(rowid) from proxy_request_logs where request_model = ?)').run(model);
-  restored.close();
+  writeRollout(rollout, { cwd: project, model_provider: 'openai' }, model);
+  fs.appendFileSync(rollout, JSON.stringify({ type: 'event_msg', payload: { text: 'x'.repeat(650000) } }) + '\n');
+  fs.utimesSync(rollout, now, new Date(now.getTime() - 2000));
+  for (const agent of [{ thread_source: 'subagent' }, { source: { subagent: { thread_spawn: { parent_thread_id: 'parent' } } } }]) {
+    writeRollout(agentRollout, { cwd: project, model_provider: 'openai', ...agent }, 'gpt-6.2-sol');
+    fs.utimesSync(agentRollout, now, now);
+    harnessModel.clearCache();
+    assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+      { mode: 'matched', id: 'quota-relay' }, 'a newer official sub-agent cannot mask the aggregate main model');
+  }
+
+  assert.deepEqual(detectQuotaRoutes(config, { home, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'without a locked project the latest main model overrides the official root default');
+  assert.deepEqual(detectQuotaRoutes(config, { home, env: {}, projectRoot: path.join(home, 'zcode'), projectRoots: { codex: '' } }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'an unrelated ZCode workspace cannot filter the active Codex main session');
+  fs.unlinkSync(rollout);
+  fs.unlinkSync(agentRollout);
   fs.writeFileSync(path.join(home, '.codex', 'config.toml'), `model_provider = "openai"\nmodel = "${model}"\n`);
   harnessModel.clearCache();
   assert.deepEqual(detectQuotaRoutes(config, { home, env: {} }).codex,

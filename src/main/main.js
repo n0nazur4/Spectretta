@@ -531,8 +531,9 @@ function quotaProjectRoot() {
 }
 function syncQuotaRoutes() {
   const zcodeProject = quotaProjectRoot();
-  const projectRoot = lockedProjectRoot() || zcodeProject;
-  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const codexProject = lockedProjectRoot() || '';
+  const projectRoot = codexProject || zcodeProject;
+  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { codex: codexProject, zcode: zcodeProject || projectRoot } });
   if (JSON.stringify(next) === JSON.stringify(quotaRoutes)) { pruneDisabledProviderState(); return false; }
   quotaRoutes = next;
   quotaRouteRevision++;
@@ -4473,7 +4474,7 @@ ipcMain.handle('environment:scan', async (e, draft) => {
   const zcodeProject = quotaProjectRoot();
   const projectRoot = lockedProjectRoot() || zcodeProject || (canUsePm() && currentProjectWorkspace()?.project) || '';
   const home = homeDir();
-  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { codex: lockedProjectRoot() || '', zcode: zcodeProject || projectRoot } });
   const kinds = [...new Set(definitions.map(t => t.transcript).filter(Boolean))];
   const readable = await Promise.all(kinds.map(async kind => {
     const dirs = transcriptDirs(kind, next);

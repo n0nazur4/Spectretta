@@ -84,17 +84,18 @@ function tomlSections(text) {
 }
 
 function readCodex(activity, providers, home, env, projectRoot) {
-  const dir = activity.codexDir || env.CODEX_HOME || providers.find((p) => p?.type === 'codex' && p.codexHome)?.codexHome
+  const dir = env.CODEX_HOME || activity.codexDir || providers.find((p) => p?.type === 'codex' && p.codexHome)?.codexHome
     || path.join(home, '.codex');
   const text = readText(path.join(dir, 'config.toml'));
   if (text === null) return UNMATCHED;
   const manifest = tomlSections(text || '');
   const root = manifest.get('');
   const profile = root.profile ? manifest.get('profiles.' + root.profile) : null;
-  const observedModel = projectRoot
-    ? require('./harness-model').read({ harness: 'codex', projectRoot, home })?.model
-    : '';
-  // A project-scoped main-session observation wins. When it is unavailable,
+  const observedModel = require('./harness-model').read({
+    harness: 'codex', projectRoot, home, latestMain: !projectRoot,
+    dirs: { codexSessionsDir: path.join(dir, 'sessions') },
+  })?.model;
+  // A locked project or the latest main session wins. When it is unavailable,
   // use Codex's selected profile/root model as explicit local config evidence.
   // A ccs prefix alone is never enough. CC Switch must confirm the account
   // through successful proxy records for that exact model.
@@ -343,7 +344,7 @@ function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel
   }
   return {
     claude: readClaude(activity, home, env),
-    codex: readCodex(activity, providers, home, env, projectRoot),
+    codex: readCodex(activity, providers, home, env, projectRoots.codex ?? projectRoot),
     gemini: readGemini(activity, providers, home, env),
     zcode: zcodeRoute(home, env, zcodeModel, projectRoots.zcode || projectRoot, activity.zcodeDir),
     opencode: readOpenCode(home, env, projectRoot),

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ADAPTER = 'ccswitch-usage';
+const CODEX_PROXY_EVIDENCE_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Match the stored request declaration as data. The extractor is never evaluated.
 const REQUEST = /^\s*\(\s*\{\s*request\s*:\s*\{\s*url\s*:\s*(["'])(https:\/\/[^"'\s]+\/v1\/usage)\1\s*,\s*method\s*:\s*(["'])GET\3\s*,\s*headers\s*:\s*\{\s*["']?Authorization["']?\s*:\s*(["'])Bearer \{\{apiKey\}\}\4\s*,?\s*\}\s*,?\s*\}\s*,\s*extractor\s*:/;
@@ -134,16 +135,23 @@ function codexProxyProvider(home, model, providers, { dbPath } = {}) {
   try {
     const { DatabaseSync } = require('node:sqlite');
     db = new DatabaseSync(file, { readOnly: true });
-    const rows = db.prepare(`
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const minSeconds = nowSeconds - Math.floor(CODEX_PROXY_EVIDENCE_MS / 1000);
+    const select = `
       SELECT p.id, p.app_type, p.settings_config, p.meta,
-        l.request_model, l.status_code, l.data_source
+        l.request_model, l.status_code, l.data_source, l.created_at, l.rowid AS sample_order
       FROM proxy_request_logs l
       JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
-      WHERE lower(p.app_type) = 'codex' AND l.request_model = ? AND l.data_source = 'proxy'
-      ORDER BY l.rowid DESC LIMIT 4
-    `).all(model);
-    if (rows.length < 1 || rows.some((row) => Number(row.status_code) !== 200
-      || row.data_source !== 'proxy')) return null;
+      WHERE l.app_type = 'codex' AND l.request_model = ? AND l.data_source = 'proxy'
+        AND l.status_code = 200 AND l.created_at BETWEEN ? AND ?
+      ORDER BY l.created_at DESC, l.rowid DESC LIMIT 4`;
+    const secondsRows = db.prepare(select).all(model, minSeconds, nowSeconds);
+    const millisRows = db.prepare(select).all(model, minSeconds * 1000, nowSeconds * 1000);
+    const rows = [...secondsRows, ...millisRows].sort((first, second) => {
+      const seconds = (value) => Number(value.created_at) > 100000000000 ? Number(value.created_at) / 1000 : Number(value.created_at);
+      return seconds(second) - seconds(first) || Number(second.sample_order) - Number(first.sample_order);
+    }).slice(0, 4);
+    if (rows.length < 1) return null;
     const providerIds = new Set(rows.map((row) => String(row.id || '')));
     if (providerIds.size !== 1 || providerIds.has('')) return null;
     const [row] = rows;
