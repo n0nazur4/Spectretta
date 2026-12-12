@@ -374,6 +374,25 @@ function safeEntry(root, relative) {
   } catch (_) { return null; }
 }
 
+function sessionFileRelative(root, candidate) {
+  if (!path.isAbsolute(candidate)) return '';
+  if (within(root, candidate)) return path.relative(root, candidate);
+  if (process.platform !== 'win32') return '';
+
+  // Git and the transcript can spell the worktree prefix differently (8.3 names).
+  // Match the prefix only. safeEntry still validates the original in-tree suffix.
+  let nativeRoot;
+  try { nativeRoot = fs.realpathSync.native(root); }
+  catch (_) { return ''; }
+  for (let parent = path.dirname(candidate); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+    try {
+      if (fs.lstatSync(parent).isSymbolicLink()) return '';
+      if (!path.relative(nativeRoot, fs.realpathSync.native(parent))) return path.relative(parent, candidate);
+    } catch (_) { return ''; }
+  }
+  return '';
+}
+
 function overview(session, workspace) {
   let location;
   try { location = navigationRoot(session, workspace); }
@@ -385,9 +404,7 @@ function overview(session, workspace) {
   const staged = gitAt(root, ['diff', '--cached', '--no-ext-diff', '--no-renames', '--name-only', '-z', '--diff-filter=ACMRT', '--']);
   const paths = new Map();
   let limited = session.truncated || staged.status !== 0 || Boolean(staged.error);
-  function add(candidate, reason) {
-    if (!path.isAbsolute(candidate) || !within(root, candidate)) return;
-    const relative = path.relative(root, candidate);
+  function add(relative, reason) {
     if (!relative || /[\x00-\x1f:]/.test(relative) || relative.split(path.sep).some(part => part.toLowerCase() === '.git')) return;
     const name = relative.split(path.sep).join('/');
     if (paths.has(name)) {
@@ -404,11 +421,11 @@ function overview(session, workspace) {
     paths.set(name, [reason]);
   }
   for (const hint of [...session.workspaceHints].reverse()) {
-    if (hint.file_path) add(localPath(hint.file_path), 'session');
+    if (hint.file_path) add(sessionFileRelative(root, localPath(hint.file_path)), 'session');
   }
   if (!staged.error && staged.status === 0) {
     for (const name of staged.stdout.split('\0').filter(Boolean)) {
-      add(path.join(root, name), 'staged');
+      add(path.relative(root, path.join(root, name)), 'staged');
     }
   }
   return {

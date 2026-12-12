@@ -178,9 +178,18 @@ test('默认首读概览提供真实 HEAD、分支及来自当前会话和暂存
   const selected = path.join(root, 'src', 'selected.js');
   fs.writeFileSync(outside, 'outside worktree');
   fs.writeFileSync(selected, 'current implementation');
+  let selectedShortPath = selected;
+  if (process.platform === 'win32') {
+    const shortRoot = require('node:child_process').execFileSync('cmd.exe', ['/d', '/c', 'for %I in ("' + root + '") do @echo %~sI'], { encoding: 'utf8' }).trim();
+    if (shortRoot && !path.win32.relative(root, shortRoot)) {
+      selectedShortPath = path.join(shortRoot, 'src', 'selected.js');
+    }
+  }
+  const linked = path.join(root, 'linked');
+  fs.symlinkSync(path.join(root, 'src'), linked, process.platform === 'win32' ? 'junction' : 'dir');
   fs.writeFileSync(path.join(root, 'src', 'next.js'), 'staged implementation');
   git(root, 'add', 'src/next.js');
-  for (const file_path of [outside, selected]) {
+  for (const file_path of [outside, path.join(linked, 'selected.js'), selectedShortPath, selected]) {
     fs.appendFileSync(from, '\n' + JSON.stringify({
       type: 'response_item', payload: { type: 'function_call', arguments: JSON.stringify({ file_path }) }
     }));

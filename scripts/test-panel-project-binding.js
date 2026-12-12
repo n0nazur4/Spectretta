@@ -9,7 +9,11 @@ const path = require('node:path');
 
 if (!process.versions.electron) {
   const { spawnSync } = require('node:child_process');
-  const result = spawnSync(require('electron'), [__filename], { stdio: 'inherit' });
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const result = spawnSync(require('electron'), [__filename], {
+    env, stdio: 'inherit', timeout: 60000, windowsHide: true,
+  });
   if (result.error) throw result.error;
   process.exit(result.status ?? 1);
 }
