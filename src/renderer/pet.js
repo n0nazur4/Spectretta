@@ -324,6 +324,7 @@
   }
   function setLines(lines, opts = {}) {
     rollVersion++;
+    textBox.classList.remove('fade');
     clearTimeout(gifTimer); gifTimer = null;
     const els = [l1, l2, l3];
     gif.style.display = 'none';
@@ -359,7 +360,8 @@
         e.replaceChildren(copy);
       } else e.textContent = ln.t;
     }
-    if (opts.fade) { textBox.classList.remove('fade'); void textBox.offsetWidth; textBox.classList.add('fade'); }
+    // 仅在已完全展开的气泡内换页淡入。开合中更新内容不再叠加第二次显隐。
+    if (opts.fade && getComputedStyle(bubble).opacity === '1') textBox.classList.add('fade');
   }
   function amountStyle(t) { return t.length > 9 ? 'S' : t.length > 6 ? 'P' : 'B'; }
   function shortName(p) { const n = String(p.name || quotaHostname(p) || p.id || '').replace(/\s*\/.*$/, '').replace(/^中转站\s*/, '').replace(/^https?:\/\//, '').trim(); return n.length > 13 ? n.slice(0, 12) + '…' : n; }
