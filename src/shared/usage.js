@@ -80,12 +80,48 @@
     }
     return '';
   }
+  function observedAt(snapshot) {
+    const value = snapshot?.at;
+    if (typeof value !== 'string' && typeof value !== 'number') return null;
+    const at = typeof value === 'string' && !Number.isFinite(Number(value)) ? Date.parse(value) : Number(value);
+    return at > 0 && Number.isFinite(new Date(at).getTime()) ? at : null;
+  }
+  // 与定时刷新及立绘的两轮有效期一致。Qoder 按需写日志，Antigravity 按面板内容变化计时。
+  function quotaIntervalSec(intervalSec) {
+    const sec = Number(intervalSec);
+    return Number.isFinite(sec) && sec ? Math.max(60, sec) : 300;
+  }
+  function quotaSnapshot(provider, snapshot, intervalSec, now = Date.now()) {
+    if (!snapshot?.ok) return snapshot;
+    const at = observedAt(snapshot);
+    const age = at === null ? null : now - at;
+    const aged = provider?.type === 'qoder' ? age > 6 * 3600000
+      : provider?.type === 'antigravity' ? age >= 10 * 60000
+      : age >= quotaIntervalSec(intervalSec) * 2000;
+    // 老快照可能没有 at，不能用 lastTry 或当前时间冒充成功观测。
+    const stale = snapshot.stale || snapshot.error || aged || age < 0 || (snapshot.at != null && at === null);
+    return stale && !snapshot.stale ? { ...snapshot, stale: true } : snapshot;
+  }
+  function quotaSource(provider, snapshot) {
+    if (snapshot?.source === 'session-log') return '会话日志';
+    if (snapshot?.source === 'cli') return '命令行';
+    if (snapshot?.source === 'local') return provider?.type === 'antigravity' ? '本地面板' : '本地记录';
+    if (snapshot?.source === 'relay' || isRelay(provider, snapshot)) return providerHostname(provider) || '中转站';
+    if (snapshot?.source === 'oauth') return '官方账号';
+    return snapshot?.source === 'api' || snapshot?.source === 'api-key' ? 'API' : '';
+  }
   function recordTime(snapshot) {
-    const date = new Date(snapshot?.at);
-    if (!snapshot?.at || !Number.isFinite(date.getTime())) return '上次记录';
+    const at = observedAt(snapshot);
+    if (!at) return '上次记录';
+    const date = new Date(at);
     const day = (date.getMonth() + 1) + '月' + date.getDate() + '日';
     const year = date.getFullYear() === new Date().getFullYear() ? '' : date.getFullYear() + '年';
-    return year + day + ' ' + snapshotClock(snapshot.at) + ' 记录';
+    return year + day + ' ' + snapshotClock(at) + ' 记录';
+  }
+  function successTime(snapshot) {
+    const at = observedAt(snapshot);
+    if (!snapshot?.ok || !at || at > Date.now()) return '';
+    return recordTime(snapshot).replace(/ 记录$/, '');
   }
   // 五态分类：有效零走正常展示（红色已用百分比），其余四态从错误文本归类，气泡与面板共用一套口径。
   function errorKind(error) {
@@ -99,8 +135,9 @@
   // 「陈旧」不等于「刷新失败」：额度快照只是按数据时间变旧时，面板/气泡/设置
   // 统一说清截至时间；只有刷新真的失败（无数据或带错误）才写失败、沿用最近值。
   function snapshotClock(at) {
-    const d = new Date(Number(at));
-    if (!Number.isFinite(d.getTime())) return '';
+    const time = observedAt({ at });
+    if (!time) return '';
+    const d = new Date(time);
     const pad = (n) => String(n).padStart(2, '0');
     return pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
@@ -115,7 +152,8 @@
       ? `额度快照截至 ${clock}，${name} 下次取数后自动更新`
       : `${name} 额度是最近一次快照，下次取数后自动更新`;
   }
-  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote, snapshotClock, remainingPercent, windowUnavailable, quotaWindows, antigravityQuotaSummary, relayOrigin, walletIdentity, recordTime };
+  const usage = { isRelay, relayMetric, providerHostname, errorKind, staleNote, snapshotClock, remainingPercent, windowUnavailable, quotaWindows, antigravityQuotaSummary, relayOrigin, walletIdentity, recordTime,
+    observedAt, quotaIntervalSec, quotaSnapshot, quotaSource, successTime };
   if (typeof module === 'object' && module.exports) module.exports = usage;
   else root.PetUsage = usage;
 })(typeof globalThis === 'object' ? globalThis : this);

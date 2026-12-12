@@ -8,7 +8,8 @@ const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = req
 const providers = require('./providers');
 const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
-const { errorKind, windowUnavailable, quotaWindows, walletIdentity } = require('../shared/usage');
+const { errorKind, windowUnavailable, quotaWindows, walletIdentity, quotaIntervalSec } = require('../shared/usage');
+const { quotaView, ratesByHost } = require('./quota-freshness');
 const portraitState = require('../shared/portrait-state');
 const portraitGate = require('../shared/portrait-gate');
 const harnessKind = require('../shared/harness-kind');
@@ -923,7 +924,11 @@ function pushData() {
   }
   const sources = enabledProviders();
   const quotaRoute = focusedQuotaRoute(character);
-  const usageRates = usageRate.rates(sources, config.data.refresh.intervalSec);
+  const intervalSec = config.data.refresh.intervalSec;
+  const rates = usageRate.rates(sources, intervalSec);
+  const { snapshots, usageRates } = typeof quotaView === 'function'
+    ? quotaView(sources, state.data.snapshots, rates, intervalSec)
+    : { snapshots: state.data.snapshots, usageRates: rates };
   if (!codexWorking) {
     for (const source of sources) {
       if (source.type === 'codex' || (quotaRoute?.tool === 'codex' && source.id === quotaRoute.id)) delete usageRates[source.id];
@@ -968,7 +973,7 @@ function pushData() {
   const quotaIds = sources.filter((p) => toolBoundProviderAlive(p) && !idleProvider(p)).map((p) => p.id);
   const visibleNotifications = state.data.notifications.filter((n) => !n.providerId || enabledIds.has(n.providerId));
   const payload = {
-    snapshots: Object.fromEntries(Object.entries(state.data.snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
+    snapshots: Object.fromEntries(Object.entries(snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
     usageRates, quotaProviderIds: quotaIds, quotaRoute, hiddenProviderIds,
     quotaRoutes: Object.fromEntries(Object.entries(quotaRoutes).map(([tool, route]) => [tool, { mode: route.mode, id: route.id }])),
@@ -1412,7 +1417,7 @@ function scheduleRefresh() {
   clearTimeout(failRetryTimer); // 周期重排时丢掉旧补试，由下一轮刷新结果重新决定
   failRetryTimer = null;
   portraitRetrySources.clear();
-  const sec = Math.max(60, Number(config.data.refresh.intervalSec) || 300);
+  const sec = quotaIntervalSec(config.data.refresh.intervalSec);
   refreshTimer = setInterval(() => refreshAll({ reason: 'timer' }), sec * 1000);
 }
 
@@ -2241,17 +2246,6 @@ function syncCharRail() {
   refreshCharRail({ force: true });
 }
 
-function charRailRates(radar) {
-  const providers = enabledProviders();
-  if (!providers.length) return {};
-  const rates = usageRate.rates(providers, config.data.refresh.intervalSec);
-  const byHost = {};
-  for (const host of (radar && Array.isArray(radar.hosts) ? radar.hosts : [])) {
-    if (host && host.provider && rates[host.provider]) byHost[host.host] = rates[host.provider];
-  }
-  return byHost;
-}
-
 function hideCharRail(reason = '') {
   resetCharRailOverlay();
   clearCharRailPreview();
@@ -2282,7 +2276,7 @@ function hideCharRail(reason = '') {
  * focusedQuotaRoute 的 matched 源（例如 ZCode 实际用 Kimi K3 时是 Kimi API）。
  * 不改变其它宿主，也不写回 radar。
  */
-function charRailLiveInfo(host, projectRoot) {
+function charRailLiveInfo(host, projectRoot, snapshots = state.data.snapshots) {
   if (!host) return null;
   const registry = harnessKind.harnessKind(host);
   const live = { host, harnessLabel: registry.label };
@@ -2305,7 +2299,7 @@ function charRailLiveInfo(host, projectRoot) {
   live.providerType = provider.type;
   live.sourceLabel = provider.name || provider.label || provider.id;
   live.sourceKind = badge ? badge.kind : null;
-  live.snapshot = state.data.snapshots[provider.id] || null;
+  live.snapshot = snapshots[provider.id] || null;
   live.lowBalance = Number(provider.lowBalance);
   live.warnPercent = Number(provider.warnPercent);
   return live;
@@ -2373,19 +2367,22 @@ async function refreshCharRail(options = {}) {
       log('codex sessions', error.message);
       sessionTickets = [];
     }
+    const sources = enabledProviders();
+    const intervalSec = config.data.refresh.intervalSec;
+    const view = quotaView(sources, state.data.snapshots, usageRate.rates(sources, intervalSec), intervalSec, now);
     const model = charrail.buildRail({
-      radar, rates: charRailRates(radar), now, currentHost, activityByHost, runningHosts: runningRailHosts,
+      radar, rates: ratesByHost(radar, view.usageRates), now, currentHost, activityByHost, runningHosts: runningRailHosts,
       sessionTickets,
       knownCharacters: rosterCharacters(),
       // 悬停卡需要区分「已锁定」与「跟随最近输入」，不能只显示项目名。
       projectMode: lockRoot ? 'locked' : 'auto',
       projectLocked: !!lockRoot,
-      sourceLabels: Object.fromEntries(enabledProviders().map((provider) => [provider.id, provider.name || provider.label || provider.id])),
+      sourceLabels: Object.fromEntries(sources.map((provider) => [provider.id, provider.name || provider.label || provider.id])),
       // providerId → TYPE_META.family；buildRail 把它写成 quotaSourceKind（官方/API/中转）。
-      sourceKinds: Object.fromEntries(enabledProviders().map((provider) => [provider.id,
+      sourceKinds: Object.fromEntries(sources.map((provider) => [provider.id,
         (providers.TYPE_META[provider.type] || {}).family || null])),
       // 当前宿主用实时 matched 源和快照，覆盖 PM radar 的配置默认；其它宿主不受影响。
-      live: charRailLiveInfo(currentHost, root),
+      live: charRailLiveInfo(currentHost, root, view.snapshots),
     });
     // 角色立绘路径由主进程统一给出（含 asar 包内路径与用户自定义图），渲染层不再维护易漏的白名单。
     model.characterImages = characterImages();

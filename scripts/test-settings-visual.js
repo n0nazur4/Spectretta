@@ -29,6 +29,36 @@ const strip = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '');
 const settingsCss = strip(settingsCssRaw);
 const tokens = strip(tokensRaw);
 
+test('T-299: settings keep the successful observation, effective source and refresh outcome distinct', () => {
+  const usage = require('../src/shared/usage');
+  const provider = { enabled: true, id: 'a', type: 'newapi', baseUrl: 'https://relay.example/v1' };
+  const cfg = { providers: [provider], refresh: { intervalSec: 300 } };
+  const at = Date.now() - 48 * 86400000;
+  const snapshot = { ok: true, at, balance: 0, currency: 'USD' };
+  const data = { snapshots: { a: snapshot }, quotaRoute: { mode: 'matched', id: 'a', tool: 'codex' } };
+  const out = { removeAttribute() {} };
+  const card = { dataset: { i: '0' }, querySelector: () => out };
+  const source = settingsJs.slice(settingsJs.indexOf('  function renderProviderStatus('), settingsJs.indexOf('  async function toggleProviderEnabled('));
+  const render = vm.runInNewContext(source + '\nrenderProviderStatus', { cfg, data, window: { PetUsage: usage }, document: { querySelectorAll: () => [card] } });
+  render();
+  const time = usage.successTime(snapshot);
+  assert.equal(out.textContent, '余额 $0.00 · relay.example · 记录陈旧 · 上次成功 ' + time + ' · 当前工具 codex');
+  assert.equal(snapshot.stale, undefined);
+  Object.assign(snapshot, { error: 'network timeout', lastTry: Date.now() });
+  render();
+  assert.match(out.textContent, /刷新失败（网络失败）/);
+  assert.ok(out.textContent.includes('上次成功 ' + time));
+  provider.type = 'codex';
+  data.snapshots.a = { ok: true, source: 'session-log', at: Date.now(), windows: [
+    { label: '旧窗口', expired: true, usedPercent: 100 }, { label: '七天', usedPercent: 10 }] };
+  render();
+  assert.match(out.textContent, /七天 剩 90% · 会话日志 · 上次成功/);
+  assert.doesNotMatch(out.textContent, /旧窗口|陈旧|失败|relay.example/);
+  data.snapshots.a = { ok: false, at: Date.now(), error: 'network timeout' };
+  render();
+  assert.equal(out.textContent, '网络失败');
+});
+
 /* ------------------------------------------------------------------ *
  * 最小 mock DOM：只覆盖 settings.js 的立绘预览与消息列表真正用到的接口。
  * 所有会改动树的动作都记进 MUTATIONS，用来断言「一个 DOM 都没碰」。
