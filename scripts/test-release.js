@@ -335,13 +335,26 @@ test('junction builds stage locked production packages including nested versions
   assert.equal(fs.existsSync(path.join(staged, 'dev-only')), false);
   assert.equal(config.directories.output, 'dist');
 });
-test('Windows upgrade migrates only owned shortcuts and preserves the startup choice', { skip: process.platform !== 'win32' }, t => {
+function runWindowsPowerShell(script, env = {}) {
   const { execFileSync } = require('node:child_process');
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-links-'));
+  const native = path.join(process.env.SystemRoot, 'Sysnative', 'WindowsPowerShell/v1.0/powershell.exe');
+  const powershell = fs.existsSync(native) ? native : 'powershell.exe';
+  const setup = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  ].join('\n');
+  return execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+    Buffer.from(setup + '\n' + script, 'utf16le').toString('base64')], {
+    windowsHide: true, timeout: 25000, encoding: 'utf8', stdio: 'pipe', env: { ...process.env, ...env },
+  }).trim();
+}
+
+test('Windows upgrade migrates only owned shortcuts and preserves the startup choice', { skip: process.platform !== 'win32' }, t => {
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-links-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const helper = path.resolve(__dirname, 'install-shortcuts.ps1');
   const script = [
-    "$ErrorActionPreference = 'Stop'",
     "$root = $env:SPECTRETTA_LINK_FIXTURE",
     "$app = Join-Path $root 'Installed app'",
     "$other = Join-Path $root 'Other app'",
@@ -349,21 +362,26 @@ test('Windows upgrade migrates only owned shortcuts and preserves the startup ch
     "$programs = Join-Path $root 'Programs'",
     "$startup = Join-Path $root 'Startup'",
     "foreach ($dir in @($app, $other, $desktop, $programs, $startup)) { [void][IO.Directory]::CreateDirectory($dir) }",
-    "$old = Join-Path $app 'AI桌宠.exe'",
+    "$old = Join-Path $app 'ToolPerch.exe'",
     "$new = Join-Path $app 'Spectretta.exe'",
-    "$foreign = Join-Path $other 'AI桌宠.exe'",
-    "foreach ($exe in @($old, $new, $foreign)) { [IO.File]::WriteAllText($exe, 'fixture') }",
+    "$foreign = Join-Path $other 'ToolPerch.exe'",
+    "foreach ($exe in @($old, $new, $foreign)) { [IO.File]::Copy((Join-Path $env:SystemRoot 'System32/ping.exe'), $exe) }",
     "$ws = New-Object -ComObject WScript.Shell",
+    "$fs = New-Object -ComObject Scripting.FileSystemObject",
+    "$shortApp = $fs.GetFolder($app).ShortPath",
+    "if ($env:SPECTRETTA_REQUIRE_SHORT_PATH -and $shortApp -eq $app) { throw 'TEMP did not provide a short alias' }",
+    "if ($shortApp -ne $app) { Write-Output 'Verified short alias for shortcut fixture' }",
     "function Make-Link($dir,$name,$target,$argsText='') { $lnk=$ws.CreateShortcut((Join-Path $dir ($name+'.lnk'))); $lnk.TargetPath=$target; $lnk.Arguments=$argsText; $lnk.Save() }",
-    "$params = @{ InstallRoot=$app; Desktop=$desktop; Programs=$programs; Startup=$startup }",
+    "$params = @{ InstallRoot=$shortApp; Desktop=$desktop; Programs=$programs; Startup=$startup }",
     "Make-Link $desktop 'ToolPerch' $old",
     "Make-Link $desktop 'AI 桌宠' $foreign",
     "Make-Link $desktop 'Spectretta' $new",
     "Make-Link $programs 'ToolPerch' $old",
     "Make-Link $programs 'AI 桌宠' $old",
     "Make-Link $programs 'Spectretta' $new",
-    "Make-Link $startup 'AI 桌宠' $old '--startup'",
+    "Make-Link $startup 'AI 桌宠' (Join-Path $shortApp 'ToolPerch.exe') '--startup'",
     "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
+    "$params.InstallRoot = $app",
     "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
     "foreach ($dir in @($desktop,$programs,$startup)) { $p=Join-Path $dir 'Spectretta.lnk'; if(!(Test-Path $p) -or $ws.CreateShortcut($p).TargetPath -ine $new){throw 'Missing new shortcut'} }",
     "if ($ws.CreateShortcut((Join-Path $startup 'Spectretta.lnk')).Arguments -ne '--startup') { throw 'Lost startup arguments' }",
@@ -373,11 +391,8 @@ test('Windows upgrade migrates only owned shortcuts and preserves the startup ch
     "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
     "if ((Get-ChildItem $startup | Measure-Object).Count) { throw 'Startup should remain off' }",
   ].join('\n');
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
-    Buffer.from(script, 'utf16le').toString('base64')], {
-    windowsHide: true, timeout: 15000, stdio: 'pipe',
-    env: { ...process.env, SPECTRETTA_LINK_FIXTURE: fixture, SPECTRETTA_LINK_HELPER: helper },
-  });
+  const result = runWindowsPowerShell(script, { SPECTRETTA_LINK_FIXTURE: fixture, SPECTRETTA_LINK_HELPER: helper });
+  if (result) t.diagnostic(result);
 });
 
 test('transfer component contains the shared scripts and styles referenced by its HTML', () => {
@@ -391,9 +406,9 @@ test('transfer component contains the shared scripts and styles referenced by it
 
 
 test('installer stops only legacy processes under its installation directory', { skip: process.platform !== 'win32' }, async t => {
-  const { spawn, execFileSync } = require('node:child_process');
+  const { spawn } = require('node:child_process');
   const { once } = require('node:events');
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-process-'));
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-process-'));
   const children = [];
   t.after(async () => {
     await Promise.all(children.map(async child => {
@@ -404,21 +419,37 @@ test('installer stops only legacy processes under its installation directory', {
     }));
     fs.rmSync(fixture, { recursive: true, force: true });
   });
-  for (const name of ['upgrade', 'unrelated']) {
-    const dir = path.join(fixture, name);
+  const owned = path.join(fixture, '要升级的 app');
+  const foreign = path.join(fixture, '另一个 app');
+  const exeName = 'AI桌宠.exe';
+  for (const dir of [owned, foreign]) {
     fs.mkdirSync(dir);
-    const file = path.join(dir, 'AI桌宠.exe');
-    fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'ping.exe'), file);
-    const child = spawn(file, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
+    fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'ping.exe'), path.join(dir, exeName));
+  }
+  const short = runWindowsPowerShell([
+    "$fs = New-Object -ComObject Scripting.FileSystemObject",
+    "$fs.GetFile($env:SPECTRETTA_PROCESS_EXE).ShortPath",
+  ].join('\n'), { SPECTRETTA_PROCESS_EXE: path.join(owned, exeName) });
+  if (process.env.SPECTRETTA_REQUIRE_SHORT_PATH) assert.notEqual(short.toLowerCase(), path.join(owned, exeName).toLowerCase());
+  if (short.toLowerCase() !== path.join(owned, exeName).toLowerCase()) t.diagnostic('Verified short alias for process fixture');
+
+  async function startFixture(executable) {
+    const child = spawn(executable, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
     children.push(child);
     await once(child, 'spawn');
+    return child;
   }
-  const stopped = once(children[0], 'exit');
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-    path.resolve(__dirname, 'install-shortcuts.ps1'), '-Mode', 'Stop', '-InstallRoot', path.join(fixture, 'upgrade')],
-  { windowsHide: true, timeout: 15000, stdio: 'pipe' });
-  // Resolves only when the matching process has actually exited.
-  assert.throws(() => process.kill(children[0].pid, 0), { code: 'ESRCH' });
-  await stopped;
-  assert.doesNotThrow(() => process.kill(children[1].pid, 0));
+
+  const unrelated = await startFixture(path.join(foreign, exeName));
+  for (const [executable, installRoot] of [[short, owned], [path.join(owned, exeName), path.dirname(short)]]) {
+    const matching = await startFixture(executable);
+    const stopDeadline = AbortSignal.timeout(30000);
+    const stopped = once(matching, 'exit', { signal: stopDeadline });
+    runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+      SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+      SPECTRETTA_INSTALL_ROOT: installRoot,
+    });
+    await stopped;
+    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+  }
 });
