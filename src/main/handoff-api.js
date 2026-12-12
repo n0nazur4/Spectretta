@@ -1284,12 +1284,42 @@ function parseTranscript(text, kind) {
 // 对话里出现的绝对路径 → Windows 路径（WSL 的 /mnt/x/ 和 /home/ 都转过去）
 function pathsIn(t, distro = 'Ubuntu') {
   const out = [];
-  for (const m of String(t).matchAll(/(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|\/home\/)[^\s"'`<>|*?,;:()\]]+/g)) {
-    let p = m[0].replace(/\\\\/g, '\\');
+  const text = String(t);
+  const windowsPath = raw => {
+    let p = raw.replace(/\\\\/g, '\\');
     const mnt = /^\/mnt\/([a-z])\/(.*)$/.exec(p);
     if (mnt) p = `${mnt[1].toUpperCase()}:\\${mnt[2].replace(/\//g, '\\')}`;
     else if (p.startsWith('/home/')) p = `\\\\wsl.localhost\\${distro}${p.replace(/\//g, '\\')}`;
-    out.push(p.replace(/\//g, '\\'));
+    return p.replace(/\//g, '\\');
+  };
+  const token = /(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|\/home\/)[^\s"'`<>|*?,;:()\]]+/g;
+  let m;
+  while ((m = token.exec(text))) {
+    const quote = text[m.index - 1];
+    if (quote === '"' || quote === "'") {
+      const end = text.indexOf(quote, m.index);
+      if (end > m.index) {
+        const escaped = text[m.index - 2] === '\\' && text[end - 1] === '\\';
+        const raw = text.slice(m.index, escaped ? end - 1 : end);
+        if (!/[\r\n<>|*?:]/.test(raw.slice(2))) {
+          out.push(windowsPath(raw));
+          token.lastIndex = end + 1;
+          continue;
+        }
+      }
+    }
+    // 未加引号的工具记录只在后续有分隔符且整段目录确实存在时跨过空格。
+    while (text[token.lastIndex] === ' ') {
+      const tail = text.slice(token.lastIndex, token.lastIndex + 1024);
+      const more = /^( [^\\/"'`<>|*?,;:()\]&\r\n]+)[\\/]+[^\s"'`<>|*?,;:()\]&]+/.exec(tail);
+      if (!more) break;
+      const dir = text.slice(m.index, token.lastIndex + more[1].length);
+      try {
+        if (!fs.statSync(windowsPath(dir)).isDirectory()) break;
+      } catch (_) { break; }
+      token.lastIndex += more[0].length;
+    }
+    out.push(windowsPath(text.slice(m.index, token.lastIndex)));
   }
   return out;
 }
