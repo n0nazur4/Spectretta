@@ -344,7 +344,7 @@ test('junction builds stage locked production packages including nested versions
   assert.equal(fs.existsSync(path.join(staged, 'dev-only')), false);
   assert.equal(config.directories.output, 'dist');
 });
-function runWindowsPowerShell(script, env = {}) {
+function runWindowsPowerShell(script, env = {}, cwd) {
   const { execFileSync } = require('node:child_process');
   const native = path.join(process.env.SystemRoot, 'Sysnative', 'WindowsPowerShell/v1.0/powershell.exe');
   const powershell = fs.existsSync(native) ? native : 'powershell.exe';
@@ -355,9 +355,38 @@ function runWindowsPowerShell(script, env = {}) {
   ].join('\n');
   return execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
     Buffer.from(setup + '\n' + script, 'utf16le').toString('base64')], {
-    windowsHide: true, timeout: 25000, encoding: 'utf8', stdio: 'pipe', env: { ...process.env, ...env },
+    windowsHide: true, timeout: 25000, encoding: 'utf8', stdio: 'pipe', cwd, env: { ...process.env, ...env },
   }).trim();
 }
+
+test('shortcut helper Add-Type ignores System.dll in its invocation directory', { skip: process.platform !== 'win32' }, t => {
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-plugin-cwd-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const pluginDirectory = path.join(fixture, 'plugins');
+  fs.mkdirSync(pluginDirectory);
+  fs.writeFileSync(path.join(pluginDirectory, 'System.dll'), 'not a managed assembly');
+  const env = {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_PLUGIN_DIRECTORY: pluginDirectory,
+    SPECTRETTA_INSTALL_ROOT: path.join(fixture, 'missing install'),
+    SPECTRETTA_DESKTOP: path.join(fixture, 'Desktop'),
+    SPECTRETTA_PROGRAMS: path.join(fixture, 'Programs'),
+    SPECTRETTA_STARTUP: path.join(fixture, 'Startup'),
+  };
+  for (const mode of ['Stop', 'Migrate', 'Uninstall']) {
+    const script = [
+      '$ErrorActionPreference = \'Stop\'',
+      '[Environment]::CurrentDirectory = $env:SPECTRETTA_PLUGIN_DIRECTORY',
+      'Set-Location -LiteralPath $env:SPECTRETTA_PLUGIN_DIRECTORY',
+      `& $env:SPECTRETTA_LINK_HELPER -Mode ${mode} -InstallRoot $env:SPECTRETTA_INSTALL_ROOT -Desktop $env:SPECTRETTA_DESKTOP -Programs $env:SPECTRETTA_PROGRAMS -Startup $env:SPECTRETTA_STARTUP`,
+    ].join('\n');
+    runWindowsPowerShell(script, env, pluginDirectory);
+  }
+  assert.equal(fs.existsSync(env.SPECTRETTA_INSTALL_ROOT), false);
+  assert.equal(fs.existsSync(env.SPECTRETTA_DESKTOP), false);
+  assert.equal(fs.existsSync(env.SPECTRETTA_PROGRAMS), false);
+  assert.equal(fs.existsSync(env.SPECTRETTA_STARTUP), false);
+});
 
 test('Windows upgrade migrates only owned shortcuts and preserves the startup choice', { skip: process.platform !== 'win32' }, t => {
   const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-links-'));

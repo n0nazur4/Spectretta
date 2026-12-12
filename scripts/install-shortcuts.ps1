@@ -8,6 +8,10 @@ param(
     [switch]$Autostart
 )
 $ErrorActionPreference = 'Stop'
+# NSIS launches this script from its plugin directory, which can contain a
+# System.dll plugin that shadows the framework assembly used by Add-Type.
+[Environment]::CurrentDirectory = $PSHOME
+Set-Location -LiteralPath $PSHOME
 if ($Mode -eq 'Development') {
     $InstallRoot = Split-Path -Parent $PSScriptRoot
 }
