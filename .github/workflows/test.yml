@@ -74,8 +74,27 @@ jobs:
           try {
             npm ci
             if ($LASTEXITCODE -ne 0) { throw 'Could not install prior release dependencies.' }
+            # This worktree has its own node_modules and electron-builder uses its local dist.
+            @'
+            const assert = require('node:assert/strict');
+            const { execFileSync } = require('node:child_process');
+            delete process.env.ELECTRON_RUN_AS_NODE;
+            const binary = require('electron');
+            const version = execFileSync(binary, ['--version'], {
+              encoding: 'utf8', windowsHide: true, timeout: 30000
+            }).trim();
+            assert.equal(version, 'v' + require('electron/package.json').version);
+            console.log('Prior release Electron', version);
+          '@ | node
+            if ($LASTEXITCODE -ne 0) { throw 'Prior release Electron check failed.' }
+            if (!(Test-Path -LiteralPath 'node_modules/electron/dist/electron.exe' -PathType Leaf)) {
+              throw 'Prior release electronDist is missing its Windows executable.'
+            }
             npm run dist -- --config.npmRebuild=false
             if ($LASTEXITCODE -ne 0) { throw 'Could not build the prior installer.' }
+            if (!(Test-Path -LiteralPath 'dist/installer/AI-Pet-Setup-1.3.2.exe' -PathType Leaf)) {
+              throw 'Prior release build did not produce the expected versioned installer.'
+            }
           } finally {
             Pop-Location
           }
@@ -106,7 +125,13 @@ jobs:
             $zip = Join-Path 'dist/editions' "Spectretta-$label-$($manifest.version).zip"
             $bundle = Join-Path $env:RUNNER_TEMP "toolperch-$label"
             Expand-Archive -LiteralPath $zip -DestinationPath $bundle
-            & (Join-Path $bundle 'component-setup.ps1') -Mode Install
+            $setupScript = Join-Path $bundle 'component-setup.ps1'
+            if ($label -eq 'Model-API') {
+              & $setupScript -Mode Install -InstallRoot $install
+            } else {
+              # Also exercise discovery of the registered custom install location.
+              & $setupScript -Mode Install
+            }
           }
           $componentRoot = Join-Path $profile 'components'
           if (!(Test-Path -LiteralPath (Join-Path $componentRoot 'model-api/src/main/quips.js'))) { throw 'Model component is missing.' }
