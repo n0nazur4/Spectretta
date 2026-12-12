@@ -12,9 +12,10 @@ async function probe() {
   const archive = path.join(directory, 'resources', 'app.asar');
   const fromArchive = require('node:module').createRequire(path.join(archive, 'package.json'));
   const version = fromArchive('./package.json').version;
-  // This eager dependency of the main entry must load from the base archive alone.
+  // Eager dependencies of the main entry must load from the base archive alone.
   // Optional Relay files live outside the archive and may not be installed.
   fromArchive('./src/main/handoff-api.js');
+  fromArchive('./src/main/quota-freshness.js');
   app.setVersion(version);
   await app.whenReady();
   const { autoUpdater } = fromArchive('electron-updater');

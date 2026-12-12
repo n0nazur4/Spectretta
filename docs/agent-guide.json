@@ -13,6 +13,14 @@
           "symbols": ["stageRelease", "writePmCliPayload", "verifyBase"]
         },
         {
+          "path": "scripts/build-editions.js",
+          "symbols": ["probe"]
+        },
+        {
+          "path": "src/main/main.js",
+          "symbols": ["autoImportOnFirstRun", "refreshComponentStatus"]
+        },
+        {
           "path": "scripts/release-files.js",
           "symbols": ["filesForRelease", "scanRelease"]
         },
@@ -52,6 +60,14 @@
     "sessionDetection": {
       "sources": [
         {
+          "path": "src/main/tool-registry.js",
+          "symbols": ["TOOLS", "inspect"]
+        },
+        {
+          "path": "src/main/launcher.js",
+          "symbols": ["menuAvailable", "supportsWorkspace"]
+        },
+        {
           "path": "src/main/activity.js",
           "symbols": ["detect", "characterForWindow", "selectCharacter"]
         },
@@ -73,6 +89,10 @@
     "projectManagement": {
       "sources": [
         {
+          "path": "src/main/cockpit.js",
+          "symbols": ["COCKPIT_LANES"]
+        },
+        {
           "path": "src/main/project-status.js",
           "symbols": ["cliPath", "readProjectStatus"]
         },
@@ -89,7 +109,7 @@
         }
       ],
       "contracts": ["docs/components.md"],
-      "verify": "node --test scripts/test-project-status-trees.js scripts/test-module-tree.js"
+      "verify": "node --test scripts/test-project-status-trees.js scripts/test-module-tree.js scripts/test-host-execution.js scripts/test-panel-visual.js && npm run test:panel"
     },
     "quota": {
       "sources": [
@@ -102,11 +122,14 @@
           "symbols": ["detectQuotaRoutes", "effectiveQuotaProviders", "quotaSourceIdentity"]
         },
         {
+          "path": "src/main/quota-freshness.js"
+        },
+        {
           "path": "src/main/usage-rate.js",
-          "symbols": ["createUsageRateTracker"]
+          "symbols": ["createUsageRateTracker", "observationMs"]
         }
       ],
-      "verify": "node --test scripts/test-data.js scripts/test-agentmap-quota.js"
+      "verify": "node --test scripts/test-data.js scripts/test-agentmap-quota.js scripts/test-pet-bubble.js scripts/test-settings-visual.js"
     }
   }
 }

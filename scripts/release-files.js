@@ -9,7 +9,7 @@ const FILES = ['package.json', 'package-lock.json', '.npmrc', '.gitignore', 'sta
   'scripts/test-antigravity-quota.js', 'scripts/test-antigravity-routing.js', 'scripts/test-antigravity-handoff.js',
   'scripts/measure-pet-visual.js', 'scripts/measure-panel-visual.js',
   'build/installer.nsh', 'build/component-setup.ps1', 'scripts/installer-latest.js', 'scripts/build-editions.js',
-  'scripts/build-components.js', 'docs/components.md'];
+  'scripts/build-components.js', 'docs/components.md', 'docs/agent-guide.json'];
 function filesForRelease(root) {
   const files = [...FILES];
   function walk(relative) {

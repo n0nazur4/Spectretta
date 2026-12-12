@@ -107,7 +107,7 @@ function yamlVersion(text) {
   return match ? match[1] : '';
 }
 
-function verifyPackagedUpdater(resources) {
+function verifyPackagedUpdater(resources, expectedVersion) {
   const temporary = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'toolperch-updater-'));
   try {
     const isolated = path.join(temporary, 'resources');
@@ -133,6 +133,9 @@ function verifyPackagedUpdater(resources) {
       throw error;
     }
     const version = fs.readFileSync(path.join(temporary, 'probe-ok'), 'utf8');
+    if (expectedVersion && version !== expectedVersion) {
+      throw new Error('Packaged application version ' + version + ' differs from catalog ' + expectedVersion);
+    }
     console.log('Packaged electron-updater passed loopback check for ' + version);
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
@@ -182,7 +185,7 @@ function verifyBase(output, catalog, { directoryOnly = false } = {}) {
     throw new Error('Packaged component catalog does not match the release');
   }
   verifyKoffiNative(resources);
-  verifyPackagedUpdater(resources);
+  verifyPackagedUpdater(resources, catalog.appVersion);
   // 在线更新元数据：latest.yml 是 electron-builder 输出在安装包同级（output）的产物，
   // 不属于 resources；app-update.yml 由 publish 配置生成并打进 resources，供 electron-updater 使用。
   // --dir 构建不产出 latest.yml，跳过这项；打包构建缺文件或版本不符则直接失败。
@@ -197,8 +200,9 @@ function verifyBase(output, catalog, { directoryOnly = false } = {}) {
   let appUpdate = '';
   try { appUpdate = fs.readFileSync(path.join(resources, 'app-update.yml'), 'utf8'); } catch (_) { /* 下面统一报错 */ }
   if (!appUpdate) throw new Error('Packaged app-update.yml is missing');
-  for (const expected of ['provider: github', 'owner: n0nazur4', 'repo: Spectretta']) {
-    if (!appUpdate.includes(expected)) throw new Error('Packaged app-update.yml is missing ' + expected);
+  const feed = require('js-yaml').load(appUpdate);
+  if (feed?.provider !== 'github' || feed.owner !== 'n0nazur4' || feed.repo !== 'Spectretta') {
+    throw new Error('Packaged app-update.yml must point to GitHub n0nazur4/Spectretta');
   }
   for (const id of COMPONENT_IDS) {
     const payloadDir = path.join(resources, 'component-payloads', id);
@@ -393,6 +397,10 @@ function promoteEditions(staged, editions, previous) {
 
 function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {}) {
   if (process.platform !== 'win32') throw new Error('Build the Windows installers on Windows.');
+  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+  if (pkg.version !== lock.version || pkg.version !== lock.packages?.['']?.version) {
+    throw new Error('Application version and package-lock.json root versions differ');
+  }
   const dist = path.join(root, 'dist');
   const output = path.join(root, pkg.build.directories.output);
   const editions = path.join(dist, 'editions');
