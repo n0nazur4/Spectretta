@@ -96,6 +96,15 @@ test('installer keeps no feature questionnaire; the app owns setup and skill dep
   const files = filesForRelease(root);
   assert.equal(files.some((f) => /quota-installer|keytest/.test(f)), false);
 });
+test('installer logs bounded shortcut-helper errors and keeps failing the install', () => {
+  const root = path.resolve(__dirname, '..');
+  const nsh = fs.readFileSync(path.join(root, 'build/installer.nsh'), 'utf8');
+  assert.match(nsh, /nsExec::ExecToStack/);
+  assert.match(nsh, /Pop \$R0\r?\n\s*Pop \$R1/);
+  assert.match(nsh, /StrCpy \$R2 \$R1 768/);
+  assert.match(nsh, /FileOpen \$R5 "\$TEMP\\Spectretta-install-error\.log" w/);
+  assert.match(nsh, /SetErrorLevel 2\s+Abort/);
+});
 test('release scan blocks real-looking tokens and local paths without echoing their values', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-pet-release-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
