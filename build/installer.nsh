@@ -11,10 +11,16 @@
   ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
     StrCpy $R9 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   ${EndIf}
-  nsExec::ExecToLog '"$R9" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Spectretta-shortcuts.ps1" -Mode ${MODE} -InstallRoot "$INSTDIR" -Desktop "$DESKTOP" -Programs "$SMPROGRAMS" -Startup "$SMSTARTUP"'
+  nsExec::ExecToStack '"$R9" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Spectretta-shortcuts.ps1" -Mode ${MODE} -InstallRoot "$INSTDIR" -Desktop "$DESKTOP" -Programs "$SMPROGRAMS" -Startup "$SMSTARTUP"'
   Pop $R0
+  Pop $R1
   ${If} $R0 != 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "无法更新此安装目录的进程或快捷方式。请退出桌宠，检查权限后重试。" /SD IDOK
+    StrCpy $R2 $R1 768
+    ClearErrors
+    FileOpen $R5 "$TEMP\Spectretta-install-error.log" w
+    FileWrite $R5 "Mode=${MODE}$\r$\nExitCode=$R0$\r$\nError (first 768 chars)$\r$\n$R2$\r$\n"
+    FileClose $R5
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法更新此安装目录的进程或快捷方式。请退出桌宠，检查权限后重试。诊断日志：$TEMP\Spectretta-install-error.log" /SD IDOK
     SetErrorLevel 2
     Abort
   ${EndIf}
