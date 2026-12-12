@@ -197,7 +197,7 @@ function verifyBase(output, catalog, { directoryOnly = false } = {}) {
   let appUpdate = '';
   try { appUpdate = fs.readFileSync(path.join(resources, 'app-update.yml'), 'utf8'); } catch (_) { /* 下面统一报错 */ }
   if (!appUpdate) throw new Error('Packaged app-update.yml is missing');
-  for (const expected of ['provider: github', 'owner: akane-503', 'repo: ai-pet']) {
+  for (const expected of ['provider: github', 'owner: n0nazur4', 'repo: Spectretta']) {
     if (!appUpdate.includes(expected)) throw new Error('Packaged app-update.yml is missing ' + expected);
   }
   for (const id of COMPONENT_IDS) {

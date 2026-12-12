@@ -76,8 +76,8 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "akane-503",
-        "repo": "ai-pet",
+        "owner": "n0nazur4",
+        "repo": "Spectretta",
         "releaseType": "release"
       }
     ]

@@ -8361,7 +8361,7 @@ test('T-111 设置页提供 PM CLI 路径输入并说明安装方式', () => {
   assert.match(js, /cfg\.pmCliPath \|\| ''/, '渲染组件时把配置值回填输入框');
   assert.match(js, /cfg\.pmCliPath = e\.target\.value/, '输入写回配置并点亮保存');
   assert.match(js, /未找到 Schlenk。请检查自定义路径或安装 Schlenk/);
-  assert.match(js, /SCHLENK_RELEASES_URL = 'https:\/\/github\.com\/akane-503\/project-team-pm\/releases'/, '获取 Schlenk 入口仍指向现发行仓');
+  assert.match(js, /SCHLENK_RELEASES_URL = 'https:\/\/github\.com\/n0nazur4\/Schlenk\/releases'/, '获取 Schlenk 入口指向当前发行仓');
 });
 
 test('T-111 defaultConfig 带空的 pmCliPath', () => {

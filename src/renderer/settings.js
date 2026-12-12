@@ -366,9 +366,9 @@
     cfg.pmCliPath = e.target.value;
     markDirty();
   });
-  // 产品扩展包仍发在 ai-pet 仓；Schlenk 源码/发行仍用 project-team-pm 仓名（包名已是 schlenk）。
-  const COMPONENT_PACKS_URL = 'https://github.com/akane-503/ai-pet/releases';
-  const SCHLENK_RELEASES_URL = 'https://github.com/akane-503/project-team-pm/releases';
+  // 扩展包随 Spectretta 仓发布；Schlenk 源码与发行包位于独立仓库 n0nazur4/Schlenk。
+  const COMPONENT_PACKS_URL = 'https://github.com/n0nazur4/Spectretta/releases';
+  const SCHLENK_RELEASES_URL = 'https://github.com/n0nazur4/Schlenk/releases';
   $('#component-packs').addEventListener('click', () => window.pet.send('open-external', COMPONENT_PACKS_URL));
   $('#component-pm').addEventListener('click', () => window.pet.send('open-external', SCHLENK_RELEASES_URL));
   $('#open-agent-map').addEventListener('click', () => window.pet.send('open-agent-map'));
@@ -1275,7 +1275,7 @@
   window.pet.on('notification', () => { window.pet.invoke('notifications:list').then((l) => { data = data || {}; data.notifications = l; renderNotifications(); }); });
   // ---------- 在线更新（设置 → 关于） ----------
   // 状态机在主进程 updater.js；这里只按 phase 换文案与按钮显隐，不轮询、不重建整页。
-  const UPDATE_RELEASES_URL = 'https://github.com/akane-503/ai-pet/releases/latest';
+  const UPDATE_RELEASES_URL = 'https://github.com/n0nazur4/Spectretta/releases/latest';
   let lastUpdate = null;
   function updateVersionsText(s) {
     const current = (s && s.current) || (lastUpdate && lastUpdate.current) || '—';
