@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const hostModel = require('./host-model');
+const ccUsage = require('./cc-switch-usage');
 
 const SWITCH_ORIGIN = 'https://aicoding.2233.ai';
 const NATIVE_TYPES = { claude: 'claude-oauth', codex: 'codex', gemini: 'gemini', zcode: 'zhipu', qoder: 'qoder', antigravity: 'antigravity' };
@@ -83,13 +84,26 @@ function tomlSections(text) {
 }
 
 function readCodex(activity, providers, home, env, projectRoot) {
-  const dir = activity.codexDir || env.CODEX_HOME || providers.find((p) => p?.type === 'codex' && p.codexHome)?.codexHome
+  const dir = env.CODEX_HOME || activity.codexDir || providers.find((p) => p?.type === 'codex' && p.codexHome)?.codexHome
     || path.join(home, '.codex');
   const text = readText(path.join(dir, 'config.toml'));
   if (text === null) return UNMATCHED;
   const manifest = tomlSections(text || '');
   const root = manifest.get('');
   const profile = root.profile ? manifest.get('profiles.' + root.profile) : null;
+  const observedModel = require('./harness-model').read({
+    harness: 'codex', projectRoot, home, latestMain: !projectRoot,
+    dirs: { codexSessionsDir: path.join(dir, 'sessions') },
+  })?.model;
+  // A locked project or the latest main session wins. When it is unavailable,
+  // use Codex's selected profile/root model as explicit local config evidence.
+  // A ccs prefix alone is never enough. CC Switch must confirm the account
+  // through successful proxy records for that exact model.
+  const selectedModel = observedModel || profile?.model || root.model || '';
+  if (typeof selectedModel === 'string' && /^ccs-[\w./:+-]+$/i.test(selectedModel)) {
+    const providerId = ccUsage.codexProxyProvider(home, selectedModel, providers);
+    return providerId ? { mode: 'matched', id: providerId } : UNMATCHED;
+  }
   const observed = require('./harness-model').codexSessionProvider(home, dir, projectRoot);
   if (observed === null) return UNMATCHED;
   const id = observed || profile?.model_provider || root.model_provider || 'openai';
@@ -330,7 +344,7 @@ function readRoutes(config, { home = os.homedir(), env = process.env, zcodeModel
   }
   return {
     claude: readClaude(activity, home, env),
-    codex: readCodex(activity, providers, home, env, projectRoot),
+    codex: readCodex(activity, providers, home, env, projectRoots.codex ?? projectRoot),
     gemini: readGemini(activity, providers, home, env),
     zcode: zcodeRoute(home, env, zcodeModel, projectRoots.zcode || projectRoot, activity.zcodeDir),
     opencode: readOpenCode(home, env, projectRoot),

@@ -298,7 +298,22 @@ function codexCandidates(home, now, sessionsDir) {
       } catch (_) { /* 正在写 */ }
     }
   }
-  return out.sort((a, b) => b.at - a.at);
+  // Keep the injectable flat-directory form used by tests and embedders while
+  // the normal Codex layout remains date-partitioned under the same root.
+  if (sessionsDir) {
+    let names = [];
+    try { names = fs.readdirSync(base); } catch (_) { /* no flat fixture */ }
+    for (const name of names) {
+      if (!/^rollout-.*\.jsonl$/i.test(name)) continue;
+      const file = path.join(base, name);
+      try {
+        const stat = fs.statSync(file);
+        if (stat.isFile() && now - stat.mtimeMs <= ACTIVE_MS) out.push({ file, at: stat.mtimeMs, size: stat.size, ino: stat.ino, birth: stat.birthtimeMs });
+      } catch (_) { /* 正在写 */ }
+    }
+  }
+  const unique = new Map(out.map((candidate) => [candidate.file, candidate]));
+  return [...unique.values()].sort((a, b) => b.at - a.at);
 }
 
 // Session metadata is immutable when a rollout is appended. Cache only the two routing
@@ -328,6 +343,11 @@ function codexHeader(candidate) {
         if (row.type === 'session_meta') value = {
           cwd: typeof row.payload?.cwd === 'string' ? row.payload.cwd : '',
           provider: typeof row.payload?.model_provider === 'string' ? row.payload.model_provider : '',
+          // Codex sub-agent rollouts can share the parent's cwd. Keep them out
+          // of project-level routing evidence so parallel work cannot switch
+          // the main session's observed model.
+          isAgent: !!(row.payload?.thread_source === 'subagent' || row.payload?.source?.subagent
+            || row.payload?.agent_nickname || row.payload?.agent_path || row.payload?.parent_thread_id),
         };
         break;
       }
@@ -356,6 +376,7 @@ function codexSessionProvider(home, dir, projectRoot) {
     if (i === MAX_CANDIDATES) return null;
     const header = codexHeader(candidate);
     if (!header) return null;
+    if (header.isAgent) continue;
     if (projectRoot) {
       const sessionRoot = projectPath(header.cwd);
       if (!root || !sessionRoot) return null;
@@ -386,28 +407,48 @@ function modelOfCodex(events) {
   return { ...(found || {}), cwd };
 }
 
-function readCodex({ projectRoot, home, dirs, now }) {
-  const candidates = (dirs && dirs.codexSessionsDir)
-    ? (() => {
-      const out = [];
-      let names = [];
-      try { names = fs.readdirSync(dirs.codexSessionsDir); } catch (_) { return []; }
-      for (const name of names) {
-        if (!/^rollout-.*\.jsonl$/i.test(name)) continue;
-        const file = path.join(dirs.codexSessionsDir, name);
-        try {
-          const stat = fs.statSync(file);
-          if (stat.isFile() && now - stat.mtimeMs <= ACTIVE_MS) out.push({ file, at: stat.mtimeMs, size: stat.size, ino: stat.ino, birth: stat.birthtimeMs });
-        } catch (_) { /* 正在写 */ }
+// A long-running turn can append megabytes of tool output after turn_context.
+// Scan backwards in bounded chunks and only parse candidate context records.
+function latestCodexTurn({ file, size }) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    let carry = Buffer.alloc(0);
+    const floor = Math.max(0, size - MAX_FILE);
+    for (let end = size; end > floor;) {
+      const start = Math.max(floor, end - TAIL_BYTES);
+      const block = Buffer.allocUnsafe(end - start);
+      if (fs.readSync(fd, block, 0, block.length, start) !== block.length) break;
+      const joined = Buffer.concat([block, carry]);
+      let right = joined.length;
+      while (right > 0) {
+        const left = joined.lastIndexOf(10, right - 1);
+        if (left < 0 && start > 0) break;
+        const line = joined.subarray(left + 1, right);
+        if (line.includes('"turn_context"')) {
+          const found = modelOfCodex(parseLines(line.toString('utf8')));
+          if (found.model) return found;
+        }
+        right = left;
       }
-      return out.sort((a, b) => b.at - a.at).slice(0, MAX_CANDIDATES);
-    })()
-    : codexCandidates(home, now).slice(0, MAX_CANDIDATES);
+      carry = right > 0 && right <= MAX_HEADER_BYTES ? joined.subarray(0, right) : Buffer.alloc(0);
+      end = start;
+    }
+  } catch (_) { /* A concurrently removed rollout provides no observation. */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+  return null;
+}
+
+function readCodex({ projectRoot, home, dirs, now }) {
+  const candidates = codexCandidates(home, now, dirs && dirs.codexSessionsDir).slice(0, MAX_CANDIDATES);
+  const root = projectPath(projectRoot);
   for (const candidate of candidates) {
-    const events = parseLines(readTail(candidate.file, TAIL_BYTES, Infinity));
-    const found = modelOfCodex(events);
-    if (!found.model) continue;
-    if (projectPath(found.cwd || codexHeader(candidate)?.cwd) !== projectPath(projectRoot)) continue;
+    const header = codexHeader(candidate);
+    if (!header || header.isAgent) continue;
+    if (projectRoot && header.cwd && projectPath(header.cwd) !== root) continue;
+    const found = latestCodexTurn(candidate);
+    if (!found?.model) return null;
+    if (projectRoot && projectPath(found.cwd || header.cwd) !== root) continue;
     return info('codex', { model: found.model, source: 'codex-rollout', at: candidate.at });
   }
   return null;
@@ -420,7 +461,7 @@ function readCodex({ projectRoot, home, dirs, now }) {
 function read(options = {}) {
   const harness = oneLine(options.harness, 20).toLowerCase();
   const projectRoot = typeof options.projectRoot === 'string' ? options.projectRoot.trim() : '';
-  if (!HARNESSES.has(harness) || !projectRoot) return null;
+  if (!HARNESSES.has(harness) || (!projectRoot && !(harness === 'codex' && options.latestMain))) return null;
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const home = options.home || os.homedir();
   const key = [harness, home, projectRoot, options.dirs ? JSON.stringify(options.dirs) : ''].join('|').toLowerCase();

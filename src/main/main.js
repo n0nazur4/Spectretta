@@ -531,8 +531,9 @@ function quotaProjectRoot() {
 }
 function syncQuotaRoutes() {
   const zcodeProject = quotaProjectRoot();
-  const projectRoot = lockedProjectRoot() || zcodeProject;
-  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const codexProject = lockedProjectRoot() || '';
+  const projectRoot = codexProject || zcodeProject;
+  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { codex: codexProject, zcode: zcodeProject || projectRoot } });
   if (JSON.stringify(next) === JSON.stringify(quotaRoutes)) { pruneDisabledProviderState(); return false; }
   quotaRoutes = next;
   quotaRouteRevision++;
@@ -931,7 +932,11 @@ function pushData() {
     : { snapshots: state.data.snapshots, usageRates: rates };
   if (!codexWorking) {
     for (const source of sources) {
-      if (source.type === 'codex' || (quotaRoute?.tool === 'codex' && source.id === quotaRoute.id)) delete usageRates[source.id];
+      const matchedCodexRelayRate = quotaRoute?.tool === 'codex' && quotaRoute.mode === 'matched'
+        && source.id === quotaRoute.id && source.type !== 'codex' && usageRates[source.id];
+      if (source.type === 'codex' || ((quotaRoute?.tool === 'codex' && source.id === quotaRoute.id) && !matchedCodexRelayRate)) {
+        delete usageRates[source.id];
+      }
     }
   }
   const portrait = currentPortraitState(character, sources);
@@ -4469,7 +4474,7 @@ ipcMain.handle('environment:scan', async (e, draft) => {
   const zcodeProject = quotaProjectRoot();
   const projectRoot = lockedProjectRoot() || zcodeProject || (canUsePm() && currentProjectWorkspace()?.project) || '';
   const home = homeDir();
-  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { codex: lockedProjectRoot() || '', zcode: zcodeProject || projectRoot } });
   const kinds = [...new Set(definitions.map(t => t.transcript).filter(Boolean))];
   const readable = await Promise.all(kinds.map(async kind => {
     const dirs = transcriptDirs(kind, next);
