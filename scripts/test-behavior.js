@@ -808,7 +808,8 @@ test('Windows config protects legacy credentials, recovery files, and account ed
         assert.equal(provider.accessToken, '');
         assert.equal(store.save(), true);
       }
-      app.whenReady().then(() => app.exit(0));
+      assert.ok(fs.statSync(path.join(dir, 'config.json.recovery')).isFile());
+      app.whenReady().then(() => app.quit());
     } catch (error) {
       console.error(error);
       app.exit(1);
@@ -827,7 +828,7 @@ test('Windows config protects legacy credentials, recovery files, and account ed
       result = spawnSync(electron, args, options);
     }
     assert.ifError(result.error);
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 0, `Electron config ${mode}: ${result.stderr}`);
   };
   await launch('migrate');
   for (const name of fs.readdirSync(dir).filter((name) => name.startsWith('config.json'))) {
