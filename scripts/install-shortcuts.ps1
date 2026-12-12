@@ -73,7 +73,80 @@ if ($Mode -eq 'Stop') {
     exit 0
 }
 
-$ws = New-Object -ComObject WScript.Shell
+# WScript.Shell can replace characters outside the system code page with '?'.
+# Use the wide Shell Link interface for both the .lnk name and its contents.
+if (!('Spectretta.Shortcut' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+namespace Spectretta {
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLink {}
+
+    // Preserve the IShellLinkW vtable order, including unused slots.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
+        void GetIDList(out IntPtr item);
+        void SetIDList(IntPtr item);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, int size);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int size);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out ushort key);
+        void SetHotkey(ushort key);
+        void GetShowCmd(out int cmd);
+        void SetShowCmd(int cmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr window, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
+    public sealed class Shortcut {
+        public string FullName { get; private set; }
+        public string TargetPath { get; set; }
+        public string Arguments { get; set; }
+
+        public Shortcut(string path) {
+            FullName = path;
+            Arguments = "";
+            if (!System.IO.File.Exists(path)) return;
+            var link = (IShellLinkW)new ShellLink();
+            try {
+                ((IPersistFile)link).Load(path, 0);
+                var buffer = new StringBuilder(32768);
+                link.GetPath(buffer, buffer.Capacity, IntPtr.Zero, 0);
+                TargetPath = buffer.ToString();
+                buffer.Clear();
+                link.GetArguments(buffer, buffer.Capacity);
+                Arguments = buffer.ToString();
+            } finally { Marshal.ReleaseComObject(link); }
+        }
+
+        public void Save(string directory, string icon, string description) {
+            var link = (IShellLinkW)new ShellLink();
+            try {
+                var file = (IPersistFile)link;
+                if (System.IO.File.Exists(FullName)) file.Load(FullName, 0);
+                link.SetPath(TargetPath);
+                link.SetArguments(Arguments);
+                link.SetWorkingDirectory(directory);
+                link.SetIconLocation(icon, 0);
+                link.SetDescription(description);
+                file.Save(FullName, true);
+            } finally { Marshal.ReleaseComObject(link); }
+        }
+    }
+}
+'@
+}
 $arguments = ''
 if ($Mode -eq 'Development') {
     $target = Join-Path $InstallRoot 'node_modules\electron\dist\electron.exe'
@@ -93,12 +166,13 @@ foreach ($dir in @($Desktop, $Programs, $Startup)) {
         foreach ($name in $legacyNames) {
             $linkPath = Join-Path $dir ($name + '.lnk')
             if (!(Test-Path -LiteralPath $linkPath -PathType Leaf)) { continue }
-            $link = $ws.CreateShortcut($linkPath)
+            $link = [Spectretta.Shortcut]::new($linkPath)
             if (Test-OwnedLink $link) { $link }
         }
     )
     $hasCurrent = Test-Path -LiteralPath $newPath -PathType Leaf
-    if ($hasCurrent -and !(Test-OwnedLink ($ws.CreateShortcut($newPath)))) {
+    $shortcut = [Spectretta.Shortcut]::new($newPath)
+    if ($hasCurrent -and !(Test-OwnedLink $shortcut)) {
         if ($oldLinks.Count -or $Mode -eq 'Development') { throw "Shortcut belongs to another installation: $newPath" }
         continue
     }
@@ -108,15 +182,11 @@ foreach ($dir in @($Desktop, $Programs, $Startup)) {
         $create = $Mode -eq 'Development' -and (!$isStartup -or $Autostart)
         if ($isStartup -and $oldLinks.Count) { $create = $true }
         if ($create -or $hasCurrent) {
-            $shortcut = $ws.CreateShortcut($newPath)
             if ($oldLinks.Count -and !$hasCurrent) { $shortcut.Arguments = $oldLinks[0].Arguments }
             if ($Mode -eq 'Development') { $shortcut.Arguments = $arguments }
             $shortcut.TargetPath = $target
-            $shortcut.WorkingDirectory = $InstallRoot
-            $shortcut.Description = 'Spectretta'
-            if ($Mode -eq 'Development') { $shortcut.IconLocation = Join-Path $InstallRoot 'assets\app.ico' }
-            else { $shortcut.IconLocation = $target + ',0' }
-            $shortcut.Save()
+            $icon = if ($Mode -eq 'Development') { Join-Path $InstallRoot 'assets\app.ico' } else { $target }
+            $shortcut.Save($InstallRoot, $icon, $currentName)
         }
     }
     foreach ($old in $oldLinks) { Remove-Item -LiteralPath $old.FullName }
