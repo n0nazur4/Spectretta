@@ -2146,6 +2146,23 @@ test('ZCode digest drops UI-hidden reminders so they do not fill the 60000-chara
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('pathsIn preserves spaced project directories without swallowing neighboring paths', t => {
+  const { pathsIn } = require('../src/main/handoff-api');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), '项目 空格 fixture '));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, '另一个 目录');
+  fs.mkdirSync(project);
+  const file = path.join(project, 'source.js');
+  const other = path.join(dir, 'second.js');
+  const quoted = path.join(project, '带 空格.js');
+  assert.deepEqual(pathsIn(`edit ${file} and ${other}`), [file, other]);
+  assert.deepEqual(pathsIn(JSON.stringify({ cmd: `cat ${file}` })), [file]);
+  assert.deepEqual(pathsIn(JSON.stringify({ cmd: `cat "${quoted}"` })), [quoted]);
+  assert.deepEqual(pathsIn(`read '${quoted}'`), [quoted]);
+  assert.deepEqual(pathsIn(`cd "${project}\\"`), [project + '\\']);
+  assert.deepEqual(pathsIn('see D:\\x\\file.js and /mnt/c/u/z'), ['D:\\x\\file.js', 'C:\\u\\z']);
+});
+
 test('API handoff falls back to the most mentioned folder when the session runs inside a tool workspace', () => {
   const h = require('../src/main/handoff-api');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cwd-'));
@@ -4882,10 +4899,12 @@ test('direct handoff infers the real workspace from bounded ZCode tool workdirs 
   try {const project=path.join(dir,'project'),scratch=path.join(dir,'scratch');fs.mkdirSync(project);fs.mkdirSync(path.join(project,'.git'));fs.mkdirSync(scratch);
     const file=path.join(dir,'state.sqlite'),db=new DatabaseSync(file);db.exec('create table session(id text,directory text,title text);create table message(id text,session_id text,time_created integer,data text);create table part(message_id text,session_id text,time_created integer,data text)');
     db.prepare('insert into session values(?,?,?)').run('chosen',scratch,'target');db.prepare('insert into message values(?,?,?,?)').run('m','chosen',1,JSON.stringify({role:'assistant'}));
-    const put=(session,n,workdir)=>db.prepare('insert into part values(?,?,?,?)').run('m',session,n,JSON.stringify({type:'tool',tool:'exec_command',state:{input:{workdir,cmd:'fixture'},output:'ok',status:'completed'}}));
+    const command = 'fixture:private-command';
+    const put=(session,n,workdir)=>db.prepare('insert into part values(?,?,?,?)').run('m',session,n,JSON.stringify({type:'tool',tool:'exec_command',state:{input:{workdir,cmd:command},output:'ok',status:'completed'}}));
     put('chosen',1,project);put('chosen',2,project);put('other',99,dir);db.close();
     const h=require('../src/main/handoff-api');const p=h.sessionPointer('zcode',[],'','zcode:'+file+'#chosen');assert.equal(p.project,project);
-    const r=require('../src/main/session-reader').readSession('zcode:'+file+'#chosen');assert.equal(r.cwd,scratch);assert.deepEqual(r.workspaceHints.map(h=>h.workdir),[project,project]);assert.ok(!JSON.stringify(r.workspaceHints).includes('fixture'));
+    const r=require('../src/main/session-reader').readSession('zcode:'+file+'#chosen');assert.equal(r.cwd,scratch);assert.deepEqual(r.workspaceHints.map(h=>h.workdir),[project,project]);assert.ok(!JSON.stringify(r.workspaceHints).includes(command));
+    assert.deepEqual(r.workspaceHints, [{ workdir: project }, { workdir: project }]);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
