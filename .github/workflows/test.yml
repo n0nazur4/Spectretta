@@ -11,9 +11,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     env:
-      SCHLENK_REPOSITORY: ${{ vars.SCHLENK_REPOSITORY || 'n0nazur4/Schlenk' }}
+      SCHLENK_REPOSITORY: 'n0nazur4/Schlenk'
       # Schlenk 0.5.1
-      SCHLENK_REF: ${{ vars.SCHLENK_REF || '32ff78588d508dc3802c1771e139f9852d392a0d' }}
+      SCHLENK_REF: '32ff78588d508dc3802c1771e139f9852d392a0d'
     steps:
       - uses: actions/checkout@v4
         with:
