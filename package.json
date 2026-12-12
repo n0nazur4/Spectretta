@@ -1,7 +1,7 @@
 {
   "name": "ai-pet",
   "productName": "Spectretta",
-  "version": "2.0.47",
+  "version": "2.0.48",
   "description": "Spectretta: Windows desktop quota monitor with optional extensions",
   "main": "src/main/main.js",
   "private": true,
@@ -13,6 +13,7 @@
     "start": "electron .",
     "pack": "node scripts/pack.js",
     "test": "node --test scripts/test-behavior.js scripts/test-data.js scripts/test-release.js scripts/test-geometry.js scripts/test-skills.js scripts/test-module-tree.js scripts/test-pet-visual.js scripts/test-panel-visual.js scripts/test-panel-motion.js scripts/test-transfer-ui.js scripts/test-portrait-tier.js scripts/test-portrait-state.js scripts/test-panel-incremental.js scripts/test-settings-visual.js scripts/test-pet-window.js scripts/test-pet-bubble.js scripts/test-agentmap-git.js scripts/test-charrail-tip.js scripts/test-host-execution.js scripts/test-project-status-trees.js scripts/test-agentmap-quota.js scripts/test-pet-menu.js scripts/test-update.js scripts/test-relay-discovery.js scripts/test-harness-quota.js scripts/test-antigravity-quota.js scripts/test-antigravity-routing.js scripts/test-antigravity-handoff.js scripts/test-session-context.js scripts/test-codex-sessions.js",
+    "test:panel": "node scripts/test-panel-project-binding.js",
     "dist": "node scripts/build-editions.js",
     "dist:editions": "node scripts/build-editions.js"
   },
