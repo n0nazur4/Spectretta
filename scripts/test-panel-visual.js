@@ -1193,7 +1193,44 @@ test('disabled relay hosts disappear before rail and cockpit render', () => {
   assert.match(mainSource, /filterDisabledHosts\(radar\);[\s\S]*?visibleRadarHosts\(radar/);
   assert.match(mainSource, /pruneDisabledNotifications\(\)/);
   assert.match(mainSource, /state\.data\.notifications\.filter\(\(n\) => !n\.providerId \|\| ids\.has\(n\.providerId\)\)/);
-  assert.match(mainSource, /Object\.entries\(state\.data\.snapshots\)\.filter\(\(\[id\]\) => enabledIds\.has\(id\)\)/);
+});
+
+test('pushData removes disabled provider snapshots and notifications from all three windows', () => {
+  const push = mainSource.slice(mainSource.indexOf('function pushData('), mainSource.indexOf('function panelPlace('));
+  const sent = new Map();
+  const capture = (window) => (channel, payload) => {
+    assert.equal(channel, 'data');
+    sent.set(window, payload);
+  };
+  const data = {
+    snapshots: { relay: { balance: 10 }, deepseek: { balance: 31 } },
+    notifications: [{ providerId: 'relay' }, { providerId: 'deepseek' }, { title: '系统通知' }],
+  };
+  // 让额度视图故意保留已禁用的旧快照，检验最后一道窗口推送过滤。
+  let viewCalled = false;
+  require('node:vm').runInNewContext(push + '\npushData()', {
+    state: { data }, config: { data: { refresh: { intervalSec: 60 } } },
+    enabledProviders: () => [{ id: 'deepseek', type: 'deepseek' }],
+    quotaView: (_sources, snapshots, usageRates) => {
+      viewCalled = true;
+      return { snapshots: { ...snapshots, deepseek: { balance: 32 } }, usageRates };
+    },
+    toolBoundProviderAlive: () => true, idleProvider: () => false, providers: { TYPE_META: {} },
+    usageRate: { rates: () => ({}) }, focusedQuotaRoute: () => null, quotaRoutes: {}, codexWorking: false,
+    currentCharacter: 'deepseek', resolveCharacter: () => 'deepseek', allCharacters: () => [{ id: 'deepseek' }],
+    menuCharacters: () => [], characterImages: () => ({}), currentPortraitState: () => null,
+    launchCharacterFor: () => null, currentLaunchTarget: null, launcher: { resolve: () => null }, launchCfg: () => ({}),
+    lastActivity: null, publicConfig: () => ({}), liveCapabilities: () => ({}), activeProviderIds: () => ['deepseek'],
+    winsnap: { available: () => false }, refreshing: false, whyCharacter: () => '', canUseModelApi: () => false,
+    sendPet: capture('pet'), sendSettings: capture('settings'), sendPanel: capture('panel'),
+  });
+  assert.equal(sent.size, 3);
+  for (const [window, payload] of sent) {
+    assert.deepEqual(Object.keys(payload.snapshots), ['deepseek'], window);
+    assert.equal(payload.snapshots.deepseek.balance, viewCalled ? 32 : 31, window);
+    assert.deepEqual(payload.notifications, data.notifications.slice(1), window);
+  }
+  assert.equal(data.snapshots.relay.balance, 10, '只过滤下发内容，保留禁用源的本地记录');
 });
 
 test('rail tooltips are hoverable, dwell before switching and never share the main bubble slot', () => {
