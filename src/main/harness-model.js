@@ -328,6 +328,10 @@ function codexHeader(candidate) {
         if (row.type === 'session_meta') value = {
           cwd: typeof row.payload?.cwd === 'string' ? row.payload.cwd : '',
           provider: typeof row.payload?.model_provider === 'string' ? row.payload.model_provider : '',
+          // Codex sub-agent rollouts can share the parent's cwd. Keep them out
+          // of project-level routing evidence so parallel work cannot switch
+          // the main session's observed model.
+          isAgent: !!(row.payload?.agent_nickname || row.payload?.agent_path || row.payload?.parent_thread_id),
         };
         break;
       }
@@ -356,6 +360,7 @@ function codexSessionProvider(home, dir, projectRoot) {
     if (i === MAX_CANDIDATES) return null;
     const header = codexHeader(candidate);
     if (!header) return null;
+    if (header.isAgent) continue;
     if (projectRoot) {
       const sessionRoot = projectPath(header.cwd);
       if (!root || !sessionRoot) return null;
@@ -407,7 +412,9 @@ function readCodex({ projectRoot, home, dirs, now }) {
     const events = parseLines(readTail(candidate.file, TAIL_BYTES, Infinity));
     const found = modelOfCodex(events);
     if (!found.model) continue;
-    if (projectPath(found.cwd || codexHeader(candidate)?.cwd) !== projectPath(projectRoot)) continue;
+    const header = codexHeader(candidate);
+    if (!header || header.isAgent) continue;
+    if (projectPath(found.cwd || header.cwd) !== projectPath(projectRoot)) continue;
     return info('codex', { model: found.model, source: 'codex-rollout', at: candidate.at });
   }
   return null;

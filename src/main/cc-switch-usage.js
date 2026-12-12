@@ -121,4 +121,42 @@ function discover(home) {
   }
 }
 
-module.exports = { ADAPTER, discover, parseRow, validEndpoint, sameAccount };
+// Codex's selected relay can be absent from the TOML while CC Switch still
+// records the provider used by successful proxy requests. Require one stable
+// provider across the latest Codex proxy samples, then match its credentials
+// in memory against configured quota sources. Nothing from the database row
+// is returned to callers.
+function codexProxyProvider(home, model, providers, { dbPath } = {}) {
+  if (typeof model !== 'string' || !/^ccs-[\w./:+-]+$/i.test(model)) return null;
+  const file = dbPath || path.join(home, '.cc-switch', 'cc-switch.db');
+  if (!fs.existsSync(file)) return null;
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(file, { readOnly: true });
+    const rows = db.prepare(`
+      SELECT p.id, p.app_type, p.settings_config, p.meta,
+        l.request_model, l.status_code, l.data_source
+      FROM proxy_request_logs l
+      JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
+      WHERE lower(p.app_type) = 'codex' AND l.request_model = ? AND l.data_source = 'proxy'
+      ORDER BY l.rowid DESC LIMIT 4
+    `).all(model);
+    if (rows.length < 1 || rows.some((row) => Number(row.status_code) !== 200
+      || row.data_source !== 'proxy')) return null;
+    const providerIds = new Set(rows.map((row) => String(row.id || '')));
+    if (providerIds.size !== 1 || providerIds.has('')) return null;
+    const [row] = rows;
+    const ccProvider = parseRow(row);
+    if (!ccProvider) return null;
+    const matches = (Array.isArray(providers) ? providers : [])
+      .filter((provider) => provider?.enabled && sameAccount(provider, ccProvider));
+    return matches.length === 1 ? matches[0].id : null;
+  } catch (_) {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+module.exports = { ADAPTER, discover, parseRow, validEndpoint, sameAccount, codexProxyProvider };

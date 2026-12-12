@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const hostModel = require('./host-model');
+const ccUsage = require('./cc-switch-usage');
 
 const SWITCH_ORIGIN = 'https://aicoding.2233.ai';
 const NATIVE_TYPES = { claude: 'claude-oauth', codex: 'codex', gemini: 'gemini', zcode: 'zhipu', qoder: 'qoder', antigravity: 'antigravity' };
@@ -90,6 +91,18 @@ function readCodex(activity, providers, home, env, projectRoot) {
   const manifest = tomlSections(text || '');
   const root = manifest.get('');
   const profile = root.profile ? manifest.get('profiles.' + root.profile) : null;
+  const observedModel = projectRoot
+    ? require('./harness-model').read({ harness: 'codex', projectRoot, home })?.model
+    : '';
+  // A project-scoped main-session observation wins. When it is unavailable,
+  // use Codex's selected profile/root model as explicit local config evidence.
+  // A ccs prefix alone is never enough. CC Switch must confirm the account
+  // through successful proxy records for that exact model.
+  const selectedModel = observedModel || profile?.model || root.model || '';
+  if (typeof selectedModel === 'string' && /^ccs-[\w./:+-]+$/i.test(selectedModel)) {
+    const providerId = ccUsage.codexProxyProvider(home, selectedModel, providers);
+    return providerId ? { mode: 'matched', id: providerId } : UNMATCHED;
+  }
   const observed = require('./harness-model').codexSessionProvider(home, dir, projectRoot);
   if (observed === null) return UNMATCHED;
   const id = observed || profile?.model_provider || root.model_provider || 'openai';

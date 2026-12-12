@@ -931,7 +931,11 @@ function pushData() {
     : { snapshots: state.data.snapshots, usageRates: rates };
   if (!codexWorking) {
     for (const source of sources) {
-      if (source.type === 'codex' || (quotaRoute?.tool === 'codex' && source.id === quotaRoute.id)) delete usageRates[source.id];
+      const matchedCodexRelayRate = quotaRoute?.tool === 'codex' && quotaRoute.mode === 'matched'
+        && source.id === quotaRoute.id && source.type !== 'codex' && usageRates[source.id];
+      if (source.type === 'codex' || ((quotaRoute?.tool === 'codex' && source.id === quotaRoute.id) && !matchedCodexRelayRate)) {
+        delete usageRates[source.id];
+      }
     }
   }
   const portrait = currentPortraitState(character, sources);

@@ -3657,7 +3657,7 @@ test('pushData carries the tray-caliber character list and falls back before res
   assert.equal(sent.at(-1)[2].currentHarness.kind, 'exclusive');
   assert.equal(sent.at(-1)[2].currentHarness.host, 'codex');
   assert.deepEqual({ ...sent.at(-1)[2].harnessKinds.codex }, { kind: 'exclusive', label: 'Codex' });
-  assert.deepEqual(sent.at(-1)[2].usageRates, {});
+  assert.deepEqual(sent.at(-1)[2].usageRates, { relay: { perHour: 2 } }, '已匹配中转的真实速率样本不受 Codex 空闲隐藏影响');
   ctx.codexWorking = true;
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(sent.at(-1)[2].usageRates, { codex: { perHour: 2 }, relay: { perHour: 2 } });
@@ -3680,6 +3680,87 @@ test('pushData carries the tray-caliber character list and falls back before res
   ctx.recent = { label: 'ZCode · MiniMax M2' };
   vm.runInContext('pushData()', ctx);
   assert.equal(sent.at(-1)[2].currentModelLabel, 'ZCode · MiniMax M2', '前台无标签时回退最近输入');
+});
+
+test('Codex ccs model routes only through its project model and matching CC Switch proxy evidence', (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { detectQuotaRoutes } = require('../src/main/quota-route');
+  const harnessModel = require('../src/main/harness-model');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ccswitch-route-'));
+  const project = path.join(home, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  t.after(() => { harnessModel.clearCache(); fs.rmSync(home, { recursive: true, force: true }); });
+  const now = new Date();
+  const dateDir = path.join(home, '.codex', 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+  fs.mkdirSync(dateDir, { recursive: true });
+  const rollout = path.join(dateDir, 'rollout-fixture.jsonl');
+  const model = 'ccs-superahhil/gpt-6.3-astra';
+  fs.writeFileSync(rollout, [
+    { type: 'session_meta', payload: { cwd: project, model_provider: 'openai' } },
+    { type: 'turn_context', payload: { cwd: project, model } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model_provider = "openai"\nmodel = "gpt-6.3-astra"\n');
+
+  const dbPath = path.join(home, '.cc-switch', 'cc-switch.db');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('create table providers (id text, app_type text, name text, settings_config text, meta text, is_current integer)');
+  db.exec('create table proxy_request_logs (provider_id text, app_type text, request_model text, status_code integer, data_source text)');
+  db.prepare('insert into providers values (?, ?, ?, ?, ?, ?)').run('relay-account', 'codex', 'fixture', JSON.stringify({
+    config: 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\n',
+    auth: { OPENAI_API_KEY: 'fixture-key' },
+  }), '{}', 0);
+  const insert = db.prepare('insert into proxy_request_logs values (?, ?, ?, ?, ?)');
+  for (let index = 0; index < 4; index++) insert.run('relay-account', 'codex', model, 200, 'proxy');
+  insert.run('relay-account', 'codex', 'ccs-superahhil/gpt-6.2-sol', 200, 'proxy');
+  db.close();
+
+  const relay = { id: 'quota-relay', type: 'custom', adapter: 'ccswitch-usage', baseUrl: 'https://relay.example/v1', apiKey: 'fixture-key', enabled: true };
+  const config = { providers: [relay] };
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'current project model plus four successful proxy samples resolves the account even when is_current is false');
+
+  config.providers.push({ ...relay, id: 'duplicate-relay' });
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'duplicate configured accounts remain ambiguous');
+  config.providers.pop();
+
+  const updated = new DatabaseSync(dbPath);
+  updated.prepare('update proxy_request_logs set status_code = 503 where rowid = (select max(rowid) from proxy_request_logs where request_model = ?)').run(model);
+  updated.close();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'a failed newest proxy sample cannot confirm the route');
+
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: path.join(home, 'other-project'), env: {} }).codex,
+    { mode: 'official' }, 'a ccs model observed in another project does not route this project');
+
+  const sessionsDir = path.join(home, '.codex', 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+  const agentRollout = path.join(sessionsDir, 'rollout-agent.jsonl');
+  const writeRollout = (file, payload, model) => fs.writeFileSync(file, [
+    { type: 'session_meta', payload },
+    { type: 'turn_context', payload: { cwd: project, model } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  writeRollout(rollout, { cwd: project, model_provider: 'openai' }, 'gpt-6.3-astra');
+  writeRollout(agentRollout, { cwd: project, model_provider: 'openai', parent_thread_id: 'parent-fixture', agent_nickname: 'worker' }, model);
+  fs.utimesSync(rollout, now, new Date(now.getTime() - 2000));
+  fs.utimesSync(agentRollout, now, now);
+  harnessModel.clearCache();
+  assert.equal(harnessModel.read({ harness: 'codex', projectRoot: project, home })?.model, 'gpt-6.3-astra',
+    'a newer sub-agent rollout in the same project cannot replace the main-session model');
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'official' }, 'sub-agent proxy model evidence cannot change the main session route');
+
+  const restored = new DatabaseSync(dbPath);
+  restored.prepare('update proxy_request_logs set status_code = 200 where rowid = (select max(rowid) from proxy_request_logs where request_model = ?)').run(model);
+  restored.close();
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), `model_provider = "openai"\nmodel = "${model}"\n`);
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'without project/session evidence the selected root model can route only after exact successful CC Switch evidence');
 });
 
 test('quota rows drop providers whose tool was deleted (quotaProviderIds) while config.providers keeps the entry', () => {
