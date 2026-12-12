@@ -300,7 +300,7 @@ test('radar puts the 21 legacy needsHuman items in confirm with landing badges',
   assert.equal(radar.counts.landed, 0);
 });
 
-test('radar never shows a finished PM ticket as review or working', () => {
+test('radar keeps finished PM tickets without landing evidence separate from running work', () => {
   const radar = buildRadar({
     projectRoot: 'D:/ai-pet',
     status: {
@@ -321,11 +321,96 @@ test('radar never shows a finished PM ticket as review or working', () => {
   const lanes = radarLanes(radar);
   assert.ok(!lanes.review.items.some((item) => item.id === 'T-003'));
   assert.ok(!lanes.working.items.some((item) => item.id === 'T-003'));
-  assert.ok(lanes.landed.items.some((item) => item.id === 'T-003'));
-  assert.ok(lanes.working.items.some((item) => item.id === 'T-017'));
-  const done = lanes.landed.items.find((item) => item.id === 'T-003');
+  assert.equal(lanes.landed.items.length, 0);
+  const done = lanes.closed.items.find((item) => item.id === 'T-003');
   assert.equal(done.source, 'pm');
   assert.equal(done.stageLabel, '完成');
+  assert.ok(lanes.working.items.some((item) => item.id === 'T-017'), 'working remains a declared workflow state');
+  assert.equal(radar.live.length, 0);
+});
+
+test('radar puts an assigned PM ticket in working only with a fresh worker heartbeat', () => {
+  const radar = buildRadar({
+    projectRoot: 'D:/ai-pet',
+    status: {
+      schemaVersion: 1,
+      repo: { root: 'D:/ai-pet' },
+      modules: [],
+      workers: [{ ticketId: 'T-018', workerId: 'w-active', host: 'codex', run: { running: true, stale: false, idleSec: 12 } }],
+      hosts: [],
+    },
+    tickets: [{ id: 'T-018', title: '有运行心跳', status: 'assigned', assignment: { workerId: 'w-active' } }],
+    now: RADAR_NOW,
+  });
+  assert.equal(radar.counts.working, 1);
+  assert.equal(radar.live.length, 1);
+  assert.equal(radar.live[0].workerId, 'w-active');
+});
+
+test('radar ignores stale activity, worker reuse and a queued branch already in main', () => {
+  const radar = buildRadar({
+    status: {
+      workers: [
+        { ticketId: 'T-019', workerId: 'w-old', run: { running: true, idleSec: 301 } },
+        { ticketId: 'T-020', workerId: 'w-idle', run: { running: true, stale: true } },
+        { ticketId: 'T-099', workerId: 'w-reused', run: { running: true, idleSec: 0 } },
+      ],
+    },
+    tickets: [
+      { id: 'T-019', status: 'assigned', assignment: { workerId: 'w-old' } },
+      { id: 'T-020', status: 'assigned', assignment: { workerId: 'w-idle' } },
+      { id: 'T-021', status: 'assigned', assignment: { workerId: 'w-reused' } },
+    ],
+    legacyBoard: { tasks: { 'T-022': { status: '待认领', dispatch: { branch: 'task/T-022' } } } },
+    gitFacts: { main: 'deadbee', branches: { 'task/T-022': { landed: 'ancestor', head: 'abcd123' } } },
+    now: RADAR_NOW,
+  });
+  assert.equal(radar.counts.queued, 4);
+  assert.equal(radar.counts.working, 0);
+  assert.equal(radar.counts.landed, 0);
+  assert.equal(radar.live.length, 0);
+  assert.equal(buildCockpit(radar).summary.agents, 0);
+});
+
+test('manual assignments require both a registered worker branch and folder and exclude the main checkout', () => {
+  const projectRoot = 'D:/main';
+  const radar = buildRadar({
+    projectRoot,
+    tickets: ['w-1', 'w-2'].map((workerId, n) => ({
+      id: 'T-00' + n, status: 'working', assignment: { workerId }, execution: { mode: 'manual', cwd: projectRoot },
+    })),
+    worktrees: [
+      { path: projectRoot, branch: 'main' },
+      { path: 'D:/flasks/w-1', branch: 'team/w-1' },
+      { path: 'D:/flasks/w-2', branch: 'team/other' },
+    ],
+    now: RADAR_NOW,
+  });
+  assert.equal(radar.worktrees.summary.total, 2);
+  assert.deepEqual(radar.worktrees.active.map((tree) => tree.name), ['w-1']);
+  assert.deepEqual(radar.worktrees.orphan.map((tree) => tree.name), ['w-2']);
+  assert.equal(radar.live.length, 0);
+});
+
+test('radar associates headless worktree sessions while excluding stale or unscoped activity', () => {
+  const cwd = 'D:/flasks/worker';
+  const branch = 'team/worker';
+  const radar = buildRadar({
+    projectRoot: 'D:/main',
+    worktrees: [{ path: cwd, branch, dirty: 1 }],
+    tickets: [{ id: 'T-020', status: 'working', execution: { headless: { cwd, branch } } }],
+    externalSessions: [
+      { id: 'legacy', active: true },
+      { id: 'outside', project: 'D:/other', active: true },
+      { id: 'old', project: cwd, active: true, stale: true },
+      { id: 'active', project: cwd + '/src', active: true },
+    ],
+    now: RADAR_NOW,
+  });
+  assert.equal(radar.worktrees.active[0].branch, branch);
+  assert.equal(radarLanes(radar).working.items[0].worktreeRegistered, true);
+  assert.deepEqual(radar.external.filter((session) => session.active).map((session) => session.id), ['active']);
+  assert.equal(buildCockpit(radar).summary.agents, 1);
 });
 
 test('radar shows Claude Code sessions as external work without inventing ticket lanes', () => {
@@ -354,8 +439,8 @@ test('radar shows Claude Code sessions as external work without inventing ticket
   assert.equal(item.tickets[0].status, 'assigned', '只透传真实工单状态');
   assert.equal(item.lane, undefined);
   assert.equal(item.status, undefined);
-  // 外部会话不能进入六泳道计数，否则会把「Claude 在某项目里打字」伪装成 PM 票。
-  assert.deepEqual(radar.counts, { confirm: 0, review: 0, working: 0, queued: 0, landed: 0, blocked: 0 });
+  // 外部会话不能进入工单计数。
+  assert.deepEqual(radar.counts, { confirm: 0, review: 0, working: 0, queued: 0, landed: 0, closed: 0, blocked: 0 });
   assert.ok(radar.lanes.every((lane) => lane.items.length === 0));
   const cockpit = buildCockpit(radar, { now: RADAR_NOW });
   assert.equal(cockpit.external.length, 1);
@@ -394,7 +479,7 @@ test('radar reads git cherry output as landed content only with zero pending pat
   assert.equal(cherryVerdict(''), false);
 });
 
-test('radar lands archived tickets even when they need a human look or carry a blocked reason', () => {
+test('radar keeps closed tickets out of landed, confirm and blocked lanes', () => {
   const radar = buildRadar({
     projectRoot: 'D:/ai-pet',
     legacyBoard: {
@@ -408,7 +493,8 @@ test('radar lands archived tickets even when they need a human look or carry a b
     now: RADAR_NOW,
   });
   const lanes = radarLanes(radar);
-  assert.deepEqual(lanes.landed.items.map((item) => item.id), ['T-022', 'T-023']);
+  assert.deepEqual(lanes.closed.items.map((item) => item.id), ['T-022', 'T-023']);
+  assert.equal(radar.counts.landed, 0);
   assert.equal(radar.counts.confirm, 0);
   assert.equal(radar.counts.blocked, 0);
   // 归档票的历史 blockedReason 不再进「需要留意」。
@@ -433,11 +519,11 @@ test('radar will not land a branch whose head is still main', () => {
     now: RADAR_NOW,
   });
   const lanes = radarLanes(radar);
-  const item = lanes.working.items.find((entry) => entry.id === 'T-017');
+  const item = lanes.queued.items.find((entry) => entry.id === 'T-017');
   assert.ok(item);
   assert.equal(item.landed, false);
   assert.equal(radar.counts.landed, 0);
-  assert.equal(radar.live.length, 1);
+  assert.equal(radar.live.length, 0);
 });
 
 test('radar reserves the confirm lane for acceptance-stage items that need a human', () => {
@@ -496,7 +582,7 @@ test('radar only keeps trees of running work active and parks confirm trees by l
   assert.deepEqual(radar.worktrees.active.map((tree) => tree.name), ['T-110']);
   assert.deepEqual(radar.worktrees.landed.map((tree) => tree.name), ['T-111']);
   assert.deepEqual(radar.worktrees.orphan.map((tree) => tree.name), ['T-112']);
-  assert.equal(radar.worktrees.summary.cleanable, 1);
+  assert.equal(radar.worktrees.summary.cleanable, 0, '仍等人工确认的工作树不能清理');
 });
 
 test('radar takes the PM branch from modules.ticketId and the worktree from launch.cwd', () => {
@@ -524,7 +610,7 @@ test('radar takes the PM branch from modules.ticketId and the worktree from laun
   assert.equal(item.worktreeRegistered, true);
   assert.equal(radar.worktrees.active.length, 1);
   assert.equal(radar.worktrees.active[0].name, 'w-m-team-radar');
-  assert.equal(radar.live.length, 1);
+  assert.equal(radar.live.length, 0, '流程阶段不证明正在运行');
 });
 
 function visualReviewBoard(head) {
@@ -560,7 +646,8 @@ test('radar scopes persisted acknowledgements to the project and task revision',
     projectRoot, legacyBoard, userDataDir: dir, gitFacts: { main: 'deadbea', branches: {}, merged: [] },
   }));
   assert.equal(lanes.confirm.items.length, 0);
-  assert.ok(lanes.landed.items.some((item) => item.id === 'T-050'));
+  assert.ok(lanes.review.items.find((item) => item.id === 'T-050').badges.includes('你已确认'));
+  assert.equal(lanes.landed.items.length, 0);
   const issue = lanes.blocked.items.find((item) => item.id === 'T-051');
   assert.equal(issue.ack.note, '气泡挡住按钮');
   assert.ok(issue.badges.includes('你说有问题'));
@@ -569,7 +656,7 @@ test('radar scopes persisted acknowledgements to the project and task revision',
     'const { buildRadar } = require(process.argv[1]); console.log(JSON.stringify(buildRadar(JSON.parse(process.argv[2])).counts));',
     require.resolve('../src/main/team-radar'), JSON.stringify({ projectRoot: alias, legacyBoard, userDataDir: dir }),
   ], { encoding: 'utf8', windowsHide: true });
-  assert.deepEqual(JSON.parse(restarted), { confirm: 0, review: 0, working: 0, queued: 0, landed: 1, blocked: 1 });
+  assert.deepEqual(JSON.parse(restarted), { confirm: 0, review: 1, working: 0, queued: 0, landed: 0, closed: 0, blocked: 1 });
 
   const changed = buildRadar({ projectRoot, legacyBoard: visualReviewBoard('abc1235'), userDataDir: dir });
   assert.equal(changed.counts.confirm, 2);
@@ -587,7 +674,8 @@ test('legacy acknowledgement with explicit matching project and task revision st
     acks: { 'T-050': { projectRoot: dir, decision: 'ok', head }, 'T-051': { projectRoot: dir, decision: 'ok' } },
   }));
   const radar = buildRadar({ projectRoot: dir, legacyBoard: visualReviewBoard(head), userDataDir: dir });
-  assert.equal(radar.counts.landed, 1);
+  assert.equal(radar.counts.landed, 0);
+  assert.equal(radar.counts.review, 1);
   assert.equal(radar.counts.confirm, 1);
 });
 
@@ -615,17 +703,19 @@ test('radar ranks a blocked ticket above confirm', () => {
   assert.equal(radar.counts.blocked, 2);
 });
 
-test('radar keeps PM and legacy items apart when only the id collides', () => {
+test('radar keeps PM and legacy items apart even if id and title collide', () => {
   const radar = buildRadar({
     projectRoot: 'D:/ai-pet',
     status: { schemaVersion: 1, repo: { root: 'D:/ai-pet' }, modules: [], workers: [], hosts: [] },
-    tickets: [{ id: 'T-010', title: 'PM 的十号票', status: 'open' }],
-    legacyBoard: { tasks: { 'T-010': { id: 'T-010', title: '旧板的十号票', status: '待验收', needsHuman: true } } },
+    tickets: [{ id: 'T-010', title: '十号票', status: 'open' }],
+    legacyBoard: { tasks: { 'T-010': { id: 'T-010', title: '十号票', status: '待验收', needsHuman: true } } },
     now: RADAR_NOW,
   });
   const all = radar.lanes.flatMap((lane) => lane.items).filter((item) => item.id === 'T-010');
   assert.equal(all.length, 2);
   assert.deepEqual(all.map((item) => item.source).sort(), ['legacy', 'pm']);
+  assert.equal(radarLanes(radar).queued.items[0].source, 'pm');
+  assert.equal(radarLanes(radar).confirm.items[0].source, 'legacy');
 });
 
 test('radar diff emits a lane change once, then dedupes on its key', () => {
@@ -721,12 +811,13 @@ test('radar only enriches worktrees referenced by the board and can skip per-tre
   // 只有被引用的 one 补 head/status/log；two 保持未知（-1 / 空）。
   const key = (value) => path.resolve(value).toLowerCase();
   const wanted = await readWorktrees(root, { wanted: new Set([key(one)]) });
-  const byPath = new Map(wanted.map((tree) => [key(tree.path), tree]));
+  const realKey = (value) => key(fs.realpathSync.native(value));
+  const byPath = new Map(wanted.map((tree) => [realKey(tree.path), tree]));
   assert.equal(wanted.length, 3, '主仓 + 两个工作树');
-  assert.match(byPath.get(key(one)).head, /^[0-9a-f]{7,}$/);
-  assert.equal(byPath.get(key(two)).head, '');
-  assert.equal(byPath.get(key(two)).dirty, -1);
-  assert.equal(byPath.get(key(two)).headAt, '');
+  assert.match(byPath.get(realKey(one)).head, /^[0-9a-f]{7,}$/);
+  assert.equal(byPath.get(realKey(two)).head, '');
+  assert.equal(byPath.get(realKey(two)).dirty, -1);
+  assert.equal(byPath.get(realKey(two)).headAt, '');
 
   // enrich:false 时一条 per-tree git 都不跑。
   const bare = await readWorktrees(root, { enrich: false });
@@ -736,6 +827,42 @@ test('radar only enriches worktrees referenced by the board and can skip per-tre
     assert.equal(tree.dirty, -1);
     assert.equal(tree.headAt, '');
   }
+});
+
+test('radar matches Windows 8.3 TEMP aliases to the registered worktree', async (t) => {
+  if (process.platform !== 'win32') { t.skip('Windows short-name aliases require Windows'); return; }
+  try { execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true }); }
+  catch { t.skip('Git is unavailable'); return; }
+
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'aipet-ci-'));
+  const root = path.join(folder, 'control');
+  const tree = path.join(folder, 'worker-tree');
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: 'pipe', windowsHide: true });
+  git('init', '-q', root);
+  git('-C', root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture');
+  git('-C', root, 'worktree', 'add', '-q', '-b', 'task/short-name', tree);
+  // Git lists the long path even when the board refers to a short TEMP alias.
+  const shortTemp = execFileSync('cmd.exe', ['/d', '/u', '/c', 'for %I in (.) do @echo %~fsI'], {
+    cwd: folder, encoding: 'utf16le', windowsHide: true, windowsVerbatimArguments: true,
+  }).trim();
+  const actual = fs.realpathSync.native(tree).toLowerCase();
+  let shortAlias = path.join(shortTemp, path.basename(tree));
+  if (path.resolve(shortAlias).toLowerCase() === actual) {
+    // Volumes with 8.3 names disabled still exercise alias matching via a junction.
+    shortAlias = path.join(folder, 'alias');
+    fs.symlinkSync(tree, shortAlias, 'junction');
+  }
+  assert.notEqual(path.resolve(shortAlias).toLowerCase(), actual);
+  assert.equal(fs.realpathSync.native(shortAlias).toLowerCase(), actual);
+
+  const listed = await readWorktrees(root, { enrich: false });
+  const referenced = await readWorktrees(root, { wanted: new Set([shortAlias.toLowerCase()]) });
+  const listedTree = listed.find((entry) => fs.realpathSync.native(entry.path).toLowerCase() === actual);
+  const enrichedTree = referenced.find((entry) => fs.realpathSync.native(entry.path).toLowerCase() === actual);
+  assert.ok(listedTree);
+  assert.ok(enrichedTree);
+  assert.match(enrichedTree.head, /^[0-9a-f]{7,}$/);
 });
 
 test('radar reads the local ack ledger and ignores unknown decisions', () => {

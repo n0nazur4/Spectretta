@@ -483,7 +483,7 @@ function buildRail(options = {}) {
 }
 
 function laneLabel(lane) {
-  return { working: '进行中', confirm: '等你确认', review: '待验收', blocked: '卡住', queued: '排队中', landed: '已落地' }[lane] || lane;
+  return { working: '进行中', confirm: '等你确认', review: '待验收', blocked: '卡住', queued: '排队中', landed: '已落地', closed: '已结束' }[lane] || lane;
 }
 
 /* ---------- 事件与气泡 ---------- */

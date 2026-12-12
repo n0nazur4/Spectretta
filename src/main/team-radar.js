@@ -4,7 +4,7 @@
  * 团队驾驶舱数据层（m-team-radar）。
  *
  * 只读：合并 PM 票（.team/tickets.json）、旧任务板（.team/local/board.json）、
- * git 事实与活动心跳，按 .team/specs/team-cockpit.md 第 2-6 节输出统一六泳道模型。
+ * git 事实与活动心跳，按 .team/specs/team-cockpit.md 第 2-6 节输出统一泳道模型。
  * 本模块不写 .team/**、不改 package.json、不调用 accept/integrate/merge/reject、
  * 不删除工作树，也不写验收台账和事件账本（写操作属于界面/事件模块）。
  */
@@ -24,13 +24,14 @@ const exec = promisify(execFile);
 
 const GIT = ['--no-optional-locks', '--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath='];
 
-/** 六泳道，顺序即界面顺序。 */
+/** 顺序即界面顺序。 */
 const LANES = Object.freeze([
   { key: 'confirm', label: '等你确认' },
   { key: 'review', label: '待管理员验收' },
   { key: 'working', label: '进行中' },
   { key: 'queued', label: '排队中' },
   { key: 'landed', label: '已落地' },
+  { key: 'closed', label: '已结束' },
   { key: 'blocked', label: '卡住' },
 ]);
 
@@ -38,7 +39,7 @@ const PM_ARCHIVED = new Set(['done', 'ended', 'canceled', 'cancelled']);
 const LEGACY_ARCHIVED = new Set(['已完成', '关闭']);
 const PM_SUBMITTED = new Set(['ready']);
 const LEGACY_SUBMITTED = new Set(['待验收', '已集成']);
-const PM_WORKING = new Set(['assigned', 'working']);
+const PM_CLOSED = new Set(['ended', 'canceled', 'cancelled']);
 const LEGACY_WORKING = new Set(['进行中']);
 const BLOCKED_STATUS = new Set(['blocked', 'failed', '待仲裁', '阻塞']);
 const STUCK_IDLE_MINUTES = 180;
@@ -55,6 +56,7 @@ const STAGE_LABELS = Object.freeze({
   done: '完成',
   ended: '已结束',
   canceled: '已取消',
+  cancelled: '已取消',
   待认领: '待认领',
   进行中: '进行中',
   待验收: '待验收',
@@ -218,7 +220,7 @@ function sanitizeRun(raw) {
   if (!source) return null;
   return {
     running: source.running === true,
-    stale: !!source.stale,
+    stale: !!source.stale || (Number.isFinite(source.idleSec) && source.idleSec > 300),
     idleSec: Number.isFinite(source.idleSec) ? source.idleSec : null,
     log: typeof source.log === 'string' ? source.log : '',
     cwd: typeof source.cwd === 'string' ? source.cwd : '',
@@ -295,7 +297,7 @@ function treeFor(trees, index, worktree) {
 function activityFromRun(run, now) {
   if (!run) return '';
   if (Number.isFinite(run.idleSec)) return isoOf(now - run.idleSec * 1000);
-  if (run.running || run.lastLine) return isoOf(now);
+  if (run.running && !run.stale) return isoOf(now);
   return '';
 }
 
@@ -316,14 +318,19 @@ function pmItem(ticket, context) {
   const { now, workers, modules, worktrees, treeIndex, gitFacts, runLogs, leases } = context;
   const assignment = asObject(ticket.assignment) || {};
   const workerId = oneLine(assignment.workerId, 80);
-  const worker = workers.find((item) => asObject(item) && (item.ticketId === ticket.id
-    || (workerId && item.workerId === workerId))) || null;
+  const worker = workers.find((item) => item.ticketId === ticket.id && (!workerId || !item.workerId || item.workerId === workerId))
+    || workers.find((item) => !item.ticketId && workerId && item.workerId === workerId) || null;
   const workerStatus = worker && asObject(worker) ? worker : {};
   const status = oneLine(ticket.status, 32).toLowerCase();
-  const worktree = oneLine(assignment.worktree || ticket.worktree || (asObject(ticket.launch) && ticket.launch.cwd), 400);
+  const headless = asObject(ticket.execution?.headless);
+  // 手动派工只记主仓 cwd，只有 Git 登记的分支与目录名同时匹配才认领该树。
+  const manual = workerId && ticket.execution?.mode === 'manual'
+    ? worktrees.find((tree) => tree.branch === 'team/' + workerId && shortPathName(tree.path) === workerId)
+    : null;
+  const worktree = oneLine(assignment.worktree || ticket.worktree || headless?.cwd || ticket.launch?.cwd || manual?.path, 400);
   const mod = asObject(modules['t:' + ticket.id]) || asObject(modules['w:' + workerId]);
-  const branch = oneLine(assignment.branch || ticket.branch || (mod && mod.branch), 200);
-  const host = oneLine(workerStatus.host, 24);
+  const branch = oneLine(assignment.branch || ticket.branch || headless?.branch || mod?.branch || manual?.branch, 200);
+  const host = oneLine(workerStatus.host || assignment.host, 24);
   const run = sanitizeRun(workerStatus.run);
   const runLog = workerId ? runLogs.get(workerId) || null : null;
   const tree = treeFor(worktrees, treeIndex, worktree);
@@ -426,13 +433,15 @@ function stageFlags(item) {
   const pm = item.source === 'pm';
   const archived = pm ? PM_ARCHIVED.has(item.status) : LEGACY_ARCHIVED.has(item.status);
   const submitted = pm ? PM_SUBMITTED.has(item.status) : LEGACY_SUBMITTED.has(item.status);
-  const working = pm ? PM_WORKING.has(item.status) : LEGACY_WORKING.has(item.status);
+  const running = !!item.run?.running && !item.run.stale;
+  const working = pm ? item.status === 'working' || (item.status === 'assigned' && running)
+    : LEGACY_WORKING.has(item.status);
   const blocked = BLOCKED_STATUS.has(item.status)
     || !!item.blockedReason
     || (working && item.leaseExpired)
     || (working && item.idleMinutes !== null && item.idleMinutes > STUCK_IDLE_MINUTES);
   const landed = item.landed === 'ancestor' || item.landed === 'content';
-  return { archived, submitted, working, blocked, landed };
+  return { archived, submitted, working, running, blocked, landed };
 }
 
 /** 泳道唯一：按规格 §3 的优先级，命中即停。 */
@@ -441,21 +450,21 @@ function laneOf(item) {
   const ack = item.ack;
   const ackedIssue = !!item.needsHuman && !!ack && ack.decision === 'issue';
   const ackedOk = !!item.needsHuman && !!ack && ack.decision === 'ok';
-  // 1 归档优先：已完成/关闭的票一律算落地，needsHuman 与 blockedReason 都不能再翻案。
-  //   （T-022 关闭但带 blockedReason、T-023 关闭但 needsHuman，之前分别被塞进卡住和等你确认。）
-  if (flags.archived) return 'landed';
+  if (flags.archived) {
+    const closed = item.source === 'pm' ? PM_CLOSED.has(item.status) : item.status === '关闭';
+    if (closed) return 'closed';
+    if (item.needsHuman && !ackedOk) return ackedIssue ? 'blocked' : 'confirm';
+    return flags.landed ? 'landed' : 'closed';
+  }
   // 2 卡住：你说有问题 > 状态卡住 > 租约/心跳异常。
   if (ackedIssue) return 'blocked';
   if (flags.blocked) return 'blocked';
   // 3 进行中优先于落地与待确认：人明确在做的事不能因为分支状态显示成「已落地」。
   if (flags.working) return 'working';
   // 4 需要人看的项先进「等你确认」，是否已合入只做徽标，不能把它藏进「已落地」。
-  if (item.needsHuman) {
-    if (ackedOk) return 'landed';
-    if (flags.submitted) return 'confirm';
-  }
+  if (item.needsHuman && flags.submitted && !ackedOk) return 'confirm';
   // 5 其余按 git 事实与板面阶段归位。
-  if (flags.landed) return 'landed';
+  if (flags.landed && flags.submitted) return 'landed';
   if (flags.submitted) return 'review';
   return 'queued';
 }
@@ -472,7 +481,7 @@ function badgesOf(item, lane) {
   if (lane === 'blocked' && item.ack && item.ack.decision === 'issue') push('你说有问题');
   // 租约过期只对「真在跑」的进行中/排队项有意义；21 条待确认都挂这个徽标纯粹是噪音。
   if (item.leaseExpired && (lane === 'working' || lane === 'queued')) push('租约过期');
-  if (lane !== 'landed' && item.idleMinutes !== null && item.idleMinutes > STUCK_IDLE_MINUTES) {
+  if (lane !== 'landed' && lane !== 'closed' && item.idleMinutes !== null && item.idleMinutes > STUCK_IDLE_MINUTES) {
     const hours = Math.max(1, Math.round(item.idleMinutes / 60));
     push(`${hours} 小时没动静`);
   }
@@ -498,6 +507,7 @@ function publicItem(item) {
     branch: item.branch,
     head: item.head,
     lastActivityAt: item.lastActivityAt,
+    activitySource: item.activitySource,
     idleMinutes: item.idleMinutes,
     needsHuman: item.needsHuman,
     landed: item.landed,
@@ -523,6 +533,7 @@ function liveOf(item) {
     host: item.host,
     hostLabel: item.hostLabel,
     character: item.character,
+    workerId: item.workerId,
     stage: item.stage,
     summary: item.summary,
     lastActivityAt: item.lastActivityAt,
@@ -536,47 +547,12 @@ function liveOf(item) {
   };
 }
 
-/**
- * 两套 ID 空间会撞车（T-0xx 两边都有），所以只在 id 与标题都相同时才认作同一张票：
- * PM 记录优先，旧板记录挂到 legacy 字段；其余一律各自成条，用 source 区分。
- */
-function mergeSources(items) {
-  const pm = new Map();
-  for (const item of items) if (item.source === 'pm') pm.set(item.id, item);
-  const kept = [];
-  for (const item of items) {
-    if (item.source === 'legacy') {
-      const twin = pm.get(item.id);
-      if (twin && twin.title && twin.title === item.title) {
-        twin.legacy = item;
-        // 旧板说是需要人看的，就不能被 PM 的完成状态盖掉。
-        if (item.needsHuman) {
-          twin.needsHuman = true;
-          twin.head = item.head;
-        }
-        if (item.landed === 'ancestor' || item.landed === 'content') {
-          if (twin.landed !== 'ancestor' && twin.landed !== 'content') twin.landed = item.landed;
-        }
-        continue;
-      }
-    }
-    kept.push(item);
-  }
-  return kept;
-}
-
 function scratchName(basename) {
   return WORKTREE_SCRATCH_TOKENS.some((token) => basename.includes(token));
 }
 
-/** 只有真在跑（进行中/排队）的票才把工作树算作 active。 */
-const ACTIVE_LANES = new Set(['working', 'queued']);
-
-/** 待确认/待验收的树只有在内容确实进了 main 时才算落地树。 */
-function treeLandedOwner(item) {
-  if (item.lane === 'landed') return true;
-  if (item.lane !== 'confirm' && item.lane !== 'review') return false;
-  return item.landed === 'ancestor' || item.landed === 'content';
+function shortPathName(value) {
+  return path.posix.basename(String(value || '').replace(/\\/g, '/'));
 }
 
 function classifyWorktrees(trees, items) {
@@ -585,29 +561,24 @@ function classifyWorktrees(trees, items) {
   const refs = new Map();
   const index = treeIndexOf(trees);
   for (const item of items) {
-    const owners = item.legacy ? [item, item.legacy] : [item];
-    for (const owner of owners) {
-      if (!owner.worktree) continue;
-      const tree = index.get(canonicalPath(owner.worktree))
-        || trees.find((candidate) => sameTreePath(candidate.path, owner.worktree));
-      if (!tree) continue;
-      const key = tree.path.toLowerCase();
-      referenced.add(key);
-      if (!refs.has(key)) refs.set(key, []);
-      refs.get(key).push(owner);
-    }
+    const tree = treeFor(trees, index, item.worktree);
+    if (!tree) continue;
+    const key = tree.path.toLowerCase();
+    referenced.add(key);
+    if (!refs.has(key)) refs.set(key, []);
+    refs.get(key).push(item);
   }
   let cleanable = 0;
   for (const tree of trees) {
     const key = tree.path.toLowerCase();
     const owners = refs.get(key) || [];
-    const activeOwner = owners.some((item) => ACTIVE_LANES.has(item.lane));
-    const landedOwner = owners.some(treeLandedOwner);
+    const activeOwner = owners.some((item) => item.lane === 'working' || item.leaseActive);
+    const landedOwner = owners.some((item) => item.landed === 'ancestor' || item.landed === 'content');
     const clean = tree.dirty === 0;
     const leased = owners.some((item) => item.leaseActive);
     const base = {
       path: tree.path,
-      name: path.basename(tree.path),
+      name: shortPathName(tree.path),
       branch: tree.branch || '',
       head: tree.head || '',
       dirty: Number.isFinite(tree.dirty) ? tree.dirty : -1,
@@ -616,9 +587,11 @@ function classifyWorktrees(trees, items) {
     let group;
     if (activeOwner) group = 'active';
     else if (landedOwner && clean) group = 'landed';
-    else if (!referenced.has(key) && scratchName(path.basename(tree.path))) group = 'scratch';
+    else if (!referenced.has(key) && scratchName(base.name)) group = 'scratch';
     else group = 'orphan';
-    if (group === 'landed' && !leased) cleanable += 1;
+    base.cleanable = group === 'landed' && !leased && !tree.locked
+      && owners.every((item) => item.lane === 'landed' || item.lane === 'closed');
+    if (base.cleanable) cleanable += 1;
     groups[group].push(base);
   }
   groups.summary = {
@@ -667,7 +640,7 @@ function externalSessionOf(raw, now) {
     sessionId: oneLine(source.sessionId, 80),
     lastActivityAt: at,
     idleMinutes,
-    active: !!source.active,
+    active: !!source.active && !source.stale && !!oneLine(source.project, 400),
     stale: !!source.stale,
     hasTeam: !!source.hasTeam,
     large: !!source.large,
@@ -683,25 +656,25 @@ function externalSessionOf(raw, now) {
  * 外部会话是否属于当前雷达项目：整机扫描 `~/.claude/projects` 会把别的项目也扫进来，
  * 驾驶舱只该显示「有人在本项目里用 Claude Code」。
  * 只按项目路径判断：同项目，或项目子目录（worktree）。
- * 缺 project / 缺 projectRoot 时保留（老数据与未知来源，行为不变）。
+ * 缺项目路径的旧数据保留展示但不计入活跃人数。项目外的兄弟目录必须是 Git 已登记的工作树。
  * 注意：不能用会话语料自己的 ticketMatch 兜底——那是会话所在项目的工单关联，
  * 不携带「当前雷达项目」语义，别的项目有工单也会被误判成属于本项目。
  * 路径统一 resolve 后小写比较：Windows 大小写不敏感，与项目里其它路径口径一致。
  */
-function externalSessionInProject(item, projectRoot) {
+function externalSessionInProject(item, projectRoot, worktrees) {
   const root = String(projectRoot || '').trim();
-  if (!root) return true;
   const raw = String(item && item.project ? item.project : '').trim();
-  if (!raw) return true;
-  const rootKey = path.resolve(root).toLowerCase();
-  const projectKey = path.resolve(raw).toLowerCase();
-  if (rootKey === projectKey) return true;
-  const rel = path.relative(rootKey, projectKey);
-  return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  if (!root || !raw) return true;
+  const projectKey = wantedKey(raw);
+  return [root, ...worktrees.map((tree) => tree.path)].some((candidate) => {
+    if (!candidate) return false;
+    const rel = path.relative(wantedKey(candidate), projectKey);
+    return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+  });
 }
 
 /**
- * 纯函数：由已经读到的数据生成六泳道雷达模型。
+ * 由已经读到的数据生成雷达模型。
  *
  * @param {{ projectRoot?: string, userDataDir?: string, status?: object, tickets?: object[],
  *   legacyBoard?: object, worktrees?: object[], gitFacts?: object, runLogs?: Map<string, object>,
@@ -722,7 +695,7 @@ function buildRadar(input = {}) {
   for (const mod of (status && Array.isArray(status.modules) ? status.modules : [])) {
     if (!asObject(mod)) continue;
     if (mod.ticketId) modules['t:' + mod.ticketId] = mod;
-    if (mod.workerId) modules['w:' + mod.workerId] = mod;
+    if (mod.workerId && !mod.ticketId) modules['w:' + mod.workerId] = mod;
   }
   const context = {
     now,
@@ -738,29 +711,22 @@ function buildRadar(input = {}) {
   for (const ticket of tickets) if (ticket.id) items.push(pmItem(ticket, context));
   const legacyTasks = legacyBoard && asObject(legacyBoard.tasks) ? Object.entries(legacyBoard.tasks) : [];
   for (const [id, task] of legacyTasks) if (asObject(task)) items.push(legacyItem(id, task, context));
-  const merged = mergeSources(items);
-
-  for (const item of merged) {
+  for (const item of items) {
     item.ack = item.needsHuman ? ackForTicket(ackLedger, projectKey, item) : null;
     item.lane = laneOf(item);
     item.badges = badgesOf(item, item.lane);
-    if (item.legacy) {
-      item.legacy.ack = item.legacy.needsHuman ? item.ack : null;
-      item.legacy.lane = laneOf(item.legacy);
-      item.legacy.badges = badgesOf(item.legacy, item.legacy.lane);
-    }
   }
 
   const lanes = LANES.map(({ key, label }) => ({
     key,
     label,
-    items: merged.filter((item) => item.lane === key).map(publicItem),
+    items: items.filter((item) => item.lane === key).map(publicItem),
   }));
   const counts = {};
   for (const lane of lanes) counts[lane.key] = lane.items.length;
 
   const attention = [];
-  for (const item of merged) {
+  for (const item of items) {
     const flags = stageFlags(item);
     // 归档票的 blockedReason 只是历史备注（如 T-022 的关闭原因），不再提醒。
     if (flags.archived) continue;
@@ -774,10 +740,9 @@ function buildRadar(input = {}) {
     }
   }
 
-  // 「在干」= 工作树里跑着的进程或进行中泳道；归档票残留的 run 不算。
-  const live = merged
-    .filter((item) => item.lane !== 'landed' && item.lane !== 'queued')
-    .filter((item) => item.lane === 'working' || (item.run && item.run.running))
+  // 看板阶段表示流程进度，活跃执行者需要独立运行证据。
+  const live = items
+    .filter((item) => item.lane === 'working' && stageFlags(item).running)
     .map(liveOf);
 
   const seen = new Set();
@@ -798,7 +763,7 @@ function buildRadar(input = {}) {
     .map((item) => externalSessionOf(item, now))
     .filter(Boolean)
     // 按当前项目过滤必须在 slice(0, 12) 之前：否则别的项目会挤掉本项目的会话。
-    .filter((item) => externalSessionInProject(item, input.projectRoot))
+    .filter((item) => externalSessionInProject(item, input.projectRoot, worktrees))
     .sort((a, b) => (Date.parse(b.lastActivityAt) || 0) - (Date.parse(a.lastActivityAt) || 0))
     .slice(0, 12);
   const name = oneLine((charter && (charter.title || charter.goal)) || (repo && repo.name)
@@ -815,7 +780,7 @@ function buildRadar(input = {}) {
     lanes: uniqueLanes,
     hosts,
     external,
-    worktrees: classifyWorktrees(worktrees, merged),
+    worktrees: classifyWorktrees(worktrees.filter((tree) => !sameTreePath(tree.path, input.projectRoot)), items),
     attention,
     sources: {
       pm: status ? 'ok' : 'failed',
@@ -1044,10 +1009,11 @@ async function readWorktrees(root, options = {}) {
     };
   }).filter((tree) => path.isAbsolute(tree.path));
   if (options.enrich === false) return trees;
-  const wanted = options.wanted instanceof Set ? options.wanted : null;
+  const wanted = options.wanted instanceof Set ? new Set([...options.wanted].map(wantedKey)) : null;
   const now = Date.now();
   await Promise.all(trees.map(async (tree) => {
-    if (wanted && !wanted.has(wantedKey(tree.path))) return;
+    const manual = options.manualWorkers?.has(shortPathName(tree.path)) && tree.branch === 'team/' + shortPathName(tree.path);
+    if (wanted && !wanted.has(wantedKey(tree.path)) && !manual) return;
     const facts = await readTreeFacts(tree.path, now);
     tree.head = facts.head;
     tree.dirty = facts.dirty;
@@ -1152,6 +1118,8 @@ function branchesOf(status, tickets, legacyBoard) {
     const assignment = asObject(ticket.assignment);
     if (assignment && typeof assignment.branch === 'string' && assignment.branch) branches.add(assignment.branch);
     if (typeof ticket.branch === 'string' && ticket.branch) branches.add(ticket.branch);
+    const branch = ticket.execution?.headless?.branch;
+    if (typeof branch === 'string' && branch) branches.add(branch);
   }
   const tasks = legacyBoard && asObject(legacyBoard.tasks) ? Object.values(legacyBoard.tasks) : [];
   for (const task of tasks) {
@@ -1218,7 +1186,7 @@ async function readGitFacts(root, { branches = [], mergeShas = [] } = {}) {
 function wantedKey(value) {
   const text = String(value || '').trim();
   if (!text) return '';
-  return path.resolve(text).toLowerCase();
+  return canonicalPath(text).toLowerCase();
 }
 
 /** 被看板/票据引用的工作树绝对路径（小写）；只有这些树值得补 per-tree git 事实。 */
@@ -1234,6 +1202,7 @@ function wantedWorktrees(tickets, legacyBoard) {
     const assignment = asObject(ticket.assignment);
     if (assignment) add(assignment.worktree);
     add(ticket.worktree);
+    add(ticket.execution?.headless?.cwd);
     // pmItem 把 launch.cwd 当作 worktree 的兜底来源。
     const launch = asObject(ticket.launch);
     if (launch) add(launch.cwd);
@@ -1255,13 +1224,19 @@ async function collectInputs(root, options) {
     readTickets(root),
     readLegacyBoard(root),
   ]);
+  const manualWorkers = new Set(tickets.filter((ticket) => ticket.execution?.mode === 'manual')
+    .map((ticket) => ticket.assignment?.workerId).filter(Boolean));
   const [worktrees, runLogs, hostConfig] = await Promise.all([
-    readWorktrees(root, { wanted: wantedWorktrees(tickets, legacyBoard) }),
+    readWorktrees(root, { wanted: wantedWorktrees(tickets, legacyBoard), manualWorkers }),
     readRunLogs(root),
     readHostConfig(root),
   ]);
+  const branches = new Set(branchesOf(status, tickets, legacyBoard));
+  for (const tree of worktrees) {
+    if (manualWorkers.has(shortPathName(tree.path)) && tree.branch === 'team/' + shortPathName(tree.path)) branches.add(tree.branch);
+  }
   const gitFacts = await readGitFacts(root, {
-    branches: branchesOf(status, tickets, legacyBoard),
+    branches: [...branches],
     mergeShas: mergedShasOf(legacyBoard),
   });
   return { status, tickets, legacyBoard, worktrees, gitFacts, runLogs, hostConfig };
