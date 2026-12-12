@@ -23,6 +23,27 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
+      - name: Prepare Electron and verify Windows config encryption before parallel tests
+        shell: pwsh
+        run: |
+          @'
+          const assert = require('node:assert/strict');
+          const { execFileSync } = require('node:child_process');
+          // Electron downloads and extracts the executable on first require.
+          delete process.env.ELECTRON_RUN_AS_NODE;
+          const binary = require('electron');
+          const version = execFileSync(binary, ['--version'], {
+            encoding: 'utf8', windowsHide: true, timeout: 30000
+          }).trim();
+          assert.equal(version, 'v' + require('electron/package.json').version);
+          console.log('Electron', version);
+          const { ConfigSecrets } = require('./src/main/config-secrets');
+          const sample = { quips: { apiKey: 'ci-dpapi-check' } };
+          const encrypted = new ConfigSecrets().transform(sample, true);
+          assert.notDeepEqual(encrypted, sample);
+          assert.deepEqual(new ConfigSecrets().transform(encrypted, false), sample);
+          '@ | node
+          if ($LASTEXITCODE -ne 0) { throw 'Windows runtime check failed.' }
       - run: npm test
       - name: Verify project panel in Electron
         run: node scripts/test-panel-project-binding.js
