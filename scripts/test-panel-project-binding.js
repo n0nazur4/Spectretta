@@ -227,7 +227,7 @@ async function testRenderer(win) {
 
   await run('emit("project:open",{root: fixture.rootEmpty, kind:"acceptance"})');
   await until('document.querySelector(".cp-empty")');
-  await snapshot('compact-empty-groups', '({counts: document.querySelectorAll(".cp-count").length, visibleLanes: [...document.querySelectorAll(".cp-lane")].filter(n=>getComputedStyle(n).display!=="none").length})', { counts: 6, visibleLanes: 0 });
+  await snapshot('compact-empty-groups', '({counts: document.querySelectorAll(".cp-count").length, closed: document.querySelector(".cp-count-closed")?.textContent, visibleLanes: [...document.querySelectorAll(".cp-lane")].filter(n=>getComputedStyle(n).display!=="none").length})', { counts: 7, closed: '已结束 0', visibleLanes: 0 });
   await shot('project-empty');
 }
 

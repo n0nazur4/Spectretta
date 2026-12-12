@@ -57,7 +57,7 @@
   let projectSelection = 0;
   let projectOrigin = '手选目录';
   let projectDataRoot = ''; // 最近一次成功读进面板的项目根；自动轮询据此只在根变化时重读
-  let projectMode = 'cockpit'; // cockpit = 六泳道驾驶舱（默认首屏）| tree = 任务树（血统）| map = Agent 架构图（血统）
+  let projectMode = 'cockpit'; // cockpit = 驾驶舱（默认首屏）| tree = 任务树（血统）| map = Agent 架构图（血统）
   let projectWide = false;  // 拉开模式：折叠上方、面板向右扩宽
   let lastProjectData = null;
   let lastCockpit = null;
@@ -333,7 +333,7 @@
     }
   }
 
-  // 六泳道驾驶舱：顶部一句「现在 N 个 Agent 在干 · M 项等你确认」→ 六条泳道卡片 →
+  // 驾驶舱：顶部一句「现在 N 个 Agent 在干 · M 项等你确认」→ 泳道卡片 →
   // 工作树四组计数。卡片点开看血统轨（main 上的合入点）、分支、工单详情与日志入口；
   // 「等你确认」卡片直接写本地验收台账（通过 / 有问题，问题必须填一行原因）。
   function cpChip(text, cls) {
@@ -658,7 +658,8 @@
     cpFact(body, '分支', card.branch);
     if (card.lastActivityAt) {
       const at = Date.parse(card.lastActivityAt);
-      cpFact(body, '最后动作', (Number.isFinite(at) ? new Date(at).toLocaleString() : card.lastActivityAt)
+      const activityLabel = { run: '运行心跳', log: '日志更新', worktree: '工作树提交' }[card.activitySource] || '最近活动';
+      cpFact(body, activityLabel, (Number.isFinite(at) ? new Date(at).toLocaleString() : card.lastActivityAt)
         + ' · ' + card.lastActivityLabel);
     } else cpFact(body, '最后动作', '还没有运行记录');
     if (card.evidenceAt) cpFact(body, '最近证据', card.evidenceAt);
@@ -925,7 +926,7 @@
     headline.className = 'cp-headline';
     headline.textContent = model.summary.headline;
     top.append(headline);
-    // 六泳道计数固定在顶部，不随下面的卡片一起滚走。
+    // 泳道计数固定在顶部，不随下面的卡片一起滚走。
     const counts = document.createElement('div');
     counts.className = 'cp-counts';
     for (const lane of model.lanes) {
@@ -936,7 +937,7 @@
       counts.append(chip);
     }
     top.append(counts);
-    const empty = model.empty ? cpEmpty('现在没有任务在跑', '派工或打开一个带 .team 的项目后，六条泳道会自动更新。') : null;
+    const empty = model.empty ? cpEmpty('当前项目暂无工单或执行会话', '派工或打开一个带 .team 的项目后，泳道会自动更新。') : null;
     if (empty) top.append(empty);
     projectResults.append(top);
     const scroll = document.createElement('div');
@@ -1069,7 +1070,7 @@
     for (const chip of staleChips.values()) tree.counts.removeChild(chip);
     // 空态盒：有就留着，没有才建 / 删。
     if (model.empty && !tree.empty) {
-      tree.empty = cpEmpty('现在没有任务在跑', '派工或打开一个带 .team 的项目后，六条泳道会自动更新。');
+      tree.empty = cpEmpty('当前项目暂无工单或执行会话', '派工或打开一个带 .team 的项目后，泳道会自动更新。');
       tree.top.append(tree.empty);
     } else if (!model.empty && tree.empty) {
       tree.top.removeChild(tree.empty);
@@ -1087,7 +1088,7 @@
       tree.external.__cpSig = externalSig;
       tree.scroll.insertBefore(tree.external, tree.lanes);
     }
-    // 六泳道：key 复用 section，只改计数与卡片列表。
+    // 泳道：key 复用 section，只改计数与卡片列表。
     const staleLanes = new Map(Array.from(tree.lanes.children).map((node) => [node.dataset.lane, node]));
     ref = tree.lanes.firstElementChild;
     for (const lane of model.lanes) {
@@ -1122,7 +1123,7 @@
       const b = document.createElement('button');
       b.type = 'button'; b.id = id; b.textContent = label;
       b.className = mode === projectMode ? 'on' : '';
-      b.title = mode === 'cockpit' ? '默认首屏：六泳道驾驶舱' : '血统视图：' + label;
+      b.title = mode === 'cockpit' ? '默认首屏：工单驾驶舱' : '血统视图：' + label;
       b.addEventListener('click', () => {
         if (projectMode === mode) return;
         projectMode = mode;
