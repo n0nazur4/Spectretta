@@ -1419,6 +1419,8 @@
     if (hit) keepAlive();
   });
   document.addEventListener('mouseleave', () => {
+    // 离窗会重新开启穿透，原头像同点重入也必须重新判定命中。
+    lastMoveTarget = null;
     pointerTip = '';
     clearTimeout(showTimer); showTimer = null;
     if (!focusTip) scheduleHide();
