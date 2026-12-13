@@ -493,6 +493,24 @@ test('B2: both relay quota pages share one hint built from the settings-page rel
     '账户余额 · host:p1 · 刷新失败（限流），沿用最近值');
 });
 
+test('T-305 官方 Codex 不借同角色中转速率，明确匹配中转才使用该账户', () => {
+  const relay = { id: 'wallet', type: 'custom', character: 'codex', enabled: true };
+  const official = { id: 'plan', type: 'codex', enabled: true };
+  const data = {
+    config: { providers: [relay] }, snapshots: { wallet: { ok: true, balance: 97 } },
+    currentHarness: { host: 'codex', kind: 'exclusive' }, quotaRoute: { tool: 'codex', mode: 'official' },
+  };
+  const start = petSource.indexOf('  function quotaProviders(');
+  const end = petSource.indexOf('  function updatePortrait(');
+  const provider = vm.runInNewContext(petSource.slice(start, end) + '\nproviderForCharacter', { data, character: 'codex' });
+  assert.equal(provider('codex'), null);
+  data.config.providers.push(official);
+  data.snapshots.plan = { ok: true };
+  assert.equal(provider('codex'), official);
+  data.quotaRoute = { tool: 'codex', mode: 'matched', id: 'wallet' };
+  assert.equal(provider('codex'), relay);
+});
+
 test('quota pages show verified metrics, keep source attribution, and preserve the selected window on refresh', () => {
   const providers = [
     { id: 'wallet', type: 'custom', adapter: 'ccswitch-usage', name: '独立账号', baseUrl: 'https://relay.example', enabled: true },
@@ -640,6 +658,29 @@ test('D1: bubble outline, anchors and box are untouched by the typography work',
   assert.doesNotMatch(bubbleSource, /window\.pet\.send\('pet:box'/, 'the fitting code must not report a new box');
   // 命中测试与穿透不在本文件里被改动
   assert.match(bubbleCss, /\.root\.left \.bubble \.handoff-actions button \{[^}]*scaleX\(-1\)/);
+});
+
+test('T-305 单击收起按松手时的意图执行：250ms 内气泡自动关闭不能反向重开或吞掉新通知', () => {
+  const start = petSource.indexOf('const endPress =');
+  const end = petSource.indexOf("document.addEventListener('pointerup', endPress)", start);
+  const tasks = [];
+  const calls = [];
+  const ctx = {
+    pressing: true, dragging: false, bubbleMode: 'info', pressAt: 0, clickTimer: null, refreshClickTimer: null,
+    body: { classList: { remove() {} } }, root: { classList: { add() {} } },
+    bubble: { classList: { contains: () => !!ctx.bubbleMode } },
+    setTimeout(fn, ms) { if (ms === 250) tasks.push(fn); }, clearTimeout() {},
+    showBubble: () => calls.push('open'), hideBubble: () => calls.push('close'),
+  };
+  const up = vm.runInNewContext(petSource.slice(start, end) + '\nendPress', ctx);
+  for (const after of [null, 'notice', 'info']) {
+    ctx.pressing = true;
+    ctx.bubbleMode = 'info';
+    up({ type: 'pointerup', target: {} });
+    ctx.bubbleMode = after;
+    tasks.shift()();
+  }
+  assert.deepEqual(calls, ['close']);
 });
 
 test('普通大气泡轮廓与尾部同一拍出现，不再分层闪出', () => {

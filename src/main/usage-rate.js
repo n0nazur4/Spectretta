@@ -248,7 +248,7 @@ function createUsageRateTracker() {
     bindings.set(provider.id, { key, identity });
     const previous = history.get(key);
     const comparable = previous && (wallet || (previous.identity === identity && previous.source === snapshot.source
-      && previous.relay === snapshot.relay));
+      && previous.relay === snapshot.relay && previous.accountKey === snapshot.accountKey));
     const cutoff = now - observationMs(intervalSec);
     const series = metrics(provider, snapshot).map((metric) => {
       const prior = comparable && previous.series.find((item) => item.key === metric.key);
@@ -265,7 +265,7 @@ function createUsageRateTracker() {
       current.intervals.push({ start: prior.at, end: at, delta: metric.value - prior.value });
       return current;
     });
-    history.set(key, { identity, source: snapshot.source, relay: snapshot.relay, series });
+    history.set(key, { identity, source: snapshot.source, relay: snapshot.relay, accountKey: snapshot.accountKey, series });
   }
 
   function rates(providers, intervalSec, now = Date.now()) {

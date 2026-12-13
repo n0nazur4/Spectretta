@@ -135,23 +135,26 @@ function codexProxyProvider(home, model, providers, { dbPath } = {}) {
   try {
     const { DatabaseSync } = require('node:sqlite');
     db = new DatabaseSync(file, { readOnly: true });
-    const nowSeconds = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
+    const nowSeconds = Math.floor(nowMs / 1000);
     const minSeconds = nowSeconds - Math.floor(CODEX_PROXY_EVIDENCE_MS / 1000);
     const select = `
       SELECT p.id, p.app_type, p.settings_config, p.meta,
         l.request_model, l.status_code, l.data_source, l.created_at, l.rowid AS sample_order
       FROM proxy_request_logs l
-      JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
+      LEFT JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
       WHERE l.app_type = 'codex' AND l.request_model = ? AND l.data_source = 'proxy'
         AND l.status_code = 200 AND l.created_at BETWEEN ? AND ?
       ORDER BY l.created_at DESC, l.rowid DESC LIMIT 4`;
     const secondsRows = db.prepare(select).all(model, minSeconds, nowSeconds);
-    const millisRows = db.prepare(select).all(model, minSeconds * 1000, nowSeconds * 1000);
+    const millisRows = db.prepare(select).all(model, nowMs - CODEX_PROXY_EVIDENCE_MS, nowMs);
     const rows = [...secondsRows, ...millisRows].sort((first, second) => {
       const seconds = (value) => Number(value.created_at) > 100000000000 ? Number(value.created_at) / 1000 : Number(value.created_at);
       return seconds(second) - seconds(first) || Number(second.sample_order) - Number(first.sample_order);
     }).slice(0, 4);
     if (rows.length < 1) return null;
+    // Keep missing providers in the sample set. Dropping their successful requests
+    // would silently assign the current model to an older, still-configured wallet.
     const providerIds = new Set(rows.map((row) => String(row.id || '')));
     if (providerIds.size !== 1 || providerIds.has('')) return null;
     const [row] = rows;

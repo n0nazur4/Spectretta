@@ -674,6 +674,55 @@ test('T-258 无票管理会话：蓝行/aria 均为「打开管理会话」，�
   });
 });
 
+test('T-305 无票子 Agent 同名不合并，保留会话标题、子身份和对应点击目标', () => {
+  const { buildRail } = require('../src/main/charrail');
+  // 与 codex-sessions.ticketItems 一致：无票时 id 是人话标题，title 去重后为空，
+  // ticketId 显式为空。部分 Desktop 记录只提供 thread_source，没有父线程号。
+  const ids = ['01a2557b-1128-7171-8e70-22654a27f0f3', '01a2564f-68cb-7462-a8f8-09ae501c87ab'];
+  const model = buildRail({
+    radar: { project: { name: 'Fixture' } },
+    sessionTickets: ids.map(sessionId => ({
+      id: '检查气泡事件', source: 'codex', ticketId: '', title: '', host: 'codex', lane: 'working',
+      sessionId, sessionLabel: 'Cicero', parentSession: '', run: { running: true, idleSec: 1 },
+    })),
+  });
+  const h = railHarness();
+  h.push(model);
+  h.hover('codex');
+  const work = h.tip().querySelector('.tip-work');
+  assert.equal(work.getAttribute('aria-label'), '打开子 Agent 会话');
+  work.emit('keydown', { key: 'Enter' });
+  assert.equal(h.sent.open.at(-1).sessionId, ids[0]);
+  const host = h.hosts()[0];
+  assert.equal(host.parts.chipId.textContent, 'Cicero');
+  assert.equal(host.parts.title.textContent, '检查气泡事件');
+  assert.match(host.getAttribute('aria-label'), /子 Agent.*Cicero/);
+  assert.equal(host.dataset.subagent, 'true');
+  host.emit('click');
+  const rows = h.ids['host-list'].querySelectorAll('.subagent');
+  assert.deepEqual(rows.map(row => row.querySelector('.ttl').textContent), ['Cicero · 检查气泡事件', 'Cicero · 检查气泡事件']);
+  rows[1].emit('click');
+  assert.equal(h.sent.open.at(-1).sessionId, ids[1]);
+  assert.deepEqual(model.roster[0].tickets.map(item => item.sessionId), ids);
+  assert.equal(model.roster[0].extra, 1);
+});
+
+test('T-305 官方路由不回填旧中转余额；host.provider 与 quotaSource 不同不借用速率', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const host = { host: 'codex', provider: 'old', state: 'ok', headroom: 0.5, amountLabel: '¥97' };
+  const rail = live => buildRail({
+    radar: { hosts: [host] }, runningHosts: ['codex'], sourceKinds: { old: 'relay', plan: 'harness' },
+    rates: { codex: { kind: 'window', perHour: 7 } }, live: { host: 'codex', ...live },
+  }).entries[0];
+  const official = rail({ quotaMode: 'official' });
+  assert.equal(official.quota.amountLabel, '');
+  assert.equal(official.quotaSource, '');
+  host.quotaSource = 'plan';
+  const current = rail({ quotaMode: 'matched', providerId: 'plan', snapshot: { ok: true, windows: [{ usedPercent: 20 }] } });
+  assert.equal(current.quota.percent, 80);
+  assert.equal(current.quota.rateLabel, '', 'ratesByHost 以 host.provider 取样，非 quotaSource');
+});
+
 test('T-304 无工单子 Agent 显示其身份并始终打开当前子会话', () => {
   const firstSession = '01a2557b-1128-7171-8e70-22654a27f0f3';
   const nextSession = '01a2564f-68cb-7462-a8f8-09ae501c87ab';

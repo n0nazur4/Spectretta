@@ -170,6 +170,12 @@
   }
   .host[data-mono="1"] .face { display: none; }
   .host[data-mono="1"] .mono { display: flex; }
+  .host[data-subagent="true"] .ring::after {
+    content: "↳"; position: absolute; bottom: -1px; left: -4px;
+    width: 15px; line-height: 15px; font-size: var(--font-size-xs); font-weight: 700;
+    border-radius: var(--radius-pill); color: var(--panel-accent-ink); background: var(--panel-tint);
+    pointer-events: none;
+  }
   /* 四态：在做 / 等你确认 / 卡住 / 空闲。用静态边框色 + 轻微光晕表达，
      不再跑 infinite 动画：值守条常驻置顶窗，持续出帧会白占 GPU。 */
   .host[data-state="working"] .ring { border-color: var(--color-ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ok) 16%, transparent); }

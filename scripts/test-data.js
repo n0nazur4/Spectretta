@@ -3682,6 +3682,53 @@ test('pushData carries the tray-caliber character list and falls back before res
   assert.equal(sent.at(-1)[2].currentModelLabel, 'ZCode · MiniMax M2', '前台无标签时回退最近输入');
 });
 
+test('T-305 a live Codex rollout switches models inside the cache interval without borrowing a child turn', t => {
+  const models = require('../src/main/harness-model');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-turn-'));
+  t.after(() => { models.clearCache(); fs.rmSync(home, { recursive: true, force: true }); });
+  const dir = path.join(home, '.codex', 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'rollout-main.jsonl');
+  const meta = (extra = {}) => JSON.stringify({ type: 'session_meta', payload: { cwd: home, model_provider: 'openai', ...extra } }) + '\n';
+  const turn = model => JSON.stringify({ type: 'turn_context', payload: { cwd: home, model } }) + '\n';
+  fs.writeFileSync(file, meta() + turn('ccs-test/gpt-old'));
+  const read = () => models.read({ harness: 'codex', projectRoot: home, home, dirs: { codexSessionsDir: dir } })?.model;
+  assert.equal(read(), 'ccs-test/gpt-old');
+  fs.appendFileSync(file, turn('gpt-current') + JSON.stringify({ type: 'response_item', payload: { text: 'x'.repeat(800000) } }) + '\n');
+  fs.writeFileSync(path.join(dir, 'rollout-child.jsonl'), meta({ thread_source: 'subagent' }) + turn('ccs-test/child'));
+  assert.equal(read(), 'gpt-current', 'do not show the old relay model after the main session switched to official');
+  fs.appendFileSync(file, turn('ccs-test/gpt-next'));
+  assert.equal(read(), 'ccs-test/gpt-next');
+  fs.unlinkSync(file);
+  assert.equal(read(), undefined, 'a child by itself is not a main-session observation');
+});
+
+test('T-305 CC Switch never resolves a previous account when the latest proxy row loses its provider', t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { codexProxyProvider } = require('../src/main/cc-switch-usage');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-proxy-'));
+  const dbPath = path.join(home, 'fixture.db');
+  const db = new DatabaseSync(dbPath);
+  t.after(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  db.exec('create table providers (id text, app_type text, settings_config text, meta text);' +
+    'create table proxy_request_logs (provider_id text, app_type text, request_model text, status_code integer, data_source text, created_at integer)');
+  const provider = { id: 'quota-a', enabled: true, type: 'custom', adapter: 'ccswitch-usage', baseUrl: 'https://a.invalid/v1', apiKey: 'fixture' };
+  db.prepare("insert into providers values ('a', 'codex', ?, '{}')").run(JSON.stringify({
+    config: 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://a.invalid/v1"\n',
+    auth: { OPENAI_API_KEY: provider.apiKey },
+  }));
+  const insert = db.prepare("insert into proxy_request_logs values (?, 'codex', 'ccs-test/model', 200, 'proxy', ?)");
+  const route = () => codexProxyProvider(home, 'ccs-test/model', [provider], { dbPath });
+  const now = 1800000000750;
+  t.mock.method(Date, 'now', () => now);
+  insert.run('a', Math.floor(now / 1000) - 1);
+  assert.equal(route(), provider.id);
+  insert.run('removed-b', now - 100);
+  assert.equal(route(), null, 'do not skip a successful request this millisecond and display the previous account');
+  db.exec("update proxy_request_logs set created_at = created_at - 1000 where provider_id = 'removed-b'");
+  assert.equal(route(), null, 'a deleted provider is not proof of the remaining provider');
+});
+
 test('Codex ccs model routes only through its project model and matching CC Switch proxy evidence', (t) => {
   const { DatabaseSync } = require('node:sqlite');
   const { detectQuotaRoutes } = require('../src/main/quota-route');
@@ -6370,6 +6417,20 @@ test('project:workspace includes Claude Code transcripts even without a foregrou
 });
 
 // ---------- Codex 活跃会话识别：当前项目 > UI 打开过 > 全局最新 ----------
+
+test('T-305 usage rate starts a fresh sample when a live account changes at the same provider', () => {
+  const tracker = require('../src/main/usage-rate').createUsageRateTracker();
+  const provider = { type: 'antigravity', id: 'plan' };
+  const now = Date.now();
+  const sample = (accountKey, usedPercent, at) => tracker.sample(provider, {
+    ok: true, accountKey, at, windows: [{ key: 'primary', usedPercent }],
+  }, 60, at);
+  sample('fixture-a', 2, now - 120000);
+  sample('fixture-b', 72, now - 60000);
+  assert.equal(tracker.rates([provider], 60, now - 60000).plan, undefined);
+  sample('fixture-b', 73, now);
+  assert.equal(tracker.rates([provider], 60, now).plan.perHour, 60);
+});
 
 test('usage rate prefers cumulative spend, follows actual sample time and expires after inactivity', () => {
   const { createUsageRateTracker } = require('../src/main/usage-rate');

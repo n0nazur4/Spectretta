@@ -439,6 +439,15 @@ function latestCodexTurn({ file, size }) {
   return null;
 }
 
+function unchangedRollout(candidate) {
+  if (!candidate) return true; // Keep the short negative cache for projects with no rollout.
+  try {
+    const stat = fs.statSync(candidate.file);
+    return stat.size === candidate.size && stat.mtimeMs === candidate.at
+      && stat.ino === candidate.ino && stat.birthtimeMs === candidate.birth;
+  } catch { return false; }
+}
+
 function readCodex({ projectRoot, home, dirs, now }) {
   const candidates = codexCandidates(home, now, dirs && dirs.codexSessionsDir).slice(0, MAX_CANDIDATES);
   const root = projectPath(projectRoot);
@@ -447,9 +456,9 @@ function readCodex({ projectRoot, home, dirs, now }) {
     if (!header || header.isAgent) continue;
     if (projectRoot && header.cwd && projectPath(header.cwd) !== root) continue;
     const found = latestCodexTurn(candidate);
-    if (!found?.model) return null;
+    if (!found?.model) return { candidate, value: null };
     if (projectRoot && projectPath(found.cwd || header.cwd) !== root) continue;
-    return info('codex', { model: found.model, source: 'codex-rollout', at: candidate.at });
+    return { candidate, value: info('codex', { model: found.model, source: 'codex-rollout', at: candidate.at }) };
   }
   return null;
 }
@@ -466,15 +475,22 @@ function read(options = {}) {
   const home = options.home || os.homedir();
   const key = [harness, home, projectRoot, options.dirs ? JSON.stringify(options.dirs) : ''].join('|').toLowerCase();
   const hit = cache.get(key);
-  if (hit && now - hit.at < CACHE_MS) return hit.value;
+  // A model switch appends to the same rollout. Verify its stamp even during
+  // the TTL, without exposing the private rollout path in the public result.
+  if (hit && now - hit.at < CACHE_MS && (harness !== 'codex' || unchangedRollout(hit.candidate))) return hit.value;
   let value = null;
+  let candidate;
   try {
     if (harness === 'dsh') value = readDsh({ projectRoot, home, dirs: options.dirs, now });
     else if (harness === 'claude') value = readClaude({ projectRoot, home, dirs: options.dirs, now });
-    else if (harness === 'codex') value = readCodex({ projectRoot, home, dirs: options.dirs, now });
+    else if (harness === 'codex') {
+      const result = readCodex({ projectRoot, home, dirs: options.dirs, now });
+      value = result?.value || null;
+      candidate = result?.candidate;
+    }
   } catch (_) { value = null; }
   if (cache.size >= 32) cache.delete(cache.keys().next().value);
-  cache.set(key, { at: now, value });
+  cache.set(key, { at: now, value, candidate });
   return value;
 }
 

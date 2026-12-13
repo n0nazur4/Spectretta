@@ -55,6 +55,54 @@ test('独立分发的读取器按指定会话和 scoped 当前源码接手', t =
   assert.equal(fs.readFileSync(doc, 'utf8'), '保留旧文档');
 });
 
+test('T-305 Git ls-files 只重试一次超时；持续失败或溢出时不采纳部分列表', t => {
+  const { root, git } = fixture(t);
+  git(root, 'init', '-q');
+  fs.writeFileSync(path.join(root, '.gitignore'), 'src/ignored.js\n');
+  for (const name of ['ignored.js', 'included.js']) fs.writeFileSync(path.join(root, 'src', name), 'const Widget = 1;\n');
+  const { navigate } = require('../src/main/session-reader');
+  const search = () => navigate({ project: root, workspaceHints: [] }, { scope: 'src', find: 'Widget' });
+  let calls = 0, failures = [];
+  t.mock.method(require('node:child_process'), 'spawnSync', (exe, args, options) => {
+    if (exe === 'git' && args.includes('ls-files')) {
+      calls++;
+      assert.ok(args.includes('--exclude-standard') && args.includes('--literal-pathspecs'));
+      assert.equal(options.timeout, 1500);
+      assert.equal(options.maxBuffer, 131072);
+      const code = failures.shift();
+      if (code) return { status: null, error: Object.assign(new Error(code), { code }), stdout: 'src/ignored.js\0' };
+    }
+    return spawnSync(exe, args, options);
+  });
+  for (const errors of [['ENOBUFS'], ['ETIMEDOUT', 'ETIMEDOUT'], ['ETIMEDOUT', 'ENOBUFS']]) {
+    calls = 0;
+    failures = [...errors];
+    assert.throws(search, /Git 文件列表超限或无法读取/);
+    assert.equal(calls, errors.length);
+  }
+  calls = 0;
+  failures = ['ETIMEDOUT'];
+  assert.deepEqual(search().results.map(row => row.path), ['src/included.js']);
+  assert.equal(calls, 2);
+});
+
+test('T-305 Git 目录搜索中途文件被替换，保留其余命中并标记不完整', t => {
+  const { root, git } = fixture(t);
+  git(root, 'init', '-q');
+  const { navigate } = require('../src/main/session-reader');
+  for (const name of ['busy.js', 'ready.js']) fs.writeFileSync(path.join(root, 'src', name), 'const Widget = 1;\n');
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    if (path.basename(file) === 'busy.js') throw Object.assign(new Error('fixture: file being replaced'), { code: 'EBUSY' });
+    return open(file, ...args);
+  });
+  const session = { project: root, workspaceHints: [] };
+  const result = navigate(session, { scope: 'src', find: 'Widget' });
+  assert.deepEqual(result.results.map(row => row.path), ['src/ready.js']);
+  assert.equal(result.limited, true);
+  assert.throws(() => navigate(session, { scope: 'src/busy.js', find: 'Widget' }), { code: 'EBUSY' });
+});
+
 test('相同 Git 项目的另一棵工作树也不能成为此次导航的目标', t => {
   const { dir, root, run, git } = fixture(t);
   git(root, 'init', '-q');

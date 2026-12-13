@@ -467,14 +467,23 @@ function navigate(session, { workspace, scope, find = '' }) {
     if (!find) { results.push({ path: name }); return true; }
     const length = Math.min(NAV_FILE_BYTES, NAV_MAX_BYTES - bytes, entry.stat.size);
     if (length < entry.stat.size) limited = true;
-    const fd = fs.openSync(entry.real, 'r');
     const buffer = Buffer.alloc(length);
+    let fd, count;
     try {
-      bytes += fs.readSync(fd, buffer, 0, length, 0);
-    } finally { fs.closeSync(fd); }
-    if (buffer.includes(0)) return true;
-    const lines = buffer.toString('utf8').split(/\r?\n/);
-    if (length < entry.stat.size) lines.pop();
+      fd = fs.openSync(entry.real, 'r');
+      count = fs.readSync(fd, buffer, 0, length, 0);
+    } catch (error) {
+      // An editor can replace or lock one listed file between stat and read.
+      // Keep other Git results, but never report success for an explicit file.
+      if (!selected.stat.isDirectory() || !['EBUSY', 'ENOENT', 'EACCES', 'EPERM', 'EISDIR'].includes(error.code)) throw error;
+      limited = true;
+      return true;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+    bytes += count;
+    if (count < length) limited = true;
+    if (buffer.subarray(0, count).includes(0)) return true;
+    const lines = buffer.toString('utf8', 0, count).split(/\r?\n/);
+    if (count < entry.stat.size) lines.pop();
     for (const [index, line] of lines.entries()) {
       if (!line.includes(find)) continue;
       if (results.length >= NAV_MAX_RESULTS) { limited = true; break; }
@@ -485,7 +494,10 @@ function navigate(session, { workspace, scope, find = '' }) {
   }
   if (selected.stat.isFile()) inspect(relative);
   else if (git) {
-    const listed = gitAt(root, ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', relative]);
+    const args = ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', relative];
+    let listed = gitAt(root, args);
+    // 仅超时重试一次，沿用同一范围、忽略规则和单次预算，绝不拼接失败时的部分输出。
+    if (listed.error?.code === 'ETIMEDOUT') listed = gitAt(root, args);
     if (listed.status !== 0 || listed.error) throw new Error('Git 文件列表超限或无法读取，请缩小 --scope');
     for (const name of new Set(listed.stdout.split('\0').filter(Boolean))) {
       if (!inspect(name)) break;

@@ -210,7 +210,8 @@ function dedupeRoster(entries) {
     const seen = new Set();
     for (const entry of list) {
       for (const ticket of entry.tickets) {
-        const key = itemKey(ticket);
+        // A child session's visible id can be a shared nickname, not a ticket id.
+        const key = ticket.source === 'codex' && ticket.sessionId ? 'codex:' + ticket.sessionId : itemKey(ticket);
         if (!seen.has(key)) tickets.push(ticket);
         seen.add(key);
       }
@@ -313,7 +314,13 @@ function buildRail(options = {}) {
   };
   for (const item of items) takeTicket(item);
   // Codex GPT 子会话等「有执行证据」的现场票：与 PM 票同一套芯片，不放宽其它宿主。
-  for (const item of (Array.isArray(options.sessionTickets) ? options.sessionTickets : [])) takeTicket(item);
+  for (const item of (Array.isArray(options.sessionTickets) ? options.sessionTickets : [])) {
+    // ticketItems only emits proven children. Its unbound rows keep the human
+    // title in id, and some Desktop versions omit the parent UUID entirely.
+    if (item?.source === 'codex' && item.sessionId && item.ticketId === '') {
+      takeTicket({ ...item, subagent: true, title: item.title || (item.id !== item.sessionLabel ? item.id : '') });
+    } else takeTicket(item);
+  }
   for (const host of (options.runningHosts || [])) {
     if (typeof host === 'string' && host && !grouped.has(host)) grouped.set(host, []);
   }
@@ -344,7 +351,9 @@ function buildRail(options = {}) {
     const live = options.live && sameHost(options.live.host, host.host) ? options.live : null;
     const liveModel = live ? modelOnly(live.modelLabel) : '';
     const liveHasSource = !!(live?.providerId && !['unmatched', 'direct', 'external'].includes(live.quotaMode));
-    const unbound = ['unmatched', 'direct', 'external'].includes(live?.quotaMode) || (live?.quotaMode === 'matched' && !liveHasSource);
+    const unbound = ['unmatched', 'direct', 'external'].includes(live?.quotaMode)
+      || (live?.quotaMode === 'matched' && !liveHasSource)
+      || (live?.quotaMode === 'official' && quotaSourceKind !== 'official');
     const effectiveSource = liveHasSource ? live.providerId : (unbound ? '' : host.quotaSource || '');
     const effectiveSourceLabel = liveHasSource
       ? (oneLine(live.sourceLabel, 40) || live.providerId)
@@ -364,7 +373,8 @@ function buildRail(options = {}) {
     const missingQuota = unbound || !effectiveSource || (!liveHasSource && host.state === 'unknown' && !host.free);
     const liveQuotaFields = missingQuota ? { state: 'unknown', percent: null, amountLabel: '', availability: '' }
       : liveHasSource ? liveQuota(live) : null;
-    const rate = effectiveSource && effectiveSource === host.quotaSource && liveQuotaFields?.state !== 'unknown'
+    // ratesByHost indexes by radar.provider, not its display field quotaSource.
+    const rate = effectiveSource && effectiveSource === host.provider && liveQuotaFields?.state !== 'unknown'
       ? rateOf(rates, host.host) : null;
     const entry = {
       host: host.host,
@@ -426,6 +436,7 @@ function buildRail(options = {}) {
       tickets: tickets.map((item) => ({
         id: item.id,
         source: item.source,
+        subagent: !!item.subagent,
         title: oneLine(item.title, 40),
         lane: item.lane,
         laneLabel: laneLabel(item.lane),
@@ -440,10 +451,10 @@ function buildRail(options = {}) {
         sessionLabel: oneLine(item.sessionLabel, 80),
         sessionId: oneLine(item.sessionId, 80),
         parentSession: oneLine(item.parentSession || item.parentSessionId || '', 80),
-        observedModel: host.observedModel || '',
-        observedModelLabel: host.observedModelLabel || '未知',
-        quotaSource: host.quotaSource || '',
-        quotaSourceLabel,
+        observedModel: effectiveObservedModel,
+        observedModelLabel: effectiveModelLabel,
+        quotaSource: effectiveSource,
+        quotaSourceLabel: effectiveSourceLabel,
         worktree: worktreeLabel(item.worktree),
         lastActivityAt: item.lastActivityAt || '',
       })),

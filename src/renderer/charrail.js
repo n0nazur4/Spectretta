@@ -274,7 +274,7 @@
   }
 
   function isChildSession(item) {
-    return item.source === 'codex' && item.sessionId && item.parentSession && !isBoundTicketId(item.id);
+    return item?.source === 'codex' && item.sessionId && (item.subagent || item.parentSession) && !isBoundTicketId(item.id);
   }
 
   // T-078：「在干什么」一行 —— 用户最想先看到的信息，放在位置与时间之下、额度之上。
@@ -651,7 +651,10 @@
     setData(node, 'character', entry.character);
     setData(node, 'recent', String(!!entry.recentActivity));
     setData(node, 'placeholder', String(!!entry.placeholder));
-    const label = [entry.label, entry.stateLabel].filter(Boolean).join(' · ');
+    const primary = entry.tickets?.find(item => item.sessionId && item.sessionId === entry.sessionId);
+    const child = !!isChildSession(primary);
+    setData(node, 'subagent', String(child));
+    const label = [entry.label, child && '子 Agent', child && primary.sessionLabel, entry.stateLabel].filter(Boolean).join(' · ');
     if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label', label);
     node.tipEntry = entry;
 
@@ -687,7 +690,7 @@
 
     setHidden(parts.free, !(entry.quota && entry.quota.free));
 
-    setText(parts.chipId, entry.chip ? entry.chip.id : '');
+    setText(parts.chipId, child ? (primary.sessionLabel || '子 Agent') : (entry.chip ? entry.chip.id : ''));
     const chipText = entry.chip ? '' : (entry.external ? 'Claude Code'
       : (entry.quota?.observedModel ? (entry.quota.modelLabel || entry.quota.observedModel) : entry.stateLabel));
     if (parts.chipText.data !== chipText) parts.chipText.data = chipText;
@@ -893,7 +896,7 @@
     // 轮询重建行时不重造卡片：内容没变就复用旧节点，避免白底和文字在数据刷新时闪一下。
     const signature = [entry.host, entry.label, projectName, projectMode, entry.tickets.length, sessionCount, tickets.map((ticket) =>
       [ticket.id, ticket.source, ticket.lane, ticket.title, ticket.worktree, ticket.sessionLabel,
-        ticket.sessionId, ticket.parentSession].join('\u0001')).join('\u0002'),
+        ticket.sessionId, ticket.parentSession, ticket.subagent].join('\u0001')).join('\u0002'),
     externalSessions.map((session) => [session.project, session.title, session.active].join('\u0001')).join('\u0002'),
     linkedTickets.map((ticket) => [ticket.id, ticket.status].join('\u0001')).join('\u0002')].join('\u0003');
     const changed = signature !== listSignature;

@@ -80,6 +80,11 @@
     if (ch === character && data.quotaRoute?.mode === 'matched') {
       return cfgP.find((p) => p.id === data.quotaRoute.id && data.snapshots[p.id]) || null;
     }
+    // 排他宿主的立绘不代表账户。没有唯一官方源时不要借同角色中转的余额或速率。
+    if (ch === character && data.currentHarness?.kind === 'exclusive') {
+      const official = cfgP.filter(p => p.type === data.currentHarness.host);
+      return official.length === 1 && data.snapshots[official[0].id] ? official[0] : null;
+    }
     if (ch === character && data.quotaRoute?.tool === 'gemini' && data.quotaRoute.mode === 'official') {
       return cfgP.find((p) => p.type === 'gemini' && p.auth !== 'relay' && data.snapshots[p.id] && !data.snapshots[p.id].relay) || null;
     }
@@ -1046,9 +1051,13 @@
     // 单击动作延后约 250ms：双击发生时把它取消掉，不再先闪一下气泡。
     // 单击/双击各自的语义不变（单击开关气泡并触发刷新，双击收起气泡并启动）。
     clearTimeout(clickTimer);
+    const modeAtRelease = bubbleMode;
+    const openAtRelease = bubble.classList.contains('open');
     clickTimer = setTimeout(() => {
       clickTimer = null;
-      if (bubble.classList.contains('open') && bubbleMode !== 'usage-rate') hideBubble(); else {
+      // 等待双击时若已自动收起或换成通知，不把旧单击作用在新气泡上。
+      if (modeAtRelease !== bubbleMode || openAtRelease !== bubble.classList.contains('open')) return;
+      if (openAtRelease && modeAtRelease !== 'usage-rate') hideBubble(); else {
         showBubble();
         clearTimeout(refreshClickTimer);
         refreshClickTimer = setTimeout(() => { refreshClickTimer = null; window.pet.send('refresh'); }, 600);
