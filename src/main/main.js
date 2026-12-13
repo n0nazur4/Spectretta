@@ -4953,8 +4953,8 @@ app.whenReady().then(() => {
     charCache = null; launchCache = null;
     // 自动导入必须在探测之后（要拿工具预设的安装结果）、在老配置补预设之前（避免同一条加两遍）。
     // 上次在探测结束前退出时，只续跑导入，不再打开设置或重新启用组件。
-    if (firstRun) autoImportOnFirstRun(firstRun);
-    else if (!config.data.setupWizardDone) autoImportOnFirstRun(true);
+    const firstRun = !config.data.setupWizardDone;
+    autoImportOnFirstRun(firstRun);
     syncConfiguredUsage();
     if (config.data.agents) {
       // 老配置补新预设：
