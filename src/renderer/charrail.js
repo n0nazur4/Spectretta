@@ -163,20 +163,41 @@
   function modelLine(harnessLabel, harnessKindValue, modelLabel, sourceLabel, sourceKind) {
     const line = tipPart('div', 'tip-model', '');
     if (harnessLabel) {
-      line.append(document.createTextNode('Harness · ' + harnessLabel));
+      const host = tipPart('span', 'tip-harness', 'Harness · ' + harnessLabel);
       const badge = badgeNode(harnessKindValue === 'exclusive' ? 'official' : (harnessKindValue ? 'open' : null));
-      if (badge) line.append(badge);
+      if (badge) host.append(badge);
+      line.append(host);
     }
     if (modelLabel && modelLabel !== '未知') {
-      line.append(document.createTextNode((line.textContent ? ' · ' : '') + '模型 ' + modelLabel));
+      line.append(tipPart('span', 'tip-model-name', '模型 ' + modelLabel));
     }
     if (sourceLabel) {
-      line.append(document.createTextNode((line.textContent ? ' · ' : '') + '额度源 '));
+      const source = tipPart('span', 'tip-source', '');
+      const generatedRelay = sourceKind === 'relay' && /^中转站余额\s+\S/.test(sourceLabel);
+      const kind = tipPart('span', 'tip-source-kind', generatedRelay ? '' : '额度源 ');
       const badge = badgeNode(sourceKind);
-      if (badge) line.append(badge);
-      line.append(document.createTextNode((badge ? ' ' : '') + sourceLabel));
+      if (badge) kind.append(badge);
+      // 自动生成的站名已带「中转站余额」，徽标表达了来源；保留域名和账户序号。
+      const account = generatedRelay ? sourceLabel.replace(/^中转站余额\s+/, '') : sourceLabel;
+      source.append(kind, tipPart('span', 'tip-account', (badge ? ' ' : '') + account));
+      line.append(source);
     }
     return line;
+  }
+
+  function appendQuota(line, item) {
+    const value = tipQuota(item);
+    if (value && (item.quotaSourceLabel || item.quotaSource || item.quota?.free)) {
+      const amounts = tipPart('span', 'tip-amounts', '');
+      const amount = tipPart('span', 'tip-quota', value);
+      amount.dataset.tone = quotaTone(item.quota);
+      amounts.append(amount);
+      const rate = item.quota.rateLabel || item.quota.rateStatus;
+      if (rate && ['ok', 'low'].includes(item.quota.state) && !item.quota.free) {
+        amounts.append(tipPart('span', 'tip-rate', rate));
+      }
+      line.append(amounts);
+    }
   }
 
   function tipQuota(entry) {
@@ -395,22 +416,19 @@
         const harnesses = Array.isArray(entry.harnesses) && entry.harnesses.length > 1 ? entry.harnesses : null;
         if (harnesses) {
           for (const item of harnesses) {
-            details.append(modelLine(item.harnessLabel || item.host, item.harnessKind,
+            const line = modelLine(item.harnessLabel || item.host, item.harnessKind,
               item.observedModelLabel, item.quotaSourceLabel || item.quotaSource,
-              item.quotaSourceKind));
+              item.quotaSourceKind);
+            appendQuota(line, item);
+            details.append(line);
           }
         } else {
           // T-078：标题里已经写了模型名时，「模型 X」这一段也是重复，只留额度源。
           const modelShown = String(entry.label || '').toLowerCase().includes(String(modelText).toLowerCase());
           const line = modelLine(harness, entry.harnessKind, modelShown ? '' : modelText + rawModel + (age ? ' · ' + age : ''),
             source, entry.quotaSourceKind);
+          appendQuota(line, entry);
           if (line.textContent) details.append(line);
-        }
-        const value = tipQuota(entry);
-        if (value && (source || entry.quota?.free)) {
-          const amount = tipPart('span', 'tip-quota', value);
-          amount.dataset.tone = quotaTone(entry.quota);
-          details.append(amount);
         }
         if (details.children.length) tipBox.append(details);
       }
@@ -606,13 +624,19 @@
     node.append(ring, chip, title, quota, qtext);
     node.parts = { ring, img, mono, badge, extra, free, chip, chipId, chipText, title, quota, fill, qtext };
     // 头像候选链：faces[0] 是分档首选，解码失败时逐个回退，最后才落到首字母。
-    node.face = { faces: [], index: 0, key: '' };
+    // null 是尚未初始化；空字符串则是「没有候选」，首帧也必须显示首字母。
+    node.face = { faces: [], index: 0, key: null };
 
     // 不再「先显示首字母、等 load 再换图」：节点一建出来 <img> 就可见，轮询复用时更不会闪。
     // load / error 仍然必须留着 —— 解码失败要退回下一候选，全部失败才落回首字母。
-    img.addEventListener('load', () => { img.hidden = false; delete node.dataset.mono; });
+    img.addEventListener('load', () => {
+      if (!node.face.faces.length) return;
+      img.hidden = false;
+      delete node.dataset.mono;
+    });
     img.addEventListener('error', () => {
       const face = node.face;
+      if (!face.faces.length) return;
       const next = face.faces[face.index + 1];
       if (next) { face.index += 1; img.src = next; return; }
       img.hidden = true;
@@ -671,11 +695,11 @@
       face.faces = faces;
       face.index = 0;
       if (faces.length) {
-        delete node.dataset.mono;
-        img.hidden = false;
+        // 正在显示兜底时等新候选真正加载成功再换，轮询不能把旧图/兜底提前清空。
         img.src = faces[0];
         warmFaces(faces);
       } else {
+        img.removeAttribute('src');
         img.hidden = true;
         node.dataset.mono = '1';
       }

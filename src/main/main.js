@@ -9,7 +9,7 @@ const providers = require('./providers');
 const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
 const { errorKind, windowUnavailable, quotaWindows, walletIdentity, quotaIntervalSec } = require('../shared/usage');
-const { quotaView, ratesByHost } = require('./quota-freshness');
+const { quotaView } = require('./quota-freshness');
 const portraitState = require('../shared/portrait-state');
 const portraitGate = require('../shared/portrait-gate');
 const harnessKind = require('../shared/harness-kind');
@@ -2281,7 +2281,7 @@ function hideCharRail(reason = '') {
  * focusedQuotaRoute 的 matched 源（例如 ZCode 实际用 Kimi K3 时是 Kimi API）。
  * 不改变其它宿主，也不写回 radar。
  */
-function charRailLiveInfo(host, projectRoot, snapshots = state.data.snapshots) {
+function charRailLiveInfo(host, projectRoot, snapshots = state.data.snapshots, routes = quotaRoutes) {
   if (!host) return null;
   const registry = harnessKind.harnessKind(host);
   const live = { host, harnessLabel: registry.label };
@@ -2294,7 +2294,7 @@ function charRailLiveInfo(host, projectRoot, snapshots = state.data.snapshots) {
       live.modelLabel = actual.label || foreground.label || '';
     } else if (foreground.label) live.modelLabel = foreground.label;
   }
-  const route = projectRoot ? detectQuotaRoutes(config.data, { home: homeDir(), projectRoot })[host] : quotaRoutes[host];
+  const route = routes[host];
   live.quotaMode = route?.mode;
   const provider = route && route.mode === 'matched' ? providerById(route.id) : null;
   if (!provider || provider.enabled === false) return live;
@@ -2375,8 +2375,22 @@ async function refreshCharRail(options = {}) {
     const sources = enabledProviders();
     const intervalSec = config.data.refresh.intervalSec;
     const view = quotaView(sources, state.data.snapshots, usageRate.rates(sources, intervalSec), intervalSec, now);
+    // 切到别的工具不会改变仍在执行的 Codex 的实际账户。只探测一次路由，
+    // 保留 provider 维度，不能先按 PM 雷达的默认 provider 把新账户的速率丢掉。
+    const liveHosts = new Set(currentHost ? [currentHost] : []);
+    if (runningRailHosts.includes('codex') || sessionTickets.some(item => item.host === 'codex')) liveHosts.add('codex');
+    const routes = root && liveHosts.size ? detectQuotaRoutes(config.data, { home: homeDir(), projectRoot: root }) : quotaRoutes;
+    // 普通执行也可以没有 PM 项目/宿主行。与额度路由共用同一会话目录和主会话选择口径，
+    // 只补值守条的事实，不把临时宿主写入雷达、通知或项目台账。
+    let railRadar = radar;
+    if (liveHosts.has('codex') && !radar.hosts?.some(host => host.host === 'codex')) {
+      const observed = harnessModel.read({ harness: 'codex', home: homeDir(), projectRoot: root, latestMain: !root,
+        dirs: { codexSessionsDir: path.join(codexHome(), 'sessions') } });
+      const codex = harnessModel.applyHosts([{ host: 'codex', label: 'Codex' }], observed ? [observed] : []);
+      railRadar = { ...radar, hosts: [...(radar.hosts || []), ...codex] };
+    }
     const model = charrail.buildRail({
-      radar, rates: ratesByHost(radar, view.usageRates), now, currentHost, activityByHost, runningHosts: runningRailHosts,
+      radar: railRadar, ratesByProvider: view.usageRates, now, currentHost, activityByHost, runningHosts: runningRailHosts,
       sessionTickets,
       knownCharacters: rosterCharacters(),
       // 悬停卡需要区分「已锁定」与「跟随最近输入」，不能只显示项目名。
@@ -2386,8 +2400,7 @@ async function refreshCharRail(options = {}) {
       // providerId → TYPE_META.family；buildRail 把它写成 quotaSourceKind（官方/API/中转）。
       sourceKinds: Object.fromEntries(sources.map((provider) => [provider.id,
         (providers.TYPE_META[provider.type] || {}).family || null])),
-      // 当前宿主用实时 matched 源和快照，覆盖 PM radar 的配置默认；其它宿主不受影响。
-      live: charRailLiveInfo(currentHost, root, view.snapshots),
+      liveByHost: Object.fromEntries([...liveHosts].map(host => [host, charRailLiveInfo(host, root, view.snapshots, routes)])),
     });
     // 角色立绘路径由主进程统一给出（含 asar 包内路径与用户自定义图），渲染层不再维护易漏的白名单。
     model.characterImages = characterImages();

@@ -169,7 +169,7 @@ function railMatches(el, selector) {
   return false;
 }
 
-function railHarness() {
+function railHarness({ dpr = 1, tiers = null } = {}) {
   const sent = { resize: [], ignore: [], overlay: [], open: [], preview: [], focus: [], summon: 0, leave: 0 };
   const handlers = {};
   const ids = {};
@@ -215,8 +215,8 @@ function railHarness() {
     window: {
       charRail: api,
       pet: { assetsDir: 'D:/app/assets' },
-      devicePixelRatio: 1,
-      PortraitTier: null,
+      devicePixelRatio: dpr,
+      PortraitTier: tiers,
     },
     document: doc,
     console,
@@ -304,6 +304,154 @@ const payload = (entries, over = {}) => ({
 const countOf = (text, needle) => text.split(needle).length - 1;
 // vm 沙箱里的对象原型来自另一个 realm，deepStrictEqual 会因原型不同而失败：先摊平成本 realm 的普通对象。
 const plain = (value) => ({ ...value });
+
+// 普通 Codex，无 PM 工单。通过真实的模型观察、matched 路由、快照和速率入口构造悬停卡。
+function codexRail({ cold = false, snapshot = {}, rate, providerId = 'second', foregroundHost = 'codex', noRadar = false } = {}) {
+  const harness = require('../src/main/harness-model');
+  const { createUsageRateTracker } = require('../src/main/usage-rate');
+  const { quotaView, ratesByHost } = require('../src/main/quota-freshness');
+  const now = Date.now();
+  const observation = harness.info('codex', { model: 'ccs-example/gpt-6.3-astra', at: now });
+  const radar = { hosts: noRadar ? [] : harness.applyHosts([{ host: 'codex', label: 'Codex', character: 'codex',
+    provider: 'first', amountLabel: '¥999', state: 'ok' }], [observation]) };
+  const providers = ['first', 'second'].map((id, i) => ({ id, type: 'custom', enabled: true,
+    name: '中转站余额 example.test（' + (i + 1) + '）', baseUrl: 'https://example.test', adapter: 'ccswitch-usage' }));
+  const tracker = createUsageRateTracker();
+  const snapshots = {};
+  for (const provider of providers) {
+    const { id } = provider;
+    const current = { ok: true, currency: 'CNY', balance: id === 'first' ? 99 : 12.5, at: now, accountKey: id };
+    if (!cold || id === 'first') tracker.sample(provider,
+      { ...current, balance: current.balance + (id === 'first' ? 1 : 0.125), at: now - 60000 }, 60, now - 60000);
+    tracker.sample(provider, current, 60, now);
+    snapshots[id] = id === 'first' ? current : { ...current, ...snapshot };
+  }
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const live = main.slice(main.indexOf('function charRailLiveInfo('), main.indexOf('async function refreshCharRail('));
+  const start = main.indexOf('const sources = enabledProviders();', main.indexOf('async function refreshCharRail('));
+  const build = main.slice(start, main.indexOf('model.characterImages = characterImages();', start));
+  const quotaRoutes = { codex: providerId ? { mode: 'matched', id: providerId } : { mode: 'unmatched' } };
+  return vm.runInNewContext(live + build + '\nmodel', {
+    now, radar, currentHost: foregroundHost, runningRailHosts: ['codex'], activityByHost: {}, sessionTickets: [],
+    root: noRadar ? '' : 'D:/fixture', lockRoot: '', rosterCharacters: () => [], foreground: { tool: foregroundHost },
+    path, homeDir: () => 'D:/fixture', codexHome: () => 'D:/fixture/.codex',
+    harnessModel: { applyHosts: harness.applyHosts, read: opts => opts.latestMain ? observation : null },
+    detectQuotaRoutes: () => quotaRoutes,
+    enabledProviders: () => providers, state: { data: { snapshots } }, config: { data: { refresh: { intervalSec: 60 } } },
+    quotaRoutes,
+    providers: { TYPE_META: { custom: { family: 'relay' } } }, providerById: id => providers.find(p => p.id === id),
+    harnessKind: require('../src/shared/harness-kind'), charrail: require('../src/main/charrail'), quotaView, ratesByHost,
+    usageRate: { rates: () => ({ ...tracker.rates(providers, 60, now), ...(rate ? { second: rate } : {}) }) },
+  });
+}
+
+test('T-306 中转前缀保留作原始路由 ID；模型和角色识别只看真正的模型段', () => {
+  const entry = codexRail().relevant[0];
+  assert.equal(entry.observedModel, 'ccs-example/gpt-6.3-astra');
+  assert.equal(entry.character, 'codex');
+  assert.equal(entry.observedModelLabel, 'GPT-6.3 Astra');
+  const { info } = require('../src/main/harness-model');
+  assert.equal(info('codex', { model: 'ccs-claude/gpt-6.3-astra' }).character, 'codex');
+  assert.equal(info('codex', { model: 'ccs-openai/unmapped' }).character, '');
+});
+
+test('T-306 首帧无候选也有兜底，分档失败回退，旧事件不再清空头像', () => {
+  const h = railHarness({ dpr: 2, tiers: require('../src/shared/portrait-tier') });
+  const push = character => h.push(payload([fullEntry({ character })]));
+  push('');
+  const host = h.hosts()[0];
+  assert.equal(host.dataset.mono, '1');
+  assert.equal(host.parts.mono.textContent, 'Z');
+  push('codex');
+  assert.equal(host.dataset.mono, '1', '新图加载时仍有原兜底');
+  const img = host.parts.img;
+  assert.match(img.src, /codex@128\.webp$/);
+  img.emit('error');
+  assert.match(img.src, /codex\.png$/);
+  img.emit('load');
+  assert.equal(host.dataset.mono, undefined);
+  push('codex');
+  assert.strictEqual(host.parts.img, img);
+  assert.match(img.src, /codex\.png$/, '同源刷新不重试坏档');
+  push('');
+  img.emit('load');
+  assert.equal(host.dataset.mono, '1');
+  assert.equal(host.parts.img.hidden, true);
+});
+
+test('T-306 紧凑卡展示真实 matched 账户、人民币余额与每小时消费，冷启动、切源可原地刷新', () => {
+  const h = railHarness({ dpr: 2, tiers: require('../src/shared/portrait-tier') });
+  const push = options => h.push({ ...codexRail(options), mode: 'summon' });
+  push({ cold: true });
+  h.hover('codex');
+  assert.match(h.tipText(), /速率采样中/);
+  assert.doesNotMatch(h.tipText(), /\/h|999/);
+  push({});
+  const host = h.hosts()[0];
+  assert.equal(host.parts.img.src, 'file:///D:/app/assets/characters/tiers/codex@128.webp');
+  assert.match(h.tipText(), /GPT-6\.3 Astra/);
+  assert.match(h.tipText(), /example\.test（2）/);
+  assert.doesNotMatch(h.tipText(), /ccs|中转站余额|999/i);
+  assert.equal(h.tip().querySelector('.tip-quota').textContent, '¥12.50');
+  assert.equal(h.tip().querySelector('.tip-rate').textContent, '↓¥7.50/h');
+  push({ providerId: 'first' });
+  assert.strictEqual(h.hosts()[0], host);
+  assert.match(h.tipText(), /example\.test（1）/);
+  assert.match(h.tipText(), /↓¥60\.00\/h/);
+  assert.doesNotMatch(h.tipText(), /（2）|7\.50|12\.50/);
+  push({ providerId: '' });
+  assert.doesNotMatch(h.tipText(), /¥|\/h|速率采样中|example\.test/);
+});
+
+test('T-306 非前台的执行中 Codex 也按 matched 账户取值，掉线、过期或单位错误不混用速率', () => {
+  const entry = options => codexRail(options).entries[0];
+  const background = entry({ foregroundHost: 'cursor' });
+  assert.equal(background.quotaSource, 'second');
+  assert.equal(background.quota.ratePerHour, 7.5);
+  for (const snapshot of [{ stale: true }, { ok: false }, { error: 'timeout' }, { at: 1 }]) {
+    const q = entry({ snapshot }).quota;
+    assert.equal(q.amountLabel, '');
+    assert.equal(q.rateLabel, '');
+  }
+  for (const rate of [{ kind: 'money', currency: 'USD' }, { kind: 'window' },
+    { kind: 'money', currency: 'CNY', expiresAt: 1 }]) {
+    assert.equal(entry({ rate: { perHour: 9, ...rate } }).quota.ratePerHour, null);
+  }
+});
+
+test('T-306 同角色多宿主的窗口速率和余额按各自来源显示，不套用主头像额度', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const radar = { hosts: [
+    { host: 'codex', label: 'Codex', character: 'codex', provider: 'plan', state: 'ok', headroom: 0.82 },
+    { host: 'cursor', label: 'Cursor', character: 'codex', provider: 'relay', state: 'ok', amountLabel: '¥32.00' },
+  ] };
+  const model = buildRail({ radar, runningHosts: ['codex', 'cursor'],
+    ratesByProvider: { plan: { kind: 'window', perHour: 2.1 }, relay: { kind: 'money', currency: 'CNY', perHour: 3 } } });
+  const h = railHarness();
+  h.push({ ...model, mode: 'summon' });
+  h.hover('codex');
+  const lines = h.tip().querySelectorAll('.tip-model');
+  assert.equal(lines.length, 2);
+  assert.match(lines[0].textContent, /Codex.*plan.*余量 82%.*↓2\.1%\/h/);
+  assert.match(lines[1].textContent, /Cursor.*relay.*¥32\.00.*↓¥3\.00\/h/);
+  assert.equal(countOf(h.tipText(), '82%'), 1);
+});
+
+test('T-306 没有 PM 项目时仍可显示最近主会话模型，不能拿宿主名称当模型', () => {
+  const entry = codexRail({ noRadar: true }).entries[0];
+  assert.equal(entry.observedModelLabel, 'GPT-6.3 Astra');
+  assert.equal(entry.observedModel, 'ccs-example/gpt-6.3-astra');
+  assert.equal(entry.character, 'codex');
+  assert.equal(entry.quota.rateLabel, '↓¥7.50/h');
+});
+
+test('T-306 没有实时快照且雷达的 provider 与 quotaSource 不一致时，不拼接另一家的速率', () => {
+  const { buildRail } = require('../src/main/charrail');
+  const radar = { hosts: [{ host: 'codex', provider: 'first', quotaSource: 'second', state: 'ok', amountLabel: '¥19' }] };
+  const entry = buildRail({ radar, runningHosts: ['codex'],
+    ratesByProvider: { second: { kind: 'money', currency: 'CNY', perHour: 5 } } }).entries[0];
+  assert.equal(entry.quota.rateLabel, '');
+});
 
 test('值守只保留有执行证据的工具，工单停止后立即移除', () => {
   const { buildRail } = require('../src/main/charrail');

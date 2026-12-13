@@ -54,6 +54,13 @@
   .tip[data-status="blocked"] .tip-status::before { background: var(--color-danger); }
   .tip-head + .tip-meta { margin-top: 3px; }
   .tip-meta, .tip-model { color: var(--panel-ink-soft); font-size: var(--font-size-2xs); line-height: 13px; }
+  .tip-model, .tip-source, .tip-amounts {
+    display: flex; align-items: baseline; flex-wrap: wrap; min-width: 0; max-width: 100%; gap: 2px 6px;
+  }
+  .tip-model { flex: 1 0 100%; }
+  .tip-source { column-gap: 3px; }
+  .tip-model-name, .tip-account, .tip-harness { min-width: 0; overflow-wrap: anywhere; }
+  .tip-source-kind, .tip-quota, .tip-rate { white-space: nowrap; }
   /* T-058：宿主/额度源徽标。静态小圆角 chip，不跑动画；颜色全部来自令牌。 */
   .src-badge {
     display: inline-block; margin: 0 1px; padding: 0 4px; border-radius: var(--radius-pill);
