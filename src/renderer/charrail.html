@@ -77,6 +77,9 @@
      所以各自只往「不可点的邻居」那一侧外扩，互不抢命中区。
      没有工单 / 没有项目时这两行不带 .clickable：纯文本、无 hover、无 cursor:pointer。 */
   .tip-work, .tip-where { position: relative; }
+  .tip-where { display: flex; flex-wrap: wrap; column-gap: 6px; align-items: baseline; }
+  .tip-location { min-width: 0; overflow-wrap: anywhere; }
+  .tip-activity { white-space: nowrap; }
   .tip-work.clickable, .tip-where.clickable { cursor: pointer; }
   .tip-where.clickable::after { content: ''; position: absolute; inset: -11px -2px 0 -2px; }
   .tip-work.clickable::after { content: ''; position: absolute; inset: 0 -2px -10px -2px; }
@@ -170,12 +173,6 @@
   }
   .host[data-mono="1"] .face { display: none; }
   .host[data-mono="1"] .mono { display: flex; }
-  .host[data-subagent="true"] .ring::after {
-    content: "↳"; position: absolute; bottom: -1px; left: -4px;
-    width: 15px; line-height: 15px; font-size: var(--font-size-xs); font-weight: 700;
-    border-radius: var(--radius-pill); color: var(--panel-accent-ink); background: var(--panel-tint);
-    pointer-events: none;
-  }
   /* 四态：在做 / 等你确认 / 卡住 / 空闲。用静态边框色 + 轻微光晕表达，
      不再跑 infinite 动画：值守条常驻置顶窗，持续出帧会白占 GPU。 */
   .host[data-state="working"] .ring { border-color: var(--color-ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ok) 16%, transparent); }
@@ -255,7 +252,7 @@
     border-bottom-right-radius: 2px; transform: translateX(-50%) rotate(45deg);
     pointer-events: none;
   }
-  .list .who { font-size: var(--font-size-2xs); color: var(--panel-ink-soft); }
+  .list .who { font-size: var(--font-size-2xs); color: var(--panel-ink-soft); overflow-wrap: anywhere; }
   /* 项目来源小胶囊：只在悬停卡里出现，不占值守条常驻空间；静态、无动画。 */
   .project-mode {
     display: inline-block; padding: 0 5px; border: 1px solid var(--panel-line);

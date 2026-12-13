@@ -315,8 +315,11 @@
 
   // T-078：位置与时间合成一行；「多久没动」只在这里出现一次（改动前「上次活动」与「最近活动」
   // 各渲染一遍同一个 recentActivityLabel）。有项目时这一行可点进项目面板。
-  function whereRow(entry, text) {
-    const row = tipPart('div', 'tip-meta tip-where', text);
+  function whereRow(entry, location, activity) {
+    const row = tipPart('div', 'tip-meta tip-where', '');
+    if (location) row.append(tipPart('span', 'tip-location', location));
+    // 位置可换行，时间短语在窄卡片上整体移到下一行，不把「前」单独留下。
+    if (activity) row.append(tipPart('span', 'tip-activity', '最近活动 ' + activity));
     const project = String(entry.project || '');
     if (!project) return row;
     return makeClickable(row, '打开项目 ' + project, {
@@ -376,8 +379,8 @@
         const sessionText = workTicket && isBoundTicketId(workTicket.id) && session === workTicket.id
           ? ''
           : session;
-        const where = [entry.project, sessionText, activity ? '最近活动 ' + activity : ''].filter(Boolean).join(' · ');
-        if (where) tipBox.append(whereRow(entry, where));
+        const where = [entry.project, sessionText].filter(Boolean).join(' · ');
+        if (where || activity) tipBox.append(whereRow(entry, where, activity));
         if (workTicket) tipBox.append(workRow(entry));
         if (entry.reason && entry.reason !== (workTicket && workTicket.title)) {
           tipBox.append(tipPart('div', 'tip-reason', entry.reason));

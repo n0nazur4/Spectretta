@@ -674,6 +674,37 @@ test('T-258 无票管理会话：蓝行/aria 均为「打开管理会话」，�
   });
 });
 
+test('T-305 子会话头像不叠加无说明的分支箭头', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../src/renderer/charrail.html'), 'utf8');
+  assert.doesNotMatch(html, /content:\s*["']↳["']/);
+});
+
+test('T-305 短项目或长昵称均单独排放完整的最近活动短语，仍可点击项目和子会话', () => {
+  const h = railHarness();
+  const sessionId = '01a2557b-1128-7171-8e70-22654a27f0f3';
+  for (const [project, sessionLabel] of [['Alpha', 'Cicero'], ['LongProject'.repeat(7), 'Worker'.repeat(6)]]) {
+    const ticket = { id: sessionLabel, source: 'codex', subagent: true, host: 'codex', sessionLabel, sessionId, project };
+    h.push(payload([fullEntry({
+      host: 'codex', label: 'Codex', stateLabel: '执行中', project, sessionLabel, sessionId,
+      chip: ticket, tickets: [ticket], recentActivityLabel: '1 分钟前',
+    })]));
+    const tip = h.hover('codex');
+    const where = tip.querySelector('.tip-where');
+    assert.equal(where.querySelector('.tip-activity')?.textContent, '最近活动 1 分钟前');
+    assert.equal(where.querySelector('.tip-location')?.textContent, project + ' · ' + sessionLabel);
+    assert.equal(tip.querySelector('.tip-status').textContent, '执行中');
+    where.emit('click');
+    assert.equal(h.sent.open.at(-1).project, project);
+    tip.querySelector('.tip-work').emit('click');
+    assert.equal(h.sent.open.at(-1).sessionId, sessionId);
+  }
+  const html = fs.readFileSync(path.join(__dirname, '../src/renderer/charrail.html'), 'utf8');
+  assert.match(html, /\.tip-activity\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(html, /\.tip-where\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(html, /\.tip-location\s*\{[^}]*overflow-wrap:\s*anywhere/);
+  assert.match(html, /\.list \.who\s*\{[^}]*overflow-wrap:\s*anywhere/);
+});
+
 test('T-305 无票子 Agent 同名不合并，保留会话标题、子身份和对应点击目标', () => {
   const { buildRail } = require('../src/main/charrail');
   // 与 codex-sessions.ticketItems 一致：无票时 id 是人话标题，title 去重后为空，
