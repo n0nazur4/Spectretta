@@ -8787,38 +8787,21 @@ test('T-113 main 侧顺序：先部署内置 PM 再接 cliPath，firstRun 才启
   assert.match(source.slice(Math.max(0, pmEnableAt - 300), pmEnableAt + 80), /firstRun && projectStatus\.pmCliAvailable\(\)/, 'components.pm 启用受 firstRun 与 pmCliAvailable 门控');
 });
 
-test('T-113 构建侧：writePmCliPayload 复制 payload 并写 pm-cli.json，源缺关键文件时失败', (t) => {
+test('T-113 构建侧：writePmCliPayload 从固定发行包部署两个 CLI 入口并记录版本', t => {
   const { writePmCliPayload } = require('./build-components');
-  const source = fs.mkdtempSync(path.join(os.tmpdir(), 'toolperch-pmsrc-'));
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'toolperch-pmws-'));
-  const previous = process.env.TEAM_PM_SRC;
-  t.after(() => {
-    fs.rmSync(source, { recursive: true, force: true });
-    fs.rmSync(workspace, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.TEAM_PM_SRC;
-    else process.env.TEAM_PM_SRC = previous;
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-pmws-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const version = writePmCliPayload(path.join(__dirname, '..'), workspace, '9.9.9');
+  const target = path.join(workspace, 'pm-cli');
+  for (const name of ['bin/team.mjs', 'bin/schlenk.mjs', 'src/board.mjs', 'skill/scripts/team.mjs', 'skill/pm-rules.json']) {
+    assert.ok(fs.statSync(path.join(target, name)).size > 0, name);
+  }
+  const meta = JSON.parse(fs.readFileSync(path.join(target, 'pm-cli.json'), 'utf8'));
+  assert.equal(version, '0.5.1');
+  assert.deepEqual(meta, {
+    schema: 1, appVersion: '9.9.9', source: 'schlenk', version, full: true,
+    sha256: 'cf49532070fd1f1194cc383bf374c6ebc5ca84a34fb0ff581df491771a7589d6'
   });
-  process.env.TEAM_PM_SRC = source;
-  for (const dir of ['bin', 'skill/scripts', 'src', 'adapters', 'templates']) fs.mkdirSync(path.join(source, dir), { recursive: true });
-  fs.writeFileSync(path.join(source, 'bin', 'team.mjs'), 'bin team');
-  fs.writeFileSync(path.join(source, 'bin', 'schlenk.mjs'), 'bin schlenk');
-  fs.writeFileSync(path.join(source, 'skill', 'pm-rules.json'), '{}');
-  fs.writeFileSync(path.join(source, 'skill', 'scripts', 'team.mjs'), 'skill team');
-  fs.writeFileSync(path.join(source, 'src', 'board.mjs'), 'src board');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.4.0' }));
-  const version = writePmCliPayload(source, workspace, '9.9.9');
-  assert.equal(version, '0.4.0', '返回 package.json 版本');
-  assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'bin', 'team.mjs'), 'utf8'), 'bin team');
-  assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'skill', 'scripts', 'team.mjs'), 'utf8'), 'skill team');
-  const meta = JSON.parse(fs.readFileSync(path.join(workspace, 'pm-cli', 'pm-cli.json'), 'utf8'));
-  assert.deepEqual(meta, { schema: 1, appVersion: '9.9.9', source: 'schlenk', version: '0.4.0' });
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.5.1' }));
-  assert.equal(writePmCliPayload(source, workspace, '9.9.9'), '0.5.1', 'T-252 接受 Schlenk 0.5.x');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.3.1' }));
-  assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /Expected Schlenk 0\.4\.x or 0\.5\.x/, '拒绝过旧 Schlenk');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.4.0' }));
-  fs.rmSync(path.join(source, 'src', 'board.mjs'));
-  assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /missing src\/board\.mjs/, '源缺关键文件时构建失败');
 });
 
 test('T-246 内置 PM：source=schlenk 时部署 bin/schlenk.mjs 并校验关键文件', (t) => {
@@ -8844,8 +8827,8 @@ test('T-246 内置 PM：source=schlenk 时部署 bin/schlenk.mjs 并校验关键
   assert.equal(fs.readFileSync(result.cli, 'utf8'), 'schlenk launcher\n');
 });
 
-test('T-246 pmSourceDir：无 TEAM_PM_SRC 时可落到 Active/schlenk 候选', (t) => {
-  const { pmSourceDir } = require('./build-components');
+test('T-308 构建侧：缺官方归档时拒绝使用旁边的 Schlenk 工作树', (t) => {
+  const { writePmCliPayload } = require('./build-components');
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-pm-source-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const root = path.join(fixture, '.flasks', 'Spectretta', 'worker');
@@ -8853,16 +8836,7 @@ test('T-246 pmSourceDir：无 TEAM_PM_SRC 时可落到 Active/schlenk 候选', (
   fs.mkdirSync(root, { recursive: true });
   fs.mkdirSync(path.join(source, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(source, 'bin', 'schlenk.mjs'), '// fixture\n');
-  const previous = process.env.TEAM_PM_SRC;
-  try {
-    delete process.env.TEAM_PM_SRC;
-    const resolved = pmSourceDir(root);
-    assert.equal(resolved, source);
-    assert.ok(fs.existsSync(path.join(resolved, 'bin', 'schlenk.mjs')), '能解析到带 schlenk.mjs 的源');
-  } finally {
-    if (previous === undefined) delete process.env.TEAM_PM_SRC;
-    else process.env.TEAM_PM_SRC = previous;
-  }
+  assert.throws(() => writePmCliPayload(root, fixture, '1.2.3'), /ENOENT.*schlenk-0\.5\.1\.tgz/);
 });
 
 test('T-246 控制面文档指向 Schlenk 而非旧 project-team-pm 路径', () => {
