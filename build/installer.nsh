@@ -95,6 +95,25 @@ FunctionEnd
   StrCpy $SpectrettaLegacyCommand ""
   !insertmacro runShortcutHelper Migrate
   SetOutPath "$INSTDIR"
+  DetailPrint "正在检查 Schlenk 更新…"
+  ReadEnvStr $R3 ELECTRON_RUN_AS_NODE
+  System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", w "1") i.r14'
+  ${If} $R4 != 0
+    nsExec::ExecToStack /TIMEOUT=40000 '"$appExe" "$INSTDIR\resources\schlenk-install.cjs"'
+    Pop $R0
+    Pop $R1
+    ${If} $R3 == ""
+      System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", p 0)'
+    ${Else}
+      System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", w r13)'
+    ${EndIf}
+    ${If} $R0 == 0
+      DetailPrint "$R1"
+    ${Else}
+      DetailPrint "无法检查 Schlenk 更新，保留内置版本。"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
   ${If} $SpectrettaLegacyUninstaller != ""
     Delete "$SpectrettaLegacyUninstaller"
     Delete "$INSTDIR\AI桌宠.exe"
