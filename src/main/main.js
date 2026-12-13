@@ -4,6 +4,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
+const { pathToFileURL } = require('node:url');
+const { dotSetup } = require('./dot-setup');
 const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = require('./config');
 const providers = require('./providers');
 const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
@@ -4444,6 +4446,17 @@ ipcMain.on('settings:close-confirm', (e) => {
 ipcMain.on('open-agent-map', () => openAgentMap());
 // 在线更新只对设置窗口开放：状态、检查、下载、重启安装。状态变化由 updater 订阅推给设置页。
 const fromSettingsWindow = (e) => !!settingsWin && !settingsWin.isDestroyed() && e.sender === settingsWin.webContents;
+function settingsDot(e, enable) {
+  const page = pathToFileURL(path.join(ROOT, 'src', 'renderer', 'settings.html')).href;
+  if (!fromSettingsWindow(e) || !e.senderFrame || e.senderFrame !== e.sender.mainFrame ||
+      e.senderFrame.url.split(/[?#]/)[0] !== page) throw new Error('仅设置窗口可管理 Dot');
+  return dotSetup({
+    bundle: path.join(app.isPackaged ? process.resourcesPath : path.join(ROOT, 'vendor'), 'pm-dot'),
+    activeCli: projectStatus.cliPath(), globalCli: projectStatus.globalSchlenkCli(), home: homeDir(),
+  }, enable);
+}
+ipcMain.handle('dot:status', e => settingsDot(e, false));
+ipcMain.handle('dot:enable', e => settingsDot(e, true));
 ipcMain.handle('update:state', (e) => {
   if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可查看更新');
   return updaterController().state();
