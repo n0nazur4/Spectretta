@@ -275,7 +275,80 @@
     showStep(0);
   }
 
-  const api = { usable, fieldsFor, shouldOpen, mount };
+  // The inline guide shares the import route. Opening it only reads status.
+  function dotGuide($, invoke) {
+    const labels = {
+      missing: '增强版 Schlenk 不可用', disabled: '尚未启用', unpaired: '等待配对',
+      offline: '接单端离线', ready: '已连接，可以接单', busy: '正在执行任务', error: '检测失败',
+    };
+    const enable = $('#dot-enable');
+    const refresh = $('#dot-refresh');
+    const skip = $('#dot-skip');
+    const status = $('#dot-status');
+    const message = $('#dot-message');
+    const copy = $('#dot-copy');
+    const feedback = $('#dot-copy-result');
+    let command = '';
+    let busy = false;
+
+    async function update(install) {
+      if (busy || (install && enable.hidden)) return;
+      busy = refresh.disabled = enable.disabled = true;
+      command = feedback.textContent = '';
+      copy.hidden = true;
+      skip.disabled = install;
+      status.textContent = install ? '正在启用 Dot…' : '正在检测 Dot…';
+      message.textContent = '';
+      $('#dot-pair').hidden = true;
+      try {
+        const result = install ? await invoke('dot:enable') : await invoke('dot:status');
+        if (!result || !Object.hasOwn(labels, result.state)) throw new Error();
+        const { state, schlenkVersion, enhanced, enabled } = result;
+        $('#dot-version').textContent = schlenkVersion ? 'Schlenk ' + schlenkVersion : '';
+        status.textContent = labels[state];
+        message.textContent = ['missing', 'error'].includes(state) ? result.message || '' : '';
+        enable.hidden = $('#dot-consent').hidden = !(enhanced && !enabled && state === 'disabled');
+        $('#dot-pair').hidden = state !== 'unpaired' && state !== 'offline';
+        if (!$('#dot-pair').hidden) {
+          $('#dot-pair code').textContent = state === 'offline'
+            ? '$dot 帮我连接已配对的本机接单端' : '$dot 帮我配对并连接本机接单端';
+        }
+        skip.textContent = enabled ? '查看本机配置' : '暂时跳过';
+        if (enabled && typeof result.cli === 'string' && result.cli.trim()) {
+          command = result.cli;
+          copy.hidden = false;
+        }
+      } catch {
+        status.textContent = install ? '启用未完成' : '无法读取 Dot 状态';
+        message.textContent = '请刷新状态后重试。也可以稍后从「快速设置」继续。';
+        enable.hidden = $('#dot-consent').hidden = true;
+      } finally {
+        busy = refresh.disabled = enable.disabled = skip.disabled = false;
+      }
+    }
+    copy.onclick = async () => {
+      const text = command;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        if (text === command) feedback.textContent = '已复制。请粘贴到 PowerShell 中使用。';
+      } catch {
+        if (text === command) feedback.textContent = '请手动复制以下命令：' + text;
+      }
+    };
+    skip.onclick = () => {
+      $('.dot-guide').hidden = true;
+      $('#import-title').focus();
+    };
+    enable.onclick = () => update(true);
+    refresh.onclick = () => update(false);
+    return () => {
+      $('.dot-guide').hidden = false;
+      return update(false);
+    };
+  }
+
+  const api = { usable, fieldsFor, shouldOpen, mount, dotGuide };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.PetOnboarding = api;
 })(typeof globalThis === 'object' ? globalThis : this);
