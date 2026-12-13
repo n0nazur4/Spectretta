@@ -132,6 +132,8 @@ jobs:
           $exe = Join-Path $install 'Spectretta.exe'
           node -e "require('./scripts/schlenk-package').verifyPmCliPayload(process.cwd(), process.argv[1], process.argv[2])" (Join-Path $install 'resources/pm-cli') $manifest.version
           if ($LASTEXITCODE -ne 0) { throw 'Installed Schlenk files differ from the official archive.' }
+          node -e "require('./scripts/dot-package').verifyDotPayload(process.argv[1])" (Join-Path $install 'resources/pm-dot')
+          if ($LASTEXITCODE -ne 0) { throw 'Installed Dot files differ from the pinned manifest.' }
           if (!(Test-Path -LiteralPath (Join-Path $install 'resources/component-catalog.json'))) { throw 'Missing bundled trusted catalog.' }
           node scripts/test-release.js --packed-smoke $exe $profile fresh
           if ($LASTEXITCODE -ne 0) { throw 'Packed fresh profile smoke failed.' }
@@ -215,6 +217,8 @@ jobs:
           }
           if ((Get-Content -LiteralPath $sentinel) -ne 'preserve me') { throw 'Upgrade rewrote user data.' }
           $smokeProfile = Join-Path $env:RUNNER_TEMP 'toolperch-upgrade-smoke-profile'
+          node -e "require('./scripts/dot-package').verifyDotPayload(process.argv[1])" (Join-Path $upgrade 'resources/pm-dot')
+          if ($LASTEXITCODE -ne 0) { throw 'Upgraded Dot files differ from the pinned manifest.' }
           node scripts/test-release.js --packed-smoke (Join-Path $upgrade 'Spectretta.exe') $smokeProfile upgrade
           if ($LASTEXITCODE -ne 0) { throw 'Packed upgrade profile smoke failed.' }
       - uses: actions/upload-artifact@v4

@@ -12,6 +12,7 @@ const SHARED_FILES = new Set(['src/renderer/tokens.css', 'src/renderer/tooltip.c
 // 发布时把平台原生模块放进 resources/koffi/<triplet>，koffi 自己会从 resourcesPath 找到它。
 const KOFFI_NATIVE = Object.freeze({ from: path.join('node_modules', '@koromix', 'koffi-win32-x64', 'win32_x64'), to: path.join('koffi', 'win32_x64') });
 const { writePmCliPayload, verifyPmCliPayload } = require('./schlenk-package');
+const { writeDotPayload, verifyDotPayload } = require('./dot-package');
 
 function sha256(file) {
   const hash = createHash('sha256');
@@ -73,6 +74,7 @@ function installerConfig(pkg, catalog, catalogFile, workspace) {
       extraResources.push({ from: path.join(workspace, id, 'payload'), to: path.join('component-payloads', id) });
     }
     extraResources.push({ from: path.join(workspace, 'pm-cli'), to: 'pm-cli' });
+    extraResources.push({ from: path.join(workspace, 'pm-dot'), to: 'pm-dot' });
     extraResources.push({ from: 'scripts/schlenk-install.cjs', to: 'schlenk-install.cjs' });
   }
   return {
@@ -202,6 +204,7 @@ function verifyBase(output, catalog, { directoryOnly = false } = {}) {
   }
   const pmCli = path.join(resources, 'pm-cli');
   const pmVersion = verifyPmCliPayload(path.join(__dirname, '..'), pmCli, catalog.appVersion);
+  verifyDotPayload(path.join(resources, 'pm-dot'));
   if (!fs.readFileSync(path.join(resources, 'schlenk-install.cjs'))
     .equals(fs.readFileSync(path.join(__dirname, 'schlenk-install.cjs')))) {
     throw new Error('Packaged Schlenk installer differs from source');
@@ -337,6 +340,7 @@ function stageRelease(root, pkg, componentFiles, { directoryOnly = false } = {})
     // 内置扩展的 payload 必须在 electron-builder 打包前就位，extraResources 才能把它们带进基础包。
     for (const id of COMPONENT_IDS) writeComponentPayload(root, workspace, catalog, id);
     writePmCliPayload(root, workspace, catalog.appVersion);
+    writeDotPayload(root, workspace);
     const config = installerConfig(pkg, catalog, catalogFile, workspace);
     stageLinkedApp(root, workspace, config);
     writeJson(configPath, config);

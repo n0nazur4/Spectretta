@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { dotSourceFiles } = require('./dot-package');
 const FILES = ['package.json', 'package-lock.json', '.npmrc', '.gitignore', 'start.cmd', 'README.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md',
   'scripts/start.ps1', 'scripts/pack.js', 'scripts/release-files.js', 'scripts/install-shortcuts.ps1',
   'scripts/test-behavior.js', 'scripts/test-data.js', 'scripts/test-release.js', 'scripts/test-geometry.js', 'scripts/test-skills.js', 'scripts/test-module-tree.js',
@@ -11,10 +12,11 @@ const FILES = ['package.json', 'package-lock.json', '.npmrc', '.gitignore', 'sta
   'build/installer.nsh', 'build/component-setup.ps1', 'scripts/installer-latest.js', 'scripts/build-editions.js',
   'scripts/schlenk-package.js', 'scripts/test-schlenk-package.js', 'scripts/test-schlenk-runtime.js',
   'scripts/schlenk-install.cjs', 'scripts/test-schlenk-install.cjs',
+  'scripts/dot-package.js', 'scripts/test-dot-package.js', 'scripts/test-dot-runtime.js', 'scripts/test-dot-guide.js',
   'vendor/schlenk/schlenk-0.5.1.tgz', 'vendor/schlenk/SHA256SUMS.txt',
   'scripts/build-components.js', 'docs/components.md', 'docs/agent-guide.json'];
 function filesForRelease(root) {
-  const files = [...FILES];
+  const files = [...FILES, ...dotSourceFiles(root)];
   function walk(relative) {
     for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
       const name = relative + '/' + entry.name;
