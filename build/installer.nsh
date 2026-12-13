@@ -27,6 +27,8 @@
 !macroend
 
 !ifndef BUILD_UNINSTALLER
+; Keep electron-builder's default Run checkbox and launch-as-user behavior.
+!define MUI_FINISHPAGE_TEXT "首次启动会自动导入本机账号和 AI 工具。$\r$\n$\r$\n如需用 Dot 接收 Schlenk 任务，请在「设置 → 快速设置」中启用并配对。"
 Var AipetDisableHandoff
 Var SpectrettaLegacyCommand
 Var SpectrettaLegacyKey

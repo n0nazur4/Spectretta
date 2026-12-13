@@ -259,3 +259,19 @@ body.wizard-open #nav{opacity:.45;pointer-events:none}
 .import-action .hint { margin: 0; font-size: var(--font-size-sm); }
 .import-action a { color: var(--text); }
 #import-accounts, #import-tools { margin-bottom: 8px; }
+#tab-import { overflow-wrap: anywhere; }
+#tab-import .page-heading, .dot-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+#tab-import .page-heading > *, .dot-heading > *, .dot-guide .toolbar { margin: 0; }
+.dot-heading { margin-bottom: 8px; }
+.dot-guide [role=status] { margin-bottom: 10px; }
+.dot-guide p:empty { display: none; }
+#dot-enable { background: var(--line); color: var(--color-surface); border-color: var(--line); }
+#dot-enable:hover { opacity: .86; }
+#dot-copy-result { margin: 8px 0 0; user-select: text; }
+#dot-pair code { user-select: all; }
+@media (max-width: 720px) {
+  .import-row, .import-action { flex-wrap: wrap; gap: 6px; }
+  .import-main { flex-basis: 100%; }
+  .import-action { max-width: 100%; }
+  #tab-import button { max-width: 100%; height: auto; min-height: calc(var(--space-4) * 2); white-space: normal; }
+}

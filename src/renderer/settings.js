@@ -174,7 +174,7 @@
     const mainEl = document.querySelector('main');
     if (mainEl) mainEl.scrollTop = 0;
     document.querySelectorAll('#nav a').forEach((a) => {
-      const on = a.dataset.tab === (tab === 'import' ? 'tools' : tab);
+      const on = a.dataset.tab === tab;
       a.classList.toggle('active', on);
       a.setAttribute('aria-selected', String(on));
     });
@@ -194,7 +194,11 @@
     if (tab === 'appearance') renderPreview();
     if (tab === 'components' && cfg) renderComponents();
     if (tab === 'takeover' && cfg) { loadSkills(); if (!environment) scanEnvironment(); }
-    if (tab === 'import' && cfg) { if (!importSummary) loadImportSummary(); if (!environment) scanEnvironment(); }
+    if (tab === 'import' && cfg) {
+      showDotGuide();
+      if (!importSummary) loadImportSummary();
+      if (!environment) scanEnvironment();
+    }
     // 「安装位置」的字段来自 environment.activityFields：进「AI 工具」时若还没扫过本机就先扫一次。
     if (tab === 'tools' && !environment && cfg) scanEnvironment();
     // 旧地址 #activity / #launch：展开对应折叠区并滚到位。
@@ -237,6 +241,7 @@
   async function scanEnvironment() {
     if (!cfg) return;
     const version = ++scanVersion;
+    environmentFailed = false;
     $('#environment-scan').disabled = true;
     $('#environment-status').textContent = '正在检查运行进程、安装入口、数据目录与读取能力…';
     try {
@@ -250,6 +255,8 @@
       $('#environment-status').textContent = `可启动 ${environment.tools.filter(t => t.launchAvailable).length} 个 · 已识别模型 ${environment.tools.filter(t => t.model?.ok && t.model.label && !t.model.auto).length} 个 · ${new Date(environment.at).toLocaleTimeString()}`;
     } catch (error) {
       if (version === scanVersion) {
+        environmentFailed = true;
+        renderImport();
         $('#environment-status').textContent = '检测失败：' + error.message;
         $('#takeover-capabilities').textContent = '检测失败，请到「工具」重新检测。';
       }
@@ -677,9 +684,12 @@
   };
   let importSummary = null;
   let importLoading = false;
+  let importChanged = false;
+  let environmentFailed = false;
   async function loadImportSummary(force) {
     if (importLoading) return;
     importLoading = true;
+    $('#import-rescan').disabled = true;
     try {
       // 默认走会话缓存；重新扫描时明确要求主进程跳过缓存重读磁盘。
       importSummary = force
@@ -689,7 +699,14 @@
     } catch (e) {
       importSummary = { error: e && e.message ? String(e.message) : String(e) };
       renderImport();
-    } finally { importLoading = false; }
+    } finally {
+      importLoading = false;
+      $('#import-rescan').disabled = false;
+      if (importChanged) {
+        importChanged = false;
+        loadImportSummary();
+      }
+    }
   }
   function accountName(item) { return IMPORT_ACCOUNT_NAMES[item.type] || item.name || item.type; }
   function detectedTools() {
@@ -731,8 +748,8 @@
     if (!summary) { status.textContent = '正在读取本机配置…'; return; }
     if (summary.error) {
       status.textContent = `读取本机配置失败：${summary.error}`;
-      $('#import-accounts').innerHTML = '';
-      $('#import-tools-summary').textContent = '';
+      $('#import-accounts').textContent = '请重新扫描，或在「账号与额度」手动添加。';
+      $('#import-tools-summary').innerHTML = '<a href="#tools">到工具页查看检测结果</a>';
       $('#import-tools').innerHTML = '';
       $('#import-all').classList.add('hidden');
       return;
@@ -742,11 +759,12 @@
     const tools = (summary.tools || []).filter((i) => i.state === 'importable');
     $('#import-accounts').innerHTML = accounts.length
       ? accounts.map(accountRow).join('')
-      : '<p class="empty-state">没有发现可以导入的账号。可以到「账号与额度」手动添加。</p>';
+      : '<p class="hint">没有发现可导入的账号。<a href="#providers">手动添加账号</a></p>';
     const detected = detectedTools();
-    $('#import-tools-summary').innerHTML = detected.length
-      ? `已检测到：${detected.map((t) => esc(t.name)).join('、')} <a href="#tools">管理</a>`
-      : '还没检测到 AI 工具。';
+    $('#import-tools-summary').innerHTML = environmentFailed ? '检测失败，请重新扫描。'
+      : !environment ? '正在检测已安装的工具…'
+      : detected.length ? `已检测到：${detected.map((t) => esc(t.name)).join('、')} <a href="#tools">管理</a>`
+      : tools.length ? '以下工具可添加到桌宠。' : '没有检测到 AI 工具。<a href="#tools">手动配置工具</a>';
     $('#import-tools').innerHTML = tools.length ? tools.map(toolRow).join('') : '';
     $('#import-all').classList.toggle('hidden', !importableItems().length);
   }
@@ -783,6 +801,12 @@
     }
   }
   async function rescanImport() {
+    $('#import-rescan').disabled = true;
+    importSummary = null;
+    $('#import-all').classList.add('hidden');
+    $('#import-accounts').textContent = '正在查找登录过的账号…';
+    $('#import-tools-summary').textContent = '正在检测已安装的工具…';
+    $('#import-tools').replaceChildren();
     $('#import-status').textContent = '正在扫描本机…';
     $('#import-msg').textContent = '';
     await scanEnvironment();
@@ -1241,7 +1265,8 @@
   });
 
   // ---------- Init ----------
-  // 首启引导和「关于 → 重新打开引导」共用同一套保存/完成回调；是否自动弹由 onboarding.js 判定。
+  const showDotGuide = window.PetOnboarding.dotGuide($, name => window.pet.invoke(name));
+  // 快速设置使用原导入页。三步向导可在「常规」中重新打开。
   const guideHooks = {
     invoke: (name, p) => window.pet.invoke(name, p),
     apply: (patch) => applyGuidePatch(patch),
@@ -1268,7 +1293,8 @@
     baseline = clone(cfg);
     renderProviders();
     renderAgents();
-    if (importSummary) loadImportSummary();
+    if (importLoading) importChanged = true;
+    else if (importSummary) loadImportSummary();
     if (environment) scanEnvironment();
   });
   window.pet.on('notification', () => { window.pet.invoke('notifications:list').then((l) => { data = data || {}; data.notifications = l; renderNotifications(); }); });
@@ -1335,6 +1361,7 @@
   initUpdates();
   (async () => {
     meta = await window.pet.invoke('meta');
+    $('#guide-version').textContent = 'Spectretta ' + meta.version;
     cfg = await window.pet.invoke('config:get');
     baseline = clone(cfg);
     applyTheme(data && data.colors ? data : { character: cfg.appearance.character === 'auto' ? (data && data.character) || cfg.appearance.favorite : cfg.appearance.character });
