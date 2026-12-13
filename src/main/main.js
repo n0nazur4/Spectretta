@@ -118,26 +118,17 @@ function refreshComponentStatus() {
 const config = new JsonStore(path.join(userData, 'config.json'), defaultConfig);
 const state = new JsonStore(path.join(userData, 'state.json'), defaultState);
 config.load(); state.load();
-// 配置已加载：启动时就把设置里的 PM CLI 路径交给 project-status，
-// 之后每一次组建状态判断（含首次 refreshComponentStatus）都用它。
-// 没有配置路径、也没有全局/环境变量 CLI 时，用安装包内置的 PM 命令行（装完即用，离线可用）。
+// 部署和选择分开：即使本机已有全局 CLI，也要为离线和回退保留完整副本。
 projectStatus.setCliPath(config.data.pmCliPath);
-if (!projectStatus.pmCliAvailable() || path.dirname(path.dirname(projectStatus.cliPath())) === path.join(userData, 'pm-cli')) {
-  const bundled = components.installBundledPm({ resources: process.resourcesPath, userData });
-  if (bundled) {
-    if (!config.data.pmCliPath || path.dirname(path.dirname(config.data.pmCliPath)) === path.join(userData, 'pm-cli')) config.data.pmCliPath = bundled.cli;
-    config.save();
-    log('pm cli', 'bundled', bundled.version);
-  }
-}
-// 设置里若仍指向旧全局 project-team-pm，而本机已有 Schlenk，则改写到新入口并落盘。
 {
-  const migrated = projectStatus.migrateLegacyPmCliPath(config.data.pmCliPath || '');
-  if (migrated && migrated !== (config.data.pmCliPath || '')) {
+  const bundled = components.installBundledPm({ resources: process.resourcesPath, userData });
+  const custom = projectStatus.setBundledPm(bundled, userData);
+  const migrated = projectStatus.migrateLegacyPmCliPath(custom);
+  if (migrated !== (config.data.pmCliPath || '')) {
     config.data.pmCliPath = migrated;
     config.save();
-    log('pm cli', 'migrated-legacy', migrated);
   }
+  if (bundled) log('pm cli', 'bundled', bundled.version);
 }
 projectStatus.setCliPath(config.data.pmCliPath);
 // 首启向导取代了安装器里的功能勾选：老配置按已有标记视为已完成，新安装才跑向导
