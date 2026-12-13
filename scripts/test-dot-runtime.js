@@ -64,6 +64,37 @@ test('status is read-only, enable preserves existing roots and is idempotent', t
   assert.equal(fs.existsSync(db), false);
 });
 
+test('a quick exit resumes discovery without reopening the guide or re-enabling PM', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('app.whenReady()');
+  const code = source.slice(start, source.indexOf('syncConfiguredUsage();', start)) + '\n}); });';
+  const opens = [];
+  let imports = 0;
+  const data = { setupWizardDone: false, components: { pm: false } };
+  function boot(finish) {
+    const noop = () => {};
+    vm.runInNewContext(code, {
+      app: { whenReady: () => ({ then: fn => fn() }) }, config: { data, save: noop },
+      updateScreenAreas: noop, syncQuotaRoutes: noop, pruneDisabledNotifications: noop,
+      refreshComponentStatus: noop, createTray: noop, createPetWindow: noop, checkActivity: noop,
+      syncCharRail: noop, updateComponentServices: noop, projectStatus: { pmCliAvailable: () => true },
+      openSettings: tab => opens.push(tab), agents: () => [], AGENT_PRESETS: [],
+      launcher: { discover: () => ({ then: fn => { if (finish) fn(); } }) },
+      autoImportOnFirstRun: enabled => { if (enabled) { imports++; data.setupWizardDone = true; } },
+    });
+  }
+  boot(false);
+  assert.deepEqual(opens, ['import']);
+  assert.ok(data.firstRunDone && data.setupGuideSeen && !data.setupWizardDone && data.components.pm);
+  data.components.pm = false;
+  boot(true);
+  assert.equal(imports, 1);
+  assert.equal(data.components.pm, false);
+  boot(true);
+  assert.equal(imports, 1);
+  assert.deepEqual(opens, ['import']);
+});
+
 test('only the settings document in the settings window main frame can invoke Dot IPC', () => {
   const ROOT = path.resolve(__dirname, '..');
   const main = fs.readFileSync(path.join(ROOT, 'src/main/main.js'), 'utf8');

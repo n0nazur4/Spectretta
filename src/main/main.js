@@ -4908,7 +4908,7 @@ app.on('before-quit', () => { quitting = true; stopUpdateChecks?.(); closePanel(
 
 app.whenReady().then(() => {
   updateScreenAreas();
-  const firstRun = !config.data.setupWizardDone;
+  const firstRun = !config.data.setupWizardDone && !config.data.setupGuideSeen;
   if (firstRun) { config.data.firstRunDone = true; config.save(); }
   // 内置扩展「装完即配好」：基础包已带 payload，启动时部署到 userData/components。
   // 只在全新安装首启自动启用本次真正部署成功的组件；升级用户只补装缺失文件、不动既有开关。
@@ -4945,7 +4945,6 @@ app.whenReady().then(() => {
   // 所以先把「已看过引导」落盘。只置 setupGuideSeen，setupWizardDone 仍由 autoImportOnFirstRun 负责；
   // 引导随时可从「设置 → 常规 → 新手引导」重开。
   if (firstRun) { config.data.setupGuideSeen = true; config.save(); }
-  // 设置页还没有 import tab，会按现有规则回落到 providers；首次启动先把落点定在新的导入页。
   if (firstRun) openSettings('import');
   checkActivity();
   // 首次：只把本机装了的预设 agent 加进来
@@ -4953,7 +4952,9 @@ app.whenReady().then(() => {
     // 探测刚跑完，30s 的角色/启动缓存要失效，否则本机刚装上的工具进不了菜单。
     charCache = null; launchCache = null;
     // 自动导入必须在探测之后（要拿工具预设的安装结果）、在老配置补预设之前（避免同一条加两遍）。
-    autoImportOnFirstRun(firstRun);
+    // 上次在探测结束前退出时，只续跑导入，不再打开设置或重新启用组件。
+    if (firstRun) autoImportOnFirstRun(firstRun);
+    else if (!config.data.setupWizardDone) autoImportOnFirstRun(true);
     syncConfiguredUsage();
     if (config.data.agents) {
       // 老配置补新预设：
