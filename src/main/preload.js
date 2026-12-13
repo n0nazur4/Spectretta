@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('pet', {
   assetsDir: path.resolve(__dirname, '..', '..', 'assets').replace(/\\/g, '/'),
   send: (ch, payload) => ipcRenderer.send(ch, payload),
   invoke: (ch, payload) => ipcRenderer.invoke(ch, payload),
+  dotStatus: () => ipcRenderer.invoke('dot:status'),
+  dotEnable: () => ipcRenderer.invoke('dot:enable'),
   on: (ch, fn) => { const h = (e, p) => fn(p); ipcRenderer.on(ch, h); return () => ipcRenderer.removeListener(ch, h); },
 });
 
