@@ -745,7 +745,14 @@
   function renderImport() {
     const summary = importSummary;
     const status = $('#import-status');
-    if (!summary) { status.textContent = '正在读取本机配置…'; return; }
+    if (!summary) {
+      status.textContent = '正在扫描本机配置…';
+      $('#import-all').classList.add('hidden');
+      $('#import-accounts').textContent = '正在查找登录过的账号…';
+      $('#import-tools-summary').textContent = '正在检测已安装的工具…';
+      $('#import-tools').replaceChildren();
+      return;
+    }
     if (summary.error) {
       status.textContent = `读取本机配置失败：${summary.error}`;
       $('#import-accounts').textContent = '请重新扫描，或在「账号与额度」手动添加。';
@@ -803,11 +810,7 @@
   async function rescanImport() {
     $('#import-rescan').disabled = true;
     importSummary = null;
-    $('#import-all').classList.add('hidden');
-    $('#import-accounts').textContent = '正在查找登录过的账号…';
-    $('#import-tools-summary').textContent = '正在检测已安装的工具…';
-    $('#import-tools').replaceChildren();
-    $('#import-status').textContent = '正在扫描本机…';
+    renderImport();
     $('#import-msg').textContent = '';
     await scanEnvironment();
     // 重新扫描是明确动作：跳过主进程的会话缓存，重读磁盘上的本机配置。
