@@ -75,6 +75,10 @@ test('release allowlist has assets and launcher but excludes history and private
   const files = filesForRelease(root);
   assert.ok(files.includes('assets/characters/zcode.png'));
   assert.ok(files.includes('scripts/start.ps1'));
+  for (const file of ['scripts/schlenk-package.js', 'scripts/schlenk-install.cjs',
+    'vendor/schlenk/schlenk-0.5.1.tgz', 'vendor/schlenk/SHA256SUMS.txt']) {
+    assert.ok(files.includes(file), 'source package must support offline builds with ' + file);
+  }
   assert.ok(files.includes('src/main/smoke-test.js'));
   for (const script of require('../package.json').scripts.test.split(/\s+/).filter(arg => arg.startsWith('scripts/'))) {
     assert.ok(files.includes(script), 'source package must contain the npm test entry ' + script);

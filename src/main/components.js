@@ -114,32 +114,77 @@ function installBundledComponents({ resources, userData, version }) {
 
 // 内置 PM 命令行部署：基础包把 Schlenk CLI 放在 resources/pm-cli，首次启动（或版本变化时）
 // 复制到 userData/pm-cli。只写 userData 之下；不执行 npm、不联网；失败返回 null 不抛，绝不挡住应用启动。
-function pmMeta(dir) {
-  try { return JSON.parse(fs.readFileSync(path.join(dir, 'pm-cli.json'), 'utf8')); }
+function pmMeta(dir, name = 'pm-cli.json') {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); }
   catch { return null; }
+}
+
+// 只自动选择正式版，未知版本排在已知正式版之后。
+const pmRelease = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value);
+function comparePmVersions(a, b) {
+  const parse = value => pmRelease(value) ? value.split('.').map(Number) : [-1, 0, 0];
+  const left = parse(a);
+  const right = parse(b);
+  return left[0] - right[0] || left[1] - right[1] || left[2] - right[2] || 0;
+}
+
+function completePm(dir, meta) {
+  if (meta?.schema !== 1 || !meta.version) return false;
+  const required = ['bin/team.mjs'];
+  if (meta.source === 'schlenk') {
+    required.push('bin/schlenk.mjs', 'skill/pm-rules.json', 'skill/scripts/team.mjs', 'src/board.mjs');
+  }
+  if (meta.full === true) {
+    const pkg = pmMeta(dir, 'package.json');
+    if (meta.source !== 'schlenk' || pkg?.name !== 'schlenk' || pkg.version !== meta.version ||
+        !/^[a-f0-9]{64}$/i.test(meta.sha256) || !pmRelease(meta.version)) return false;
+    for (const folder of ['adapters', 'docs', 'scripts', 'services']) {
+      if (!fs.lstatSync(path.join(dir, folder), { throwIfNoEntry: false })?.isDirectory()) return false;
+    }
+  }
+  return required.every(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile());
+}
+
+// 完整包的归档哈希标识来源。逐文件检查已解压的副本，缺失、损坏或链接都触发重新部署。
+function matchesPmFiles(source, target) {
+  if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) return false;
+  return fs.readdirSync(source, { withFileTypes: true }).every(entry => {
+    const file = path.join(source, entry.name);
+    const copy = path.join(target, entry.name);
+    if (entry.isDirectory()) return matchesPmFiles(file, copy);
+    return entry.isFile() && fs.lstatSync(copy, { throwIfNoEntry: false })?.isFile() &&
+      fs.readFileSync(file).equals(fs.readFileSync(copy));
+  });
 }
 
 function installBundledPm({ resources, userData }) {
   const source = path.join(resources, 'pm-cli');
   const target = path.join(userData, 'pm-cli');
   const metadata = pmMeta(source);
-  if (!metadata?.version || !fs.existsSync(path.join(source, 'bin', 'team.mjs'))) return null;
-  const schlenk = metadata.source === 'schlenk';
-  const launcher = path.join('bin', schlenk ? 'schlenk.mjs' : 'team.mjs');
-  const required = schlenk ? [launcher, 'skill/pm-rules.json', 'skill/scripts/team.mjs', 'src/board.mjs'] : [launcher];
-  const complete = dir => required.every(name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile());
-  const result = { cli: path.join(target, launcher), version: metadata.version };
+  const result = meta => ({
+    cli: path.join(target, 'bin', meta.source === 'schlenk' ? 'schlenk.mjs' : 'team.mjs'),
+    version: meta.version,
+  });
   const backup = path.join(userData, 'pm-cli.backup');
   const stage = path.join(userData, 'pm-cli.tmp-' + process.pid);
   try {
-    if (!complete(source)) return null;
     if (!fs.existsSync(target) && fs.existsSync(backup)) fs.renameSync(backup, target);
     const installed = pmMeta(target);
-    if (installed?.version === metadata.version && installed.source === metadata.source &&
-        installed.appVersion === metadata.appVersion && complete(target)) return result;
+    if (!completePm(source, metadata)) return completePm(target, installed) ? result(installed) : null;
+    if (completePm(target, installed)) {
+      if (installed.source === 'schlenk' && comparePmVersions(installed.version, metadata.version) > 0) {
+        return result(installed);
+      }
+      if (installed.version === metadata.version && installed.source === metadata.source &&
+          installed.appVersion === metadata.appVersion && (!metadata.full || matchesPmFiles(source, target))) {
+        return result(installed);
+      }
+    }
     fs.rmSync(stage, { recursive: true, force: true });
     fs.cpSync(source, stage, { recursive: true });
-    if (!complete(stage)) throw new Error('Incomplete Schlenk deployment');
+    if (!completePm(stage, pmMeta(stage)) || (metadata.full && !matchesPmFiles(source, stage))) {
+      throw new Error('Incomplete Schlenk deployment');
+    }
     fs.rmSync(backup, { recursive: true, force: true });
     if (fs.existsSync(target)) fs.renameSync(target, backup);
     try { fs.renameSync(stage, target); }
@@ -148,10 +193,13 @@ function installBundledPm({ resources, userData }) {
       throw error;
     }
     fs.rmSync(backup, { recursive: true, force: true });
-    return result;
+    return result(metadata);
   } catch {
     try { fs.rmSync(stage, { recursive: true, force: true }); } catch { /* Retry on the next launch. */ }
-    return null;
+    try {
+      const restored = pmMeta(target);
+      return completePm(target, restored) ? result(restored) : null;
+    } catch { return null; }
   }
 }
 
@@ -292,6 +340,7 @@ async function openDeliverable({ project, value, shell }) {
 }
 
 module.exports = {
+  comparePmVersions,
   COMPONENT_FILES, componentRoots, installBundledComponents, installBundledPm, componentSettings, applyComponentMigration, isLegacyConfig, describeComponents, modelKey,
   resolveDeliverable, resolveDeliverableUrl, deliverableTarget, acceptanceCard, openDeliverable,
 };

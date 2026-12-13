@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { comparePmVersions } = require('./components');
 
 const exec = promisify(execFile);
 
@@ -50,8 +51,20 @@ function insidePath(parent, child) {
 
 // 设置页填的 PM CLI 路径（绝对路径；空 = 自动查找）。保存即生效，不需要重启。
 let configuredCliPath = '';
+let bundledPm = null;
 function setCliPath(value) {
   configuredCliPath = typeof value === 'string' ? value.trim() : '';
+}
+
+// 老版本曾把自动发现的全局或内置入口写进设置。还原自动选择，避免锁死旧版本。
+function setBundledPm(bundled, userData) {
+  bundledPm = bundled;
+  const managed = [globalSchlenkCli(), globalLegacyPmCli(),
+    path.join(userData, 'pm-cli', 'bin', 'schlenk.mjs'), path.join(userData, 'pm-cli', 'bin', 'team.mjs')];
+  if (bundled && managed.some(file => file && path.relative(file, configuredCliPath) === '')) {
+    configuredCliPath = '';
+  }
+  return configuredCliPath;
 }
 
 function globalSchlenkCli() {
@@ -80,24 +93,24 @@ function migrateLegacyPmCliPath(cli) {
 }
 
 function cliPath() {
-  // 优先级：设置里填的路径 > 环境变量 TEAM_PM_CLI > npm 全局 Schlenk（兼容旧 project-team-pm）。
-  // 相对路径一律忽略；这里不 stat 文件，可用性由 pmCliAvailable() 判断。
   if (configuredCliPath && path.isAbsolute(configuredCliPath)) {
     return migrateLegacyPmCliPath(configuredCliPath);
   }
   const configured = process.env.TEAM_PM_CLI;
-  if (configured && path.isAbsolute(configured)) {
-    return migrateLegacyPmCliPath(configured);
-  }
+  if (configured && path.isAbsolute(configured)) return configured;
   const schlenkCli = globalSchlenkCli();
+  const local = bundledPm && cliExists(bundledPm.cli) ? bundledPm : null;
+  if (!cliExists(schlenkCli)) return local?.cli || globalLegacyPmCli();
+  if (!local) return schlenkCli;
+  // 同版优先本机，保留用户已有的 Dot 等增强适配。
   try {
-    if (schlenkCli && fsSync.statSync(schlenkCli).isFile()) return schlenkCli;
-  } catch { /* 回落到旧包名 */ }
-  return globalLegacyPmCli();
+    const pkg = JSON.parse(fsSync.readFileSync(path.join(path.dirname(schlenkCli), '..', 'package.json'), 'utf8'));
+    if (comparePmVersions(pkg.version, local.version) >= 0) return schlenkCli;
+  } catch { /* 无法判断全局版本，使用已部署的内置包。 */ }
+  return local.cli;
 }
 
-function pmCliAvailable() {
-  const cli = cliPath();
+function cliExists(cli) {
   if (!cli) return false;
   try {
     return fsSync.statSync(cli).isFile();
@@ -106,11 +119,15 @@ function pmCliAvailable() {
   }
 }
 
+function pmCliAvailable() {
+  return cliExists(cliPath());
+}
+
 function pmCliInfo(userData) {
   const cli = cliPath();
   const root = path.dirname(path.dirname(cli));
   const bundled = samePath(root, path.join(userData, 'pm-cli'));
-  const cliSource = bundled ? 'bundled' : configuredCliPath ? 'custom' : process.env.TEAM_PM_CLI === cli ? 'environment' : 'global';
+  const cliSource = bundled ? 'bundled' : configuredCliPath === cli ? 'custom' : process.env.TEAM_PM_CLI === cli ? 'environment' : 'global';
   let cliVersion = '';
   for (const file of ['pm-cli.json', 'package.json']) {
     try { cliVersion = JSON.parse(fsSync.readFileSync(path.join(root, file), 'utf8')).version || ''; } catch {}
@@ -1074,7 +1091,7 @@ async function readProjectStatus(directory) {
 }
 
 module.exports = {
-  readProjectStatus, locateProject, samePath, cliPath, pmCliAvailable, setCliPath, migrateLegacyPmCliPath,
+  readProjectStatus, locateProject, samePath, cliPath, pmCliAvailable, setCliPath, setBundledPm, migrateLegacyPmCliPath,
   isLegacyGlobalPmCli, globalSchlenkCli, globalLegacyPmCli, readLegacyProject, projectTickets,
   // T-076：图谱与在途智能体（只增不改，供渲染层与单测使用）
   readGitGraph, selectGraphBranches, collectInFlight, decorateInFlight, parseGitLog,

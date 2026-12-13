@@ -9,6 +9,9 @@ const FILES = ['package.json', 'package-lock.json', '.npmrc', '.gitignore', 'sta
   'scripts/test-antigravity-quota.js', 'scripts/test-antigravity-routing.js', 'scripts/test-antigravity-handoff.js',
   'scripts/measure-pet-visual.js', 'scripts/measure-panel-visual.js',
   'build/installer.nsh', 'build/component-setup.ps1', 'scripts/installer-latest.js', 'scripts/build-editions.js',
+  'scripts/schlenk-package.js', 'scripts/test-schlenk-package.js', 'scripts/test-schlenk-runtime.js',
+  'scripts/schlenk-install.cjs', 'scripts/test-schlenk-install.cjs',
+  'vendor/schlenk/schlenk-0.5.1.tgz', 'vendor/schlenk/SHA256SUMS.txt',
   'scripts/build-components.js', 'docs/components.md', 'docs/agent-guide.json'];
 function filesForRelease(root) {
   const files = [...FILES];
