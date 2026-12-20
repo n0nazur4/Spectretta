@@ -1258,16 +1258,31 @@ function observeWallets(samples) {
   return wallets;
 }
 
+let failRetryIds = new Set();
+function refreshProviders(reason) {
+  const enabled = enabledProviders();
+  if (reason !== 'retry') return enabled;
+  return enabled.filter((provider) => failRetryIds.has(provider.id));
+}
+
 async function refreshAll({ force = false, reason = 'timer' } = {}) {
   if (refreshing) return;
+  if (reason === 'retry' && !refreshProviders('retry').length) {
+    failRetryIds = new Set();
+    return;
+  }
   syncQuotaRoutes();
   const routeRevision = quotaRouteRevision;
   refreshing = true; pushData();
   const now = Date.now();
-  const wantModels = config.data.notify.newModels && (force || (now - lastModelsCheck > (Number(config.data.refresh.newsIntervalMin) || 60) * 60000));
+  const wantModels = reason !== 'retry' && config.data.notify.newModels && (force || (now - lastModelsCheck > (Number(config.data.refresh.newsIntervalMin) || 60) * 60000));
   if (wantModels) lastModelsCheck = now;
   try {
     const list = enabledProviders();
+    if (reason === 'retry') {
+      const retrying = new Set(refreshProviders('retry').map((provider) => provider.id));
+      for (let i = list.length - 1; i >= 0; i--) if (!retrying.has(list[i].id)) list.splice(i, 1);
+    }
     const requestedSources = list.map((p) => JSON.stringify(p));
     const credentialRevisions = list.map(claudeCredentialRevision);
     const results = await Promise.all(list.map((p) => providers.fetchSnapshot(p, p.type === 'antigravity'
@@ -1284,6 +1299,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     });
     const wallets = observeWallets(samples);
     let failedCount = 0;
+    const failedIds = new Set();
     const networkFailures = new Set();
     for (const { provider: p, snapshot: s, index: i, sameDefinition } of samples) {
       const saved = state.data.snapshots[p.id];
@@ -1330,6 +1346,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
       } else {
         if (!s.unconfigured) {
           failedCount++;
+          failedIds.add(p.id);
           if (errorKind(s.error).kind === 'network') networkFailures.add(p.id);
         }
         const changedSource = p.type === 'gemini' && (
@@ -1368,8 +1385,10 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     }
 
     // 有数据源失败时提前补试一轮（网络抖动/限流自愈），全部成功则取消挂起的补试。
+    // 补试只查上次失败且仍启用的源，避免其它源 403 时反复拉起 Antigravity。
     clearTimeout(failRetryTimer);
     failRetryTimer = null;
+    failRetryIds = failedIds;
     portraitRetrySources = networkFailures;
     if (failedCount) {
       const intervalMs = Math.max(60, Number(config.data.refresh.intervalSec) || 300) * 1000;
@@ -1380,13 +1399,13 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
           return;
         }
         failRetryTimer = null;
-        refreshAll({ force: false, reason: 'retry' });
+        return refreshAll({ force: false, reason: 'retry' });
       };
       failRetryTimer = setTimeout(retry, wait);
     }
 
     // Public news has its own cadence; quota snapshots remain the only source of actual account resets.
-    const newsFeeds = news.feedsFor(config.data.notify);
+    const newsFeeds = reason === 'retry' ? [] : news.feedsFor(config.data.notify);
     const newsDue = force || now - lastRssCheck >= Math.max(5, Number(config.data.notify.toolNewsIntervalMin) || 10) * 60000;
     if (newsDue && newsFeeds.length) {
       pushData();
@@ -1414,6 +1433,7 @@ function scheduleRefresh() {
   clearInterval(refreshTimer);
   clearTimeout(failRetryTimer); // 周期重排时丢掉旧补试，由下一轮刷新结果重新决定
   failRetryTimer = null;
+  failRetryIds = new Set();
   portraitRetrySources.clear();
   const sec = quotaIntervalSec(config.data.refresh.intervalSec);
   refreshTimer = setInterval(() => refreshAll({ reason: 'timer' }), sec * 1000);
@@ -1531,28 +1551,57 @@ function checkActivity() {
   } catch (e) { log('activity error', e.message); }
 }
 
-// 重置点附近刷新一次，网络失败后每分钟重试，避免等满常规刷新间隔。
+// 重置点附近刷新一次。失败或窗口尚未翻篇时最多再试两次，避免过期/陈旧快照每分钟全量刷新。
 let resetRefreshAt = 0;
 const checkedResets = new Set();
+const resetRefreshTries = new Map();
+const RESET_REFRESH_TRIES = 3;
+function hiddenResetWindow(provider, w) {
+  return !!(provider && provider.type === 'zcode-plan' && w && w.key === 'mcp');
+}
+function resetWindowDue(w, now) {
+  return !!(w && w.resetsAt && w.resetsAt <= now && !w.expired && w.resetsAtLabel !== '到期');
+}
 function checkQuotaResets() {
   if (refreshing || Date.now() - resetRefreshAt < 60000) return;
   const now = Date.now() / 1000;
   const due = [];
+  const providersById = new Map(enabledProviders().map((p) => [p.id, p]));
   for (const [id, s] of Object.entries(state.data.snapshots)) {
-    if (!s.ok) continue;
+    const provider = providersById.get(id);
+    if (!provider || !s || !s.ok) continue;
     for (const w of s.windows || []) {
+      if (hiddenResetWindow(provider, w) || !resetWindowDue(w, now)) continue;
       const key = `${id}:${w.key}:${w.resetsAt}`;
-      if (w.resetsAt && w.resetsAt <= now && !w.expired && !checkedResets.has(key)) due.push({ id, key, at: w.resetsAt, windowKey: w.key });
+      if (checkedResets.has(key)) continue;
+      const tries = resetRefreshTries.get(key) || 0;
+      if (tries >= RESET_REFRESH_TRIES) continue;
+      // 陈旧旧快照不开启重置刷新；已开始的失败重试仍可在陈旧期间有界继续。
+      if (s.stale && tries === 0) continue;
+      due.push({ id, key, at: w.resetsAt, windowKey: w.key });
     }
   }
   if (!due.length) return;
   resetRefreshAt = Date.now();
-  refreshAll({ reason: 'quota-reset' }).then(() => {
+  Promise.resolve(refreshAll({ reason: 'quota-reset' })).then(() => {
     for (const d of due) {
       const s = state.data.snapshots[d.id], w = s && (s.windows || []).find((x) => x.key === d.windowKey);
-      if (s && !s.stale && w && (w.expired || w.resetsAt > d.at)) checkedResets.add(d.key);
+      const settled = !!(s && !s.stale && (!w || w.expired || (w.resetsAt && w.resetsAt > d.at)));
+      if (settled) {
+        checkedResets.add(d.key);
+        resetRefreshTries.delete(d.key);
+      } else {
+        const tries = (resetRefreshTries.get(d.key) || 0) + 1;
+        resetRefreshTries.set(d.key, tries);
+        if (tries >= RESET_REFRESH_TRIES) checkedResets.add(d.key);
+      }
     }
-    if (checkedResets.size > 200) checkedResets.delete(checkedResets.values().next().value);
+    if (checkedResets.size > 200) {
+      const old = checkedResets.values().next().value;
+      checkedResets.delete(old);
+      resetRefreshTries.delete(old);
+    }
+    if (resetRefreshTries.size > 200) resetRefreshTries.delete(resetRefreshTries.keys().next().value);
   });
 }
 

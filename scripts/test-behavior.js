@@ -998,3 +998,312 @@ test('Windows recovery commit failure rolls primary back and allows retry', {
   fs.writeFileSync(file, '{corrupt');
   assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, '');
 });
+
+function loadQuotaResetHarness(options = {}) {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('// 重置点附近刷新一次');
+  const end = source.indexOf('// ---------- 窗口 ----------');
+  assert.ok(start > 0 && end > start, 'checkQuotaResets 应可定位');
+  let nowMs = options.nowMs || Date.parse('2026-12-20T12:00:00Z');
+  const providers = options.providers || [{ id: 'codex', type: 'codex', enabled: true }];
+  const snapshots = options.snapshots || {};
+  const refreshes = [];
+  const ctx = vm.createContext({
+    Date: { now: () => nowMs },
+    refreshing: false,
+    state: { data: { snapshots } },
+    enabledProviders: () => providers.filter((p) => p.enabled !== false),
+    refreshAll: (opts) => {
+      refreshes.push(opts);
+      if (typeof options.onRefresh === 'function') options.onRefresh(ctx.state.data.snapshots, refreshes.length);
+      return Promise.resolve();
+    },
+  });
+  vm.runInContext(source.slice(start, end), ctx);
+  return {
+    ctx,
+    refreshes,
+    snapshots: ctx.state.data.snapshots,
+    advance(ms) { nowMs += ms; },
+    async check() {
+      vm.runInContext('checkQuotaResets()', ctx);
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+  };
+}
+
+test('fresh due quota window refreshes promptly and settles after the cycle rolls', async () => {
+  const dueAt = Math.floor(Date.parse('2026-12-20T12:00:00Z') / 1000) - 5;
+  const harness = loadQuotaResetHarness({
+    snapshots: { codex: { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: dueAt }] } },
+    onRefresh(snapshots) {
+      snapshots.codex = { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: dueAt + 18000 }] };
+    },
+  });
+  await harness.check();
+  assert.equal(harness.refreshes.length, 1, '新鲜窗口到期应立即刷新');
+  assert.equal(harness.refreshes[0].reason, 'quota-reset');
+  harness.advance(60000);
+  await harness.check();
+  assert.equal(harness.refreshes.length, 1, '周期翻篇后不再因同一重置点刷新');
+});
+
+test('stale leftover snapshots and hidden ZCode MCP windows do not start reset refresh', async () => {
+  const dueAt = Math.floor(Date.parse('2026-12-20T12:00:00Z') / 1000) - 30;
+  const stale = loadQuotaResetHarness({
+    providers: [{ id: 'zhipu', type: 'zhipu', enabled: true }],
+    snapshots: { zhipu: { ok: true, stale: true, windows: [{ key: 'primary', resetsAt: dueAt }] } },
+  });
+  await stale.check();
+  stale.advance(60000);
+  await stale.check();
+  assert.equal(stale.refreshes.length, 0, '陈旧旧快照不应开启重置刷新');
+
+  const hidden = loadQuotaResetHarness({
+    providers: [{ id: 'zcode-plan', type: 'zcode-plan', enabled: true }],
+    snapshots: {
+      'zcode-plan': { ok: true, stale: false, windows: [{ key: 'mcp', label: '官方 MCP', resetsAt: dueAt }] },
+    },
+  });
+  await hidden.check();
+  hidden.advance(60000);
+  await hidden.check();
+  assert.equal(hidden.refreshes.length, 0, 'ZCode MCP 已隐藏时旧快照不能触发全量刷新');
+});
+
+test('failed or static reset refreshes stay bounded, then recover into a new cycle', async () => {
+  const dueAt = Math.floor(Date.parse('2026-12-20T12:00:00Z') / 1000) - 10;
+  const failed = loadQuotaResetHarness({
+    snapshots: { codex: { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: dueAt }] } },
+    onRefresh(snapshots) {
+      snapshots.codex = { ok: true, stale: true, error: 'network', windows: [{ key: 'primary', resetsAt: dueAt }] };
+    },
+  });
+  for (let i = 0; i < 8; i++) {
+    await failed.check();
+    failed.advance(60000);
+  }
+  assert.equal(failed.refreshes.length, 3, '失败后只允许有界重试');
+
+  const recoveredAt = dueAt + 18000;
+  const recovered = loadQuotaResetHarness({
+    snapshots: { codex: { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: dueAt }] } },
+    onRefresh(snapshots, n) {
+      if (n < 3) snapshots.codex = { ok: true, stale: true, windows: [{ key: 'primary', resetsAt: dueAt }] };
+      else snapshots.codex = { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: recoveredAt }] };
+    },
+  });
+  await recovered.check();
+  recovered.advance(60000);
+  await recovered.check();
+  recovered.advance(60000);
+  await recovered.check();
+  assert.equal(recovered.refreshes.length, 3, '数据恢复前保持有界重试');
+  recovered.advance(60000);
+  await recovered.check();
+  assert.equal(recovered.refreshes.length, 3, '恢复出的新周期未到期时不再刷新');
+
+  const nextDue = recoveredAt;
+  recovered.snapshots.codex = { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: nextDue }] };
+  recovered.advance((nextDue * 1000) - Date.parse('2026-12-20T12:00:00Z') + 180000);
+  recovered.ctx.refreshAll = (opts) => {
+    recovered.refreshes.push(opts);
+    recovered.snapshots.codex = { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: nextDue + 18000 }] };
+    return Promise.resolve();
+  };
+  await recovered.check();
+  assert.equal(recovered.refreshes.length, 4, '新重置周期到期后应再次及时刷新');
+
+  const staticSnap = loadQuotaResetHarness({
+    providers: [{ id: 'zhipu', type: 'zhipu', enabled: true }],
+    snapshots: { zhipu: { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: dueAt }] } },
+    onRefresh(snapshots) {
+      snapshots.zhipu = { ok: true, stale: false, windows: [{ key: 'primary', resetsAt: dueAt }] };
+    },
+  });
+  for (let i = 0; i < 8; i++) {
+    await staticSnap.check();
+    staticSnap.advance(60000);
+  }
+  assert.equal(staticSnap.refreshes.length, 3, '反复静态窗口不能每分钟无限刷新');
+});
+
+test('keeps Antigravity silent quota query settings and the regular refresh timer', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  assert.match(source, /providers\.fetchSnapshot\(p, p\.type === 'antigravity'\s*\n\s*\? \{ wantModels, force, previousSnapshot: state\.data\.snapshots\[p\.id\] \} : \{ wantModels \}\)/);
+  assert.match(source, /refreshTimer = setInterval\(\(\) => refreshAll\(\{ reason: 'timer' \}\), sec \* 1000\);/);
+  assert.match(source, /setInterval\(checkQuotaResets, 15000\);/);
+});
+
+function loadRefreshHarness(options = {}) {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = source.indexOf('function observeWallets(');
+  const end = source.indexOf('function scheduleRefresh(');
+  assert.ok(start > 0 && end > start, 'refreshAll 应可定位');
+  const { quotaSourceIdentity, previousQuotaSnapshot } = require('../src/main/quota-route');
+  const { errorKind, walletIdentity, quotaWindows, windowUnavailable } = require('../src/shared/usage');
+  let providers = (options.providers || []).map((provider) => ({ ...provider }));
+  const fetches = [];
+  const timers = [];
+  const responses = options.responses || {};
+  const ctx = vm.createContext({
+    Date,
+    refreshing: false,
+    lastModelsCheck: Date.now(),
+    lastRssCheck: Date.now(),
+    failRetryTimer: null,
+    quotaRouteRevision: 0,
+    quotaSourceIdentity,
+    previousQuotaSnapshot,
+    errorKind,
+    walletIdentity,
+    quotaWindows,
+    windowUnavailable,
+    claudeCredentialRevision: () => null,
+    syncQuotaRoutes: () => false,
+    pruneDisabledProviderState: () => {},
+    idleProvider: () => false,
+    noteQuotaActivity: () => {},
+    portraitQuotaChecks: new Map(),
+    portraitRetrySources: new Set(),
+    usageRate: { sample() {}, share() {} },
+    notifyEngine: { updateLedger: (previous) => previous || {}, diffSnapshots: () => [], diffModels: () => [], diffAnnouncements: () => ({ events: [], ids: [] }) },
+    gifts: { scanStuckClaims: () => [] },
+    news: { feedsFor: () => ['feed'], checkFeeds: async () => ({ seen: {}, status: {}, events: [] }) },
+    config: { data: { refresh: { intervalSec: 300, newsIntervalMin: 60 }, notify: { newModels: false, stuckTips: false, toolNewsIntervalMin: 10 }, appearance: {} } },
+    state: { data: { snapshots: { ...(options.snapshots || {}) }, ledgers: {}, maxBalanceSeen: {}, giftClaims: [], models: {}, announcements: {} }, saveSoon() {} },
+    enabledProviders: () => providers.filter((provider) => provider.enabled !== false),
+    providers: {
+      fetchSnapshot: async (provider, query) => {
+        fetches.push({ id: provider.id, type: provider.type, query: { ...query } });
+        if (typeof options.onFetch === 'function') return options.onFetch(provider, query, fetches.length);
+        return responses[provider.id] || { ok: true, at: Date.now(), windows: [] };
+      },
+    },
+    pushData() {},
+    log() {},
+    clearTimeout(id) {
+      const index = timers.findIndex((timer) => timer.id === id);
+      if (index >= 0) timers.splice(index, 1);
+    },
+    setTimeout(callback, delay) {
+      const id = timers.length + 1;
+      timers.push({ id, callback, delay });
+      return id;
+    },
+  });
+  vm.runInContext(source.slice(start, end), ctx);
+  return {
+    ctx,
+    fetches,
+    timers,
+    snapshots: ctx.state.data.snapshots,
+    setProviders(next) { providers = next.map((provider) => ({ ...provider })); },
+    setRefreshing(value) { ctx.refreshing = value; },
+    async refresh(opts) { await vm.runInContext('refreshAll(' + JSON.stringify(opts || {}) + ')', ctx); },
+    fireRetry() {
+      const timer = timers.find((item) => item.delay >= 60000) || timers[0];
+      assert.ok(timer, '应已安排失败补试');
+      ctx.clearTimeout(timer.id);
+      return timer.callback();
+    },
+  };
+}
+
+test('failed-source retry skips healthy Antigravity and keeps full timer, manual and reset refresh', async () => {
+  const providers = [
+    { id: 'zhipu', type: 'zhipu', enabled: true },
+    { id: 'antigravity', type: 'antigravity', enabled: true },
+  ];
+  const harness = loadRefreshHarness({
+    providers,
+    snapshots: {
+      zhipu: { ok: true, at: Date.now(), windows: [] },
+      antigravity: { ok: true, at: Date.now(), windows: [{ key: 'gemini', resetsAt: 1 }] },
+    },
+    responses: {
+      zhipu: { ok: false, error: '额度接口 HTTP 403' },
+      antigravity: { ok: true, at: Date.now(), windows: [{ key: 'gemini', usedPercent: 10 }] },
+    },
+  });
+
+  await harness.refresh({ reason: 'timer' });
+  assert.deepEqual(harness.fetches.map((item) => item.id), ['zhipu', 'antigravity'], '正常周期仍完整更新');
+  const silent = harness.fetches.find((item) => item.id === 'antigravity');
+  assert.equal(silent.query.force, false);
+  assert.equal(silent.query.wantModels, false);
+  assert.equal(silent.query.previousSnapshot.ok, true);
+
+  harness.fetches.length = 0;
+  await harness.fireRetry();
+  assert.deepEqual(harness.fetches.map((item) => item.id), ['zhipu'], '失败补试只查上次失败且仍启用的源');
+  assert.equal(harness.fetches.some((item) => item.id === 'antigravity'), false, '其他源 403 补试不得再拉起 Antigravity');
+
+  harness.fetches.length = 0;
+  await harness.refresh({ force: true, reason: 'menu' });
+  assert.deepEqual(harness.fetches.map((item) => item.id).sort(), ['antigravity', 'zhipu'], '手动强刷仍完整更新');
+
+  harness.fetches.length = 0;
+  await harness.refresh({ reason: 'quota-reset' });
+  assert.deepEqual(harness.fetches.map((item) => item.id).sort(), ['antigravity', 'zhipu'], '到期重置仍完整更新');
+});
+
+test('retry respects disable, recovery, in-flight refresh and source replacement', async () => {
+  const providers = [
+    { id: 'zhipu', type: 'zhipu', enabled: true, apiKey: 'old' },
+    { id: 'antigravity', type: 'antigravity', enabled: true },
+  ];
+  let zhipuResult = { ok: false, error: '额度接口 HTTP 403' };
+  const harness = loadRefreshHarness({
+    providers,
+    snapshots: { antigravity: { ok: true, at: 1, windows: [] } },
+    onFetch(provider) {
+      if (provider.id === 'zhipu') return zhipuResult;
+      return { ok: true, at: Date.now(), windows: [] };
+    },
+  });
+
+  await harness.refresh({ reason: 'timer' });
+  harness.setProviders([{ id: 'antigravity', type: 'antigravity', enabled: true }]);
+  harness.fetches.length = 0;
+  await harness.refresh({ reason: 'retry' });
+  assert.deepEqual(harness.fetches, [], '失败源停用后补试不再查询，也不改查 Antigravity');
+
+  harness.setProviders(providers);
+  zhipuResult = { ok: false, error: '额度接口 HTTP 403' };
+  await harness.refresh({ reason: 'timer' });
+  harness.setRefreshing(true);
+  harness.fetches.length = 0;
+  await harness.refresh({ reason: 'retry' });
+  assert.deepEqual(harness.fetches, [], '补试遇到进行中的刷新时不得并发再查');
+  harness.setRefreshing(false);
+
+  zhipuResult = { ok: true, at: Date.now(), windows: [{ key: 'primary', usedPercent: 3 }] };
+  harness.fetches.length = 0;
+  await harness.refresh({ reason: 'retry' });
+  assert.deepEqual(harness.fetches.map((item) => item.id), ['zhipu'], '恢复补试仍只查失败源');
+  assert.equal(harness.snapshots.zhipu.ok, true, '失败源恢复后写回新快照');
+  harness.fetches.length = 0;
+  await harness.refresh({ reason: 'retry' });
+  assert.deepEqual(harness.fetches, [], '失败源恢复后不再安排补试查询');
+
+  zhipuResult = { ok: false, error: '额度接口 HTTP 403' };
+  await harness.refresh({ reason: 'timer' });
+  let release;
+  harness.ctx.providers.fetchSnapshot = (provider, query) => {
+    harness.fetches.push({ id: provider.id, type: provider.type, query: { ...query } });
+    if (provider.id === 'zhipu' && provider.apiKey === 'old') {
+      return new Promise((resolve) => { release = resolve; });
+    }
+    return Promise.resolve(provider.id === 'zhipu' ? { ok: true, at: Date.now(), windows: [] } : { ok: true, at: Date.now(), windows: [] });
+  };
+  harness.fetches.length = 0;
+  const beforeReplace = { ...harness.snapshots.zhipu };
+  const pending = harness.refresh({ reason: 'retry' });
+  harness.setProviders([{ ...providers[0], apiKey: 'new' }, providers[1]]);
+  release({ ok: false, error: '额度接口 HTTP 403 replaced' });
+  await pending;
+  assert.equal(harness.snapshots.zhipu.error, beforeReplace.error, '源定义变化后丢弃旧账号的失败结果');
+  assert.notEqual(harness.snapshots.zhipu.error, '额度接口 HTTP 403 replaced');
+});

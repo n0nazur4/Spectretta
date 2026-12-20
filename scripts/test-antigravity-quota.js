@@ -281,3 +281,28 @@ test('parseCliUsage classifies error and unauthenticated envelopes without leaki
   assert.equal(parseCliUsage('{"status":"ERROR","error":"backend unavailable"}').reason, 'cli-error');
   assert.equal(parseCliUsage('{').reason, 'cli-error');
 });
+
+test('quota child inherits the environment and disables its own auto-update', async (t) => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'agy-quota-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const probe = path.join(dir, 'probe.cjs');
+  const result = path.join(dir, 'env.json');
+  fs.writeFileSync(probe, `require('node:fs').writeFileSync(${JSON.stringify(result)},
+    JSON.stringify([process.env.AGY_CLI_DISABLE_AUTO_UPDATE, process.argv.slice(2)]));
+    process.exit(0);`);
+  const previous = { ...process.env };
+  try {
+    process.env.NODE_OPTIONS = `--require "${probe.replaceAll('\\', '/')}"`;
+    process.env.AGY_CLI_DISABLE_AUTO_UPDATE = '0';
+    await require('../src/main/providers/antigravity').readCliUsage(() => process.execPath);
+    assert.deepEqual(JSON.parse(fs.readFileSync(result)), ['true', ['--json']]);
+    assert.equal(process.env.AGY_CLI_DISABLE_AUTO_UPDATE, '0');
+  } finally {
+    for (const key of ['NODE_OPTIONS', 'AGY_CLI_DISABLE_AUTO_UPDATE']) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});
