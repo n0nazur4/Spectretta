@@ -10,7 +10,7 @@ function normalizeWorkspace(value) {
   return /^(?:[a-z]:[\\/]|\\\\)/i.test(s)?path.win32.normalize(s):s;
 }
 function referenceKey(ref) {
-  const m=/^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(String(ref));
+  const m=/^(zcode|cursor|minimax|qoder|antigravity):(.+?)(?:#([^#]+))?$/.exec(String(ref));
   let file=normalizeWorkspace(m?m[2]:ref).replace(/\\/g,'/');
   if(process.platform==='win32')file=file.toLowerCase();
   return (m?m[1]+':':'')+file+(m&&m[3]?'#'+m[3]:'');
@@ -35,12 +35,12 @@ function codexMetadata(file) {
 }
 function parseRef(value) {
   const raw = String(value || '').trim().replace(/^"(.*)"$/, '$1');
-  // qoder 引用直接指向 jsonl 文件，不需要 #id；zcode/cursor/minimax 是 sqlite 会话，必须带 #id。
-  const m = /^(zcode|cursor|minimax|qoder):(.+?)(?:#([^#]+))?$/.exec(raw);
+  // qoder 引用直接指向 jsonl 文件，不需要 #id；zcode/cursor/minimax/antigravity 是 sqlite 会话，必须带 #id。
+  const m = /^(zcode|cursor|minimax|qoder|antigravity):(.+?)(?:#([^#]+))?$/.exec(raw);
   if (m && m[1] !== 'qoder' && !m[3]) throw new Error(`${m[1]}: 会话引用必须带 #会话 id`);
   const kind = m ? m[1] : /\.jsonl\.zstd$/i.test(raw) ? 'dsh' : 'jsonl';
   let file = localPath(m ? m[2] : raw);
-  if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax:/qoder: 会话引用');
+  if (!file || /[\r\n\0]/.test(file) || !path.isAbsolute(file)) throw new Error('来源必须是本机绝对路径或 zcode:/cursor:/minimax:/qoder:/antigravity: 会话引用');
   let repaired = false;
   if (!fs.existsSync(file)) {
     // 某些输入框吞掉 Users/<name> 与隐藏目录间的分隔符；只在唯一候选存在时修复。
@@ -101,11 +101,45 @@ function readSession(value, { limit = 18, maxBytes = MAX_BYTES } = {}) {
   limit = Math.max(2, Math.min(60, Number(limit) || 18));
   maxBytes = Math.max(4096, Math.min(MAX_BYTES, Number(maxBytes) || MAX_BYTES));
   const result = { ...ref, project: '', title: '', messages: [], workspaceHints: [], truncated: false, indexed: false };
-  if (ref.kind === 'zcode' || ref.kind === 'cursor' || ref.kind === 'minimax') {
+  if (ref.kind === 'zcode' || ref.kind === 'cursor' || ref.kind === 'minimax' || ref.kind === 'antigravity') {
     const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(ref.file, { readOnly: true });
     try {
-      if (ref.kind === 'zcode') {
+      if (ref.kind === 'antigravity') {
+        const session = db.prepare('select title, preview, workspace_uris from conversation_summaries where conversation_id = ?').get(ref.id);
+        if (!session) throw new Error('指定的 Antigravity 会话不存在');
+        const userText = (content) => {
+          const raw = String(content || '');
+          const m = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+          return (m ? m[1] : raw).replace(/\s+/g, ' ').trim();
+        };
+        result.title = String(session.title || '').trim() || userText(session.preview).slice(0, 80);
+        result.project = normalizeWorkspace((() => {
+          try { const uris = JSON.parse(String(session.workspace_uris || '[]')); return Array.isArray(uris) && uris[0] ? uris[0] : ''; }
+          catch (_) { return ''; }
+        })());
+        if (result.project) result.indexed = true;
+        const transcript = (() => {
+          const slim = path.join(path.dirname(ref.file), 'brain', ref.id, '.system_generated', 'logs', 'transcript.jsonl');
+          if (fs.existsSync(slim)) return slim;
+          return path.join(path.dirname(ref.file), 'brain', ref.id, '.system_generated', 'logs', 'transcript_full.jsonl');
+        })();
+        let text = '';
+        try { text = fs.readFileSync(transcript, 'utf8'); } catch (_) { text = ''; }
+        const msgs = [];
+        for (const line of text.split(/\r?\n/)) {
+          let o; try { o = JSON.parse(line); } catch (_) { continue; }
+          if (o.type === 'USER_INPUT') {
+            const t = userText(o.content);
+            if (t) msgs.push({ role: 'user', text: t.length > maxBytes ? t.slice(-maxBytes) : t });
+          } else if (o.type === 'PLANNER_RESPONSE') {
+            const t = String(o.content || o.text || o.response || '').trim();
+            if (t) msgs.push({ role: 'assistant', text: t.length > maxBytes ? t.slice(-maxBytes) : t });
+          }
+        }
+        result.truncated = msgs.length > limit;
+        result.messages.push(...msgs.slice(-limit));
+      } else if (ref.kind === 'zcode') {
         const session = db.prepare('select directory,title from session where id=?').get(ref.id);
         if (!session) throw new Error('指定的 ZCode 会话不存在');
         result.project = session.directory || ''; result.title = session.title || '';
@@ -340,6 +374,25 @@ function safeEntry(root, relative) {
   } catch (_) { return null; }
 }
 
+function sessionFileRelative(root, candidate) {
+  if (!path.isAbsolute(candidate)) return '';
+  if (within(root, candidate)) return path.relative(root, candidate);
+  if (process.platform !== 'win32') return '';
+
+  // Git and the transcript can spell the worktree prefix differently (8.3 names).
+  // Match the prefix only. safeEntry still validates the original in-tree suffix.
+  let nativeRoot;
+  try { nativeRoot = fs.realpathSync.native(root); }
+  catch (_) { return ''; }
+  for (let parent = path.dirname(candidate); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+    try {
+      if (fs.lstatSync(parent).isSymbolicLink()) return '';
+      if (!path.relative(nativeRoot, fs.realpathSync.native(parent))) return path.relative(parent, candidate);
+    } catch (_) { return ''; }
+  }
+  return '';
+}
+
 function overview(session, workspace) {
   let location;
   try { location = navigationRoot(session, workspace); }
@@ -351,9 +404,7 @@ function overview(session, workspace) {
   const staged = gitAt(root, ['diff', '--cached', '--no-ext-diff', '--no-renames', '--name-only', '-z', '--diff-filter=ACMRT', '--']);
   const paths = new Map();
   let limited = session.truncated || staged.status !== 0 || Boolean(staged.error);
-  function add(candidate, reason) {
-    if (!path.isAbsolute(candidate) || !within(root, candidate)) return;
-    const relative = path.relative(root, candidate);
+  function add(relative, reason) {
     if (!relative || /[\x00-\x1f:]/.test(relative) || relative.split(path.sep).some(part => part.toLowerCase() === '.git')) return;
     const name = relative.split(path.sep).join('/');
     if (paths.has(name)) {
@@ -370,11 +421,11 @@ function overview(session, workspace) {
     paths.set(name, [reason]);
   }
   for (const hint of [...session.workspaceHints].reverse()) {
-    if (hint.file_path) add(localPath(hint.file_path), 'session');
+    if (hint.file_path) add(sessionFileRelative(root, localPath(hint.file_path)), 'session');
   }
   if (!staged.error && staged.status === 0) {
     for (const name of staged.stdout.split('\0').filter(Boolean)) {
-      add(path.join(root, name), 'staged');
+      add(path.relative(root, path.join(root, name)), 'staged');
     }
   }
   return {
@@ -416,14 +467,23 @@ function navigate(session, { workspace, scope, find = '' }) {
     if (!find) { results.push({ path: name }); return true; }
     const length = Math.min(NAV_FILE_BYTES, NAV_MAX_BYTES - bytes, entry.stat.size);
     if (length < entry.stat.size) limited = true;
-    const fd = fs.openSync(entry.real, 'r');
     const buffer = Buffer.alloc(length);
+    let fd, count;
     try {
-      bytes += fs.readSync(fd, buffer, 0, length, 0);
-    } finally { fs.closeSync(fd); }
-    if (buffer.includes(0)) return true;
-    const lines = buffer.toString('utf8').split(/\r?\n/);
-    if (length < entry.stat.size) lines.pop();
+      fd = fs.openSync(entry.real, 'r');
+      count = fs.readSync(fd, buffer, 0, length, 0);
+    } catch (error) {
+      // An editor can replace or lock one listed file between stat and read.
+      // Keep other Git results, but never report success for an explicit file.
+      if (!selected.stat.isDirectory() || !['EBUSY', 'ENOENT', 'EACCES', 'EPERM', 'EISDIR'].includes(error.code)) throw error;
+      limited = true;
+      return true;
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+    bytes += count;
+    if (count < length) limited = true;
+    if (buffer.subarray(0, count).includes(0)) return true;
+    const lines = buffer.toString('utf8', 0, count).split(/\r?\n/);
+    if (count < entry.stat.size) lines.pop();
     for (const [index, line] of lines.entries()) {
       if (!line.includes(find)) continue;
       if (results.length >= NAV_MAX_RESULTS) { limited = true; break; }
@@ -434,7 +494,10 @@ function navigate(session, { workspace, scope, find = '' }) {
   }
   if (selected.stat.isFile()) inspect(relative);
   else if (git) {
-    const listed = gitAt(root, ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', relative]);
+    const args = ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', relative];
+    let listed = gitAt(root, args);
+    // 仅超时重试一次，沿用同一范围、忽略规则和单次预算，绝不拼接失败时的部分输出。
+    if (listed.error?.code === 'ETIMEDOUT') listed = gitAt(root, args);
     if (listed.status !== 0 || listed.error) throw new Error('Git 文件列表超限或无法读取，请缩小 --scope');
     for (const name of new Set(listed.stdout.split('\0').filter(Boolean))) {
       if (!inspect(name)) break;

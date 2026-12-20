@@ -4,11 +4,14 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
+const { pathToFileURL } = require('node:url');
+const { dotSetup } = require('./dot-setup');
 const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = require('./config');
 const providers = require('./providers');
 const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
-const { errorKind, windowUnavailable, quotaWindows, walletIdentity } = require('../shared/usage');
+const { errorKind, windowUnavailable, quotaWindows, walletIdentity, quotaIntervalSec } = require('../shared/usage');
+const { quotaView } = require('./quota-freshness');
 const portraitState = require('../shared/portrait-state');
 const portraitGate = require('../shared/portrait-gate');
 const harnessKind = require('../shared/harness-kind');
@@ -117,26 +120,17 @@ function refreshComponentStatus() {
 const config = new JsonStore(path.join(userData, 'config.json'), defaultConfig);
 const state = new JsonStore(path.join(userData, 'state.json'), defaultState);
 config.load(); state.load();
-// 配置已加载：启动时就把设置里的 PM CLI 路径交给 project-status，
-// 之后每一次组建状态判断（含首次 refreshComponentStatus）都用它。
-// 没有配置路径、也没有全局/环境变量 CLI 时，用安装包内置的 PM 命令行（装完即用，离线可用）。
+// 部署和选择分开：即使本机已有全局 CLI，也要为离线和回退保留完整副本。
 projectStatus.setCliPath(config.data.pmCliPath);
-if (!projectStatus.pmCliAvailable() || path.dirname(path.dirname(projectStatus.cliPath())) === path.join(userData, 'pm-cli')) {
-  const bundled = components.installBundledPm({ resources: process.resourcesPath, userData });
-  if (bundled) {
-    if (!config.data.pmCliPath || path.dirname(path.dirname(config.data.pmCliPath)) === path.join(userData, 'pm-cli')) config.data.pmCliPath = bundled.cli;
-    config.save();
-    log('pm cli', 'bundled', bundled.version);
-  }
-}
-// 设置里若仍指向旧全局 project-team-pm，而本机已有 Schlenk，则改写到新入口并落盘。
 {
-  const migrated = projectStatus.migrateLegacyPmCliPath(config.data.pmCliPath || '');
-  if (migrated && migrated !== (config.data.pmCliPath || '')) {
+  const bundled = components.installBundledPm({ resources: process.resourcesPath, userData });
+  const custom = projectStatus.setBundledPm(bundled, userData);
+  const migrated = projectStatus.migrateLegacyPmCliPath(custom);
+  if (migrated !== (config.data.pmCliPath || '')) {
     config.data.pmCliPath = migrated;
     config.save();
-    log('pm cli', 'migrated-legacy', migrated);
   }
+  if (bundled) log('pm cli', 'bundled', bundled.version);
 }
 projectStatus.setCliPath(config.data.pmCliPath);
 // 首启向导取代了安装器里的功能勾选：老配置按已有标记视为已完成，新安装才跑向导
@@ -530,8 +524,9 @@ function quotaProjectRoot() {
 }
 function syncQuotaRoutes() {
   const zcodeProject = quotaProjectRoot();
-  const projectRoot = lockedProjectRoot() || zcodeProject;
-  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const codexProject = lockedProjectRoot() || '';
+  const projectRoot = codexProject || zcodeProject;
+  const next = detectQuotaRoutes(config.data, { home: homeDir(), projectRoot, projectRoots: { codex: codexProject, zcode: zcodeProject || projectRoot } });
   if (JSON.stringify(next) === JSON.stringify(quotaRoutes)) { pruneDisabledProviderState(); return false; }
   quotaRoutes = next;
   quotaRouteRevision++;
@@ -923,10 +918,18 @@ function pushData() {
   }
   const sources = enabledProviders();
   const quotaRoute = focusedQuotaRoute(character);
-  const usageRates = usageRate.rates(sources, config.data.refresh.intervalSec);
+  const intervalSec = config.data.refresh.intervalSec;
+  const rates = usageRate.rates(sources, intervalSec);
+  const { snapshots, usageRates } = typeof quotaView === 'function'
+    ? quotaView(sources, state.data.snapshots, rates, intervalSec)
+    : { snapshots: state.data.snapshots, usageRates: rates };
   if (!codexWorking) {
     for (const source of sources) {
-      if (source.type === 'codex' || (quotaRoute?.tool === 'codex' && source.id === quotaRoute.id)) delete usageRates[source.id];
+      const matchedCodexRelayRate = quotaRoute?.tool === 'codex' && quotaRoute.mode === 'matched'
+        && source.id === quotaRoute.id && source.type !== 'codex' && usageRates[source.id];
+      if (source.type === 'codex' || ((quotaRoute?.tool === 'codex' && source.id === quotaRoute.id) && !matchedCodexRelayRate)) {
+        delete usageRates[source.id];
+      }
     }
   }
   const portrait = currentPortraitState(character, sources);
@@ -968,7 +971,7 @@ function pushData() {
   const quotaIds = sources.filter((p) => toolBoundProviderAlive(p) && !idleProvider(p)).map((p) => p.id);
   const visibleNotifications = state.data.notifications.filter((n) => !n.providerId || enabledIds.has(n.providerId));
   const payload = {
-    snapshots: Object.fromEntries(Object.entries(state.data.snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
+    snapshots: Object.fromEntries(Object.entries(snapshots).filter(([id]) => enabledIds.has(id))), ledgers: state.data.ledgers, config: publicConfig(), activity: lastActivity, character, capabilities: liveCapabilities(),
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
     usageRates, quotaProviderIds: quotaIds, quotaRoute, hiddenProviderIds,
     quotaRoutes: Object.fromEntries(Object.entries(quotaRoutes).map(([tool, route]) => [tool, { mode: route.mode, id: route.id }])),
@@ -1268,7 +1271,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     const requestedSources = list.map((p) => JSON.stringify(p));
     const credentialRevisions = list.map(claudeCredentialRevision);
     const results = await Promise.all(list.map((p) => providers.fetchSnapshot(p, p.type === 'antigravity'
-      ? { wantModels, previousSnapshot: state.data.snapshots[p.id] } : { wantModels })));
+      ? { wantModels, force, previousSnapshot: state.data.snapshots[p.id] } : { wantModels })));
     syncQuotaRoutes();
     const active = enabledProviders();
     const activeById = new Map(active.map((provider) => [provider.id, provider]));
@@ -1412,7 +1415,7 @@ function scheduleRefresh() {
   clearTimeout(failRetryTimer); // 周期重排时丢掉旧补试，由下一轮刷新结果重新决定
   failRetryTimer = null;
   portraitRetrySources.clear();
-  const sec = Math.max(60, Number(config.data.refresh.intervalSec) || 300);
+  const sec = quotaIntervalSec(config.data.refresh.intervalSec);
   refreshTimer = setInterval(() => refreshAll({ reason: 'timer' }), sec * 1000);
 }
 
@@ -2241,17 +2244,6 @@ function syncCharRail() {
   refreshCharRail({ force: true });
 }
 
-function charRailRates(radar) {
-  const providers = enabledProviders();
-  if (!providers.length) return {};
-  const rates = usageRate.rates(providers, config.data.refresh.intervalSec);
-  const byHost = {};
-  for (const host of (radar && Array.isArray(radar.hosts) ? radar.hosts : [])) {
-    if (host && host.provider && rates[host.provider]) byHost[host.host] = rates[host.provider];
-  }
-  return byHost;
-}
-
 function hideCharRail(reason = '') {
   resetCharRailOverlay();
   clearCharRailPreview();
@@ -2282,7 +2274,7 @@ function hideCharRail(reason = '') {
  * focusedQuotaRoute 的 matched 源（例如 ZCode 实际用 Kimi K3 时是 Kimi API）。
  * 不改变其它宿主，也不写回 radar。
  */
-function charRailLiveInfo(host, projectRoot) {
+function charRailLiveInfo(host, projectRoot, snapshots = state.data.snapshots, routes = quotaRoutes) {
   if (!host) return null;
   const registry = harnessKind.harnessKind(host);
   const live = { host, harnessLabel: registry.label };
@@ -2295,7 +2287,7 @@ function charRailLiveInfo(host, projectRoot) {
       live.modelLabel = actual.label || foreground.label || '';
     } else if (foreground.label) live.modelLabel = foreground.label;
   }
-  const route = projectRoot ? detectQuotaRoutes(config.data, { home: homeDir(), projectRoot })[host] : quotaRoutes[host];
+  const route = routes[host];
   live.quotaMode = route?.mode;
   const provider = route && route.mode === 'matched' ? providerById(route.id) : null;
   if (!provider || provider.enabled === false) return live;
@@ -2305,7 +2297,7 @@ function charRailLiveInfo(host, projectRoot) {
   live.providerType = provider.type;
   live.sourceLabel = provider.name || provider.label || provider.id;
   live.sourceKind = badge ? badge.kind : null;
-  live.snapshot = state.data.snapshots[provider.id] || null;
+  live.snapshot = snapshots[provider.id] || null;
   live.lowBalance = Number(provider.lowBalance);
   live.warnPercent = Number(provider.warnPercent);
   return live;
@@ -2358,27 +2350,50 @@ async function refreshCharRail(options = {}) {
     let sessionTickets = [];
     try {
       if (root) {
+        const sameRepo = (a, b) => {
+          try {
+            const ga = projectTarget.gitCommonRoot(a);
+            const gb = projectTarget.gitCommonRoot(b);
+            return !!(ga && gb && ga === gb);
+          } catch (_) { return false; }
+        };
         sessionTickets = codexSessions.ticketItems({
-          home: codexHome(), projectRoot: root, now,
+          home: codexHome(), projectRoot: root, now, sameRepo,
         });
       }
     } catch (error) {
       log('codex sessions', error.message);
       sessionTickets = [];
     }
+    const sources = enabledProviders();
+    const intervalSec = config.data.refresh.intervalSec;
+    const view = quotaView(sources, state.data.snapshots, usageRate.rates(sources, intervalSec), intervalSec, now);
+    // 切到别的工具不会改变仍在执行的 Codex 的实际账户。只探测一次路由，
+    // 保留 provider 维度，不能先按 PM 雷达的默认 provider 把新账户的速率丢掉。
+    const liveHosts = new Set(currentHost ? [currentHost] : []);
+    if (runningRailHosts.includes('codex') || sessionTickets.some(item => item.host === 'codex')) liveHosts.add('codex');
+    const routes = root && liveHosts.size ? detectQuotaRoutes(config.data, { home: homeDir(), projectRoot: root }) : quotaRoutes;
+    // 普通执行也可以没有 PM 项目/宿主行。与额度路由共用同一会话目录和主会话选择口径，
+    // 只补值守条的事实，不把临时宿主写入雷达、通知或项目台账。
+    let railRadar = radar;
+    if (liveHosts.has('codex') && !radar.hosts?.some(host => host.host === 'codex')) {
+      const observed = harnessModel.read({ harness: 'codex', home: homeDir(), projectRoot: root, latestMain: !root,
+        dirs: { codexSessionsDir: path.join(codexHome(), 'sessions') } });
+      const codex = harnessModel.applyHosts([{ host: 'codex', label: 'Codex' }], observed ? [observed] : []);
+      railRadar = { ...radar, hosts: [...(radar.hosts || []), ...codex] };
+    }
     const model = charrail.buildRail({
-      radar, rates: charRailRates(radar), now, currentHost, activityByHost, runningHosts: runningRailHosts,
+      radar: railRadar, ratesByProvider: view.usageRates, now, currentHost, activityByHost, runningHosts: runningRailHosts,
       sessionTickets,
       knownCharacters: rosterCharacters(),
       // 悬停卡需要区分「已锁定」与「跟随最近输入」，不能只显示项目名。
       projectMode: lockRoot ? 'locked' : 'auto',
       projectLocked: !!lockRoot,
-      sourceLabels: Object.fromEntries(enabledProviders().map((provider) => [provider.id, provider.name || provider.label || provider.id])),
+      sourceLabels: Object.fromEntries(sources.map((provider) => [provider.id, provider.name || provider.label || provider.id])),
       // providerId → TYPE_META.family；buildRail 把它写成 quotaSourceKind（官方/API/中转）。
-      sourceKinds: Object.fromEntries(enabledProviders().map((provider) => [provider.id,
+      sourceKinds: Object.fromEntries(sources.map((provider) => [provider.id,
         (providers.TYPE_META[provider.type] || {}).family || null])),
-      // 当前宿主用实时 matched 源和快照，覆盖 PM radar 的配置默认；其它宿主不受影响。
-      live: charRailLiveInfo(currentHost, root),
+      liveByHost: Object.fromEntries([...liveHosts].map(host => [host, charRailLiveInfo(host, root, view.snapshots, routes)])),
     });
     // 角色立绘路径由主进程统一给出（含 asar 包内路径与用户自定义图），渲染层不再维护易漏的白名单。
     model.characterImages = characterImages();
@@ -3566,6 +3581,7 @@ function transcriptDirs(kind, cfg = config.data) {
   if (kind === 'workbuddy') return [(cfg.agents || []).find(a=>a.id==='workbuddy')?.sessionHome || process.env.WORKBUDDY_HOME || path.join(homeDir(), '.workbuddy')];
   if (kind === 'zcode') return [(cfg.activity || {}).zcodeDir || process.env.ZCODE_HOME || path.join(homeDir(), '.zcode')];
   if (kind === 'minimax') return [((AGENT_PRESETS.find((a) => a.id === 'minimax-code') || {}).sessionDb) || path.join(homeDir(), '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite')];
+  if (kind === 'antigravity') return [((cfg.agents || []).find((a) => a.id === 'antigravity' && a.sessionDb) || AGENT_PRESETS.find((a) => a.id === 'antigravity') || {}).sessionDb || path.join(homeDir(), '.gemini', 'antigravity', 'conversation_summaries.db')];
   if (kind === 'qoder') return [((cfg.agents || []).find((a) => a.id === 'qoder' && a.dir) || AGENT_PRESETS.find((a) => a.id === 'qoder') || {}).dir || path.join(homeDir(), '.qoder-cn', 'projects')];
   return activity.detectClaudeDirs(cfg.activity || {});
 }
@@ -3922,10 +3938,12 @@ async function pasteTo(hwnd, text, stopped = () => false) {
 }
 function launchCurrent() { if (!canUseHandoff() && !canUsePm()) return openSettings('providers'); launchFor(launchCharacterFor(currentCharacter || resolveCharacter())); }
 
-function setAppearance(patch) {
-  const before = { ...config.data.appearance };
-  Object.assign(config.data.appearance, patch);
-  config.saveSoon();
+function setAppearance(patch, committedBefore) {
+  const before = committedBefore || { ...config.data.appearance };
+  if (!committedBefore) {
+    Object.assign(config.data.appearance, patch);
+    config.saveSoon();
+  }
   if (petWin) {
     if (patch.scale !== undefined && patch.scale !== before.scale) {
       const { width, height } = winSizeForScale(patch.scale);
@@ -4428,6 +4446,17 @@ ipcMain.on('settings:close-confirm', (e) => {
 ipcMain.on('open-agent-map', () => openAgentMap());
 // 在线更新只对设置窗口开放：状态、检查、下载、重启安装。状态变化由 updater 订阅推给设置页。
 const fromSettingsWindow = (e) => !!settingsWin && !settingsWin.isDestroyed() && e.sender === settingsWin.webContents;
+function settingsDot(e, enable) {
+  const page = pathToFileURL(path.join(ROOT, 'src', 'renderer', 'settings.html')).href;
+  if (!fromSettingsWindow(e) || !e.senderFrame || e.senderFrame !== e.sender.mainFrame ||
+      e.senderFrame.url.split(/[?#]/)[0] !== page) throw new Error('仅设置窗口可管理 Dot');
+  return dotSetup({
+    bundle: path.join(app.isPackaged ? process.resourcesPath : path.join(ROOT, 'vendor'), 'pm-dot'),
+    activeCli: projectStatus.cliPath(), globalCli: projectStatus.globalSchlenkCli(), home: homeDir(),
+  }, enable);
+}
+ipcMain.handle('dot:status', e => settingsDot(e, false));
+ipcMain.handle('dot:enable', e => settingsDot(e, true));
 ipcMain.handle('update:state', (e) => {
   if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可查看更新');
   return updaterController().state();
@@ -4462,7 +4491,7 @@ ipcMain.handle('environment:scan', async (e, draft) => {
   const zcodeProject = quotaProjectRoot();
   const projectRoot = lockedProjectRoot() || zcodeProject || (canUsePm() && currentProjectWorkspace()?.project) || '';
   const home = homeDir();
-  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { zcode: zcodeProject || projectRoot } });
+  const routes = detectQuotaRoutes(next, { home, projectRoot, projectRoots: { codex: lockedProjectRoot() || '', zcode: zcodeProject || projectRoot } });
   const kinds = [...new Set(definitions.map(t => t.transcript).filter(Boolean))];
   const readable = await Promise.all(kinds.map(async kind => {
     const dirs = transcriptDirs(kind, next);
@@ -4584,19 +4613,24 @@ ipcMain.handle('config:set', (e, next) => {
     rest.providersSeen = [...new Set([...(config.data.providersSeen || []), ...(rest.providersSeen || []), 'antigravity'])];
   }
   delete rest.providersOff; // 墓碑只认主进程这一份，渲染端整份回写不覆盖
-  config.data = deepMerge(config.data, rest);
-  applyProviderEnabled(beforeEnabled);
-  if (next.features && typeof next.features.handoff === 'boolean' && !next.components) {
-    config.data.components.handoff = next.features.handoff;
+  const previous = config.data;
+  try {
+    config.data = deepMerge(JSON.parse(JSON.stringify(previous)), rest);
+    applyProviderEnabled(beforeEnabled);
+    if (next.features && typeof next.features.handoff === 'boolean' && !next.components) {
+      config.data.components.handoff = next.features.handoff;
+    }
+    config.data.components = components.componentSettings(config.data);
+    config.data.features.handoff = config.data.components.handoff;
+    if (appearance) Object.assign(config.data.appearance, appearance);
+    if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  } catch (error) {
+    config.data = previous;
+    throw error;
   }
-  config.data.components = components.componentSettings(config.data);
-  config.data.features.handoff = config.data.components.handoff;
-  // 设置页填的 PM CLI 路径：先交给 project-status，下面的组建状态重算才会用它。
   if (next.pmCliPath !== undefined) projectStatus.setCliPath(next.pmCliPath);
   if (previousProviders) resetChangedQuotaSources(previousProviders);
-  // 先保留原外观，让 setAppearance 能比较前后值并真正改变窗口大小。
-  if (appearance) setAppearance(appearance);
-  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  if (appearance) setAppearance(appearance, previous.appearance);
   if (next.autostart !== undefined && !dataDirArg) setAutostart(next.autostart);
   if (next.refresh) scheduleRefresh();
   if (next.notify && charRailBubbles.length) { clearCharRailConversation(); sendCharRailData(); }
@@ -4619,8 +4653,12 @@ ipcMain.handle('providers:auto-restore', (e, id) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可恢复自动');
   const key = typeof id === 'string' ? id : '';
   if (!key) throw new Error('缺少额度源 id');
+  const previousOff = config.data.providersOff;
   config.data.providersOff = providersOff().filter((x) => x !== key);
-  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  if (!config.save()) {
+    config.data.providersOff = previousOff;
+    throw new Error('设置未能写入，请检查本机文件是否可写');
+  }
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
   return config.data;
@@ -4634,12 +4672,18 @@ ipcMain.handle('providers:toggle', (e, payload) => {
   if (!id) throw new Error('缺少额度源 id');
   const p = (config.data.providers || []).find((x) => x && x.id === id);
   if (!p) throw new Error('找不到这个额度源');
+  const previousEnabled = p.enabled;
+  const previousOff = config.data.providersOff;
   p.enabled = enabled;
   const off = new Set(providersOff());
   if (enabled) off.delete(id); else off.add(id);
   const ids = new Set((config.data.providers || []).map((x) => x && x.id).filter(Boolean));
   config.data.providersOff = [...off].filter((x) => ids.has(x));
-  if (!config.save()) throw new Error('设置未能写入，请检查本机文件是否可写');
+  if (!config.save()) {
+    p.enabled = previousEnabled;
+    config.data.providersOff = previousOff;
+    throw new Error('设置未能写入，请检查本机文件是否可写');
+  }
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
   return config.data;
@@ -4685,18 +4729,26 @@ ipcMain.handle('import:run', async (e, payload) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可运行导入');
   const ids = payload && Array.isArray(payload.ids) ? payload.ids.filter((id) => typeof id === 'string') : [];
   const replace = !!(payload && payload.replace === true);
-  const result = importers.applyPlan(ids, { ...importPlanOptions(), overwrite: replace, config: config.data });
+  const previous = config.data;
+  const draft = JSON.parse(JSON.stringify(previous));
+  const result = importers.applyPlan(ids, { ...importPlanOptions(), overwrite: replace, config: draft });
   // 显式导入的源不再算「用户停用过」：从墓碑里去掉。
   const imported = [...(result.added || []), ...(result.updated || [])];
-  if (imported.length) config.data.providersOff = providersOff().filter((id) => !imported.includes(id));
-  config.save();
+  if (imported.length) draft.providersOff = providersOff().filter((id) => !imported.includes(id));
+  config.data = draft;
+  if (!config.save()) {
+    config.data = previous;
+    throw new Error('导入结果未能写入，请检查本机文件是否可写后重试');
+  }
   importSummaryCache = null;
   pushData();
   // 用户点了导入：立刻拉一次额度，别让新启用的源空着等下一轮定时刷新。
   // 不 await（IPC 立即返回摘要），刷新失败也不影响本次导入结果。
   try { refreshAll({ force: true, reason: 'import' }).catch(() => {}); } catch (_) { /* 刷新失败不影响导入结果 */ }
-  importSummaryCache = await readImportSummary();
-  return { ...importSummaryCache, added: result.added, updated: result.updated, skipped: result.skipped || [] };
+  let summary;
+  try { summary = importSummaryCache = await readImportSummary(); }
+  catch (_) { summary = { error: '导入已保存，请重新扫描以刷新列表' }; }
+  return { ...summary, added: result.added, updated: result.updated, skipped: result.skipped || [] };
 });
 ipcMain.handle('meta', () => ({ types: providers.TYPE_META, harnessKinds: harnessKind.all(), characters: allCharacters(), characterImages: characterImages(), userData, root: ROOT, components: componentStatus, setupNeeded: !config.data.setupWizardDone, snapAvailable: winsnap.available(), version: app.getVersion(), electron: process.versions.electron }));
 ipcMain.handle('state:get', () => state.data);
@@ -4856,7 +4908,7 @@ app.on('before-quit', () => { quitting = true; stopUpdateChecks?.(); closePanel(
 
 app.whenReady().then(() => {
   updateScreenAreas();
-  const firstRun = !config.data.setupWizardDone;
+  const firstRun = !config.data.setupWizardDone && !config.data.setupGuideSeen;
   if (firstRun) { config.data.firstRunDone = true; config.save(); }
   // 内置扩展「装完即配好」：基础包已带 payload，启动时部署到 userData/components。
   // 只在全新安装首启自动启用本次真正部署成功的组件；升级用户只补装缺失文件、不动既有开关。
@@ -4893,7 +4945,6 @@ app.whenReady().then(() => {
   // 所以先把「已看过引导」落盘。只置 setupGuideSeen，setupWizardDone 仍由 autoImportOnFirstRun 负责；
   // 引导随时可从「设置 → 常规 → 新手引导」重开。
   if (firstRun) { config.data.setupGuideSeen = true; config.save(); }
-  // 设置页还没有 import tab，会按现有规则回落到 providers；首次启动先把落点定在新的导入页。
   if (firstRun) openSettings('import');
   checkActivity();
   // 首次：只把本机装了的预设 agent 加进来
@@ -4901,6 +4952,8 @@ app.whenReady().then(() => {
     // 探测刚跑完，30s 的角色/启动缓存要失效，否则本机刚装上的工具进不了菜单。
     charCache = null; launchCache = null;
     // 自动导入必须在探测之后（要拿工具预设的安装结果）、在老配置补预设之前（避免同一条加两遍）。
+    // 上次在探测结束前退出时，只续跑导入，不再打开设置或重新启用组件。
+    const firstRun = !config.data.setupWizardDone;
     autoImportOnFirstRun(firstRun);
     syncConfiguredUsage();
     if (config.data.agents) {

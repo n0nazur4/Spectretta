@@ -6,6 +6,63 @@ const os = require('node:os');
 const path = require('node:path');
 const { defaultConfig } = require('../src/main/config');
 const { filesForRelease, scanRelease } = require('./release-files');
+if (process.argv[2] === '--packed-smoke') {
+  const [, , , exe, profile, mode] = process.argv;
+  if (!exe || !profile || !['fresh', 'upgrade'].includes(mode)) {
+    throw new Error('Usage: node scripts/test-release.js --packed-smoke <exe> <new-profile> fresh|upgrade');
+  }
+  runPackedSmoke(path.resolve(exe), path.resolve(profile), mode);
+  return;
+}
+
+function runPackedSmoke(exe, profile, mode) {
+  const { spawnSync } = require('node:child_process');
+  // Require a new directory so the smoke run cannot consume or overwrite a real profile.
+  fs.mkdirSync(profile);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-smoke-home-'));
+  const roaming = path.join(home, 'AppData', 'Roaming');
+  const local = path.join(home, 'AppData', 'Local');
+  const temp = path.join(home, 'Temp');
+
+  try {
+    for (const dir of [roaming, local, temp]) fs.mkdirSync(dir, { recursive: true });
+    // Carry only Windows runtime settings into Electron, excluding host CLI paths and credentials.
+    const env = {
+      SystemRoot: process.env.SystemRoot, SystemDrive: process.env.SystemDrive,
+      ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
+      // A clean PATH also keeps the Claude importer from enumerating real WSL users via reg.exe.
+      PATH: home, ProgramFiles: path.join(home, 'Programs'),
+      USERPROFILE: home, HOME: home, APPDATA: roaming, LOCALAPPDATA: local,
+      TEMP: temp, TMP: temp,
+      HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1',
+    };
+    const disabled = { modelApi: false, handoff: false, pm: false };
+    const configFile = path.join(profile, 'config.json');
+    if (mode === 'upgrade') {
+      fs.writeFileSync(configFile, JSON.stringify({ firstRunDone: true, components: disabled }));
+    }
+
+    const args = ['--data-dir=' + profile, '--smoke-test', '--proxy-server=http://127.0.0.1:1'];
+    if (mode === 'upgrade') args.push('--smoke-upgrade');
+    const result = spawnSync(exe, args, { env, cwd: home, stdio: 'inherit', timeout: 60000 });
+    const reportFile = path.join(profile, 'smoke-report.json');
+    assert.ifError(result.error);
+    assert.ok(fs.existsSync(reportFile), 'Electron did not write a smoke report, exit status ' + result.status);
+    const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+    console.log(JSON.stringify(report, null, 2));
+    assert.equal(result.status, 0, report.error);
+    assert.equal(report.ok, true);
+    assert.equal(report.mode, mode);
+    if (mode === 'upgrade') {
+      const saved = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      assert.deepEqual(saved.components, disabled);
+      assert.ok(!saved.autoImport);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
 test('fresh installs require explicit provider and paid quip opt-in', () => {
   const config = defaultConfig();
   // Qoder 是本地只读日志源：不需要 Key/令牌、不联网，默认启用不涉及代用户开通付费服务。
@@ -18,6 +75,10 @@ test('release allowlist has assets and launcher but excludes history and private
   const files = filesForRelease(root);
   assert.ok(files.includes('assets/characters/zcode.png'));
   assert.ok(files.includes('scripts/start.ps1'));
+  for (const file of ['scripts/schlenk-package.js', 'scripts/schlenk-install.cjs',
+    'vendor/schlenk/schlenk-0.5.1.tgz', 'vendor/schlenk/SHA256SUMS.txt']) {
+    assert.ok(files.includes(file), 'source package must support offline builds with ' + file);
+  }
   assert.ok(files.includes('src/main/smoke-test.js'));
   for (const script of require('../package.json').scripts.test.split(/\s+/).filter(arg => arg.startsWith('scripts/'))) {
     assert.ok(files.includes(script), 'source package must contain the npm test entry ' + script);
@@ -38,6 +99,15 @@ test('installer keeps no feature questionnaire; the app owns setup and skill dep
   assert.equal(fs.existsSync(path.join(root, 'build/keytest.ps1')), false);
   const files = filesForRelease(root);
   assert.equal(files.some((f) => /quota-installer|keytest/.test(f)), false);
+});
+test('installer logs bounded shortcut-helper errors and keeps failing the install', () => {
+  const root = path.resolve(__dirname, '..');
+  const nsh = fs.readFileSync(path.join(root, 'build/installer.nsh'), 'utf8');
+  assert.match(nsh, /nsExec::ExecToStack/);
+  assert.match(nsh, /Pop \$R0\r?\n\s*Pop \$R1/);
+  assert.match(nsh, /StrCpy \$R2 \$R1 768/);
+  assert.match(nsh, /FileOpen \$R5 "\$TEMP\\Spectretta-install-error\.log" w/);
+  assert.match(nsh, /SetErrorLevel 2\s+Abort/);
 });
 test('release scan blocks real-looking tokens and local paths without echoing their values', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-pet-release-'));
@@ -278,49 +348,102 @@ test('junction builds stage locked production packages including nested versions
   assert.equal(fs.existsSync(path.join(staged, 'dev-only')), false);
   assert.equal(config.directories.output, 'dist');
 });
-test('Windows upgrade migrates only owned shortcuts and preserves the startup choice', { skip: process.platform !== 'win32' }, t => {
+function runWindowsPowerShell(script, env = {}, cwd) {
   const { execFileSync } = require('node:child_process');
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-links-'));
+  const native = path.join(process.env.SystemRoot, 'Sysnative', 'WindowsPowerShell/v1.0/powershell.exe');
+  const powershell = fs.existsSync(native) ? native : 'powershell.exe';
+  const setup = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  ].join('\n');
+  return execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+    Buffer.from(setup + '\n' + script, 'utf16le').toString('base64')], {
+    windowsHide: true, timeout: 25000, encoding: 'utf8', stdio: 'pipe', cwd, env: { ...process.env, ...env },
+  }).trim();
+}
+
+test('shortcut helper Add-Type ignores System.dll in its invocation directory', { skip: process.platform !== 'win32' }, t => {
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-plugin-cwd-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const pluginDirectory = path.join(fixture, 'plugins');
+  fs.mkdirSync(pluginDirectory);
+  fs.writeFileSync(path.join(pluginDirectory, 'System.dll'), 'not a managed assembly');
+  const env = {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_PLUGIN_DIRECTORY: pluginDirectory,
+    SPECTRETTA_INSTALL_ROOT: path.join(fixture, 'missing install'),
+    SPECTRETTA_DESKTOP: path.join(fixture, 'Desktop'),
+    SPECTRETTA_PROGRAMS: path.join(fixture, 'Programs'),
+    SPECTRETTA_STARTUP: path.join(fixture, 'Startup'),
+  };
+  for (const mode of ['Stop', 'Migrate', 'Uninstall']) {
+    const script = [
+      '$ErrorActionPreference = \'Stop\'',
+      '[Environment]::CurrentDirectory = $env:SPECTRETTA_PLUGIN_DIRECTORY',
+      'Set-Location -LiteralPath $env:SPECTRETTA_PLUGIN_DIRECTORY',
+      `& $env:SPECTRETTA_LINK_HELPER -Mode ${mode} -InstallRoot $env:SPECTRETTA_INSTALL_ROOT -Desktop $env:SPECTRETTA_DESKTOP -Programs $env:SPECTRETTA_PROGRAMS -Startup $env:SPECTRETTA_STARTUP`,
+    ].join('\n');
+    runWindowsPowerShell(script, env, pluginDirectory);
+  }
+  assert.equal(fs.existsSync(env.SPECTRETTA_INSTALL_ROOT), false);
+  assert.equal(fs.existsSync(env.SPECTRETTA_DESKTOP), false);
+  assert.equal(fs.existsSync(env.SPECTRETTA_PROGRAMS), false);
+  assert.equal(fs.existsSync(env.SPECTRETTA_STARTUP), false);
+});
+
+test('Windows upgrade migrates only owned shortcuts and preserves the startup choice', { skip: process.platform !== 'win32' }, t => {
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-links-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const helper = path.resolve(__dirname, 'install-shortcuts.ps1');
   const script = [
-    "$ErrorActionPreference = 'Stop'",
     "$root = $env:SPECTRETTA_LINK_FIXTURE",
-    "$app = Join-Path $root 'Installed app'",
-    "$other = Join-Path $root 'Other app'",
-    "$desktop = Join-Path $root 'Desktop'",
+    // U+20BB7 also exercises characters outside the Chinese Windows ANSI code page.
+    "$app = Join-Path $root '已安装 app 𠮷'",
+    "$other = Join-Path $root '另一套 app'",
+    "$desktop = Join-Path $root '桌面 Desktop'",
     "$programs = Join-Path $root 'Programs'",
     "$startup = Join-Path $root 'Startup'",
     "foreach ($dir in @($app, $other, $desktop, $programs, $startup)) { [void][IO.Directory]::CreateDirectory($dir) }",
-    "$old = Join-Path $app 'AI桌宠.exe'",
+    "$old = Join-Path $app 'ToolPerch.exe'",
     "$new = Join-Path $app 'Spectretta.exe'",
-    "$foreign = Join-Path $other 'AI桌宠.exe'",
-    "foreach ($exe in @($old, $new, $foreign)) { [IO.File]::WriteAllText($exe, 'fixture') }",
-    "$ws = New-Object -ComObject WScript.Shell",
-    "function Make-Link($dir,$name,$target,$argsText='') { $lnk=$ws.CreateShortcut((Join-Path $dir ($name+'.lnk'))); $lnk.TargetPath=$target; $lnk.Arguments=$argsText; $lnk.Save() }",
-    "$params = @{ InstallRoot=$app; Desktop=$desktop; Programs=$programs; Startup=$startup }",
+    "$foreign = Join-Path $other 'ToolPerch.exe'",
+    "foreach ($exe in @($old, $new, $foreign)) { [IO.File]::Copy((Join-Path $env:SystemRoot 'System32/ping.exe'), $exe) }",
+    "$shell = New-Object -ComObject Shell.Application",
+    "$fs = New-Object -ComObject Scripting.FileSystemObject",
+    "$shortApp = $fs.GetFolder($app).ShortPath",
+    "if ($env:SPECTRETTA_REQUIRE_SHORT_PATH -and $shortApp -eq $app) { throw 'TEMP did not provide a short alias' }",
+    "if ($shortApp -ne $app) { Write-Output 'Verified short alias for shortcut fixture' }",
+    "$params = @{ InstallRoot=$shortApp; Desktop=$desktop; Programs=$programs; Startup=$startup }",
+    // Initialize the Unicode writer on empty fixture folders. Read back via Explorer's separate API.
+    "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
+    "function Make-Link($dir,$name,$target,$argsText='') {",
+    "  $lnk=[Spectretta.Shortcut]::new((Join-Path $dir ($name+'.lnk')))",
+    "  $lnk.TargetPath=$target",
+    "  $lnk.Arguments=$argsText",
+    "  $lnk.Save((Split-Path -Parent $target),$target,$name)",
+    "}",
+    "function Read-Link($dir,$name) { $shell.NameSpace($dir).ParseName($name+'.lnk').GetLink }",
     "Make-Link $desktop 'ToolPerch' $old",
     "Make-Link $desktop 'AI 桌宠' $foreign",
     "Make-Link $desktop 'Spectretta' $new",
     "Make-Link $programs 'ToolPerch' $old",
     "Make-Link $programs 'AI 桌宠' $old",
     "Make-Link $programs 'Spectretta' $new",
-    "Make-Link $startup 'AI 桌宠' $old '--startup'",
+    "Make-Link $startup 'AI 桌宠' (Join-Path $shortApp 'ToolPerch.exe') '--startup --profile=𠮷'",
     "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
+    "$params.InstallRoot = $app",
     "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
-    "foreach ($dir in @($desktop,$programs,$startup)) { $p=Join-Path $dir 'Spectretta.lnk'; if(!(Test-Path $p) -or $ws.CreateShortcut($p).TargetPath -ine $new){throw 'Missing new shortcut'} }",
-    "if ($ws.CreateShortcut((Join-Path $startup 'Spectretta.lnk')).Arguments -ne '--startup') { throw 'Lost startup arguments' }",
+    "foreach ($dir in @($desktop,$programs,$startup)) { if((Read-Link $dir 'Spectretta').Path -ine $new){throw 'Missing new shortcut'} }",
+    "if ((Read-Link $startup 'Spectretta').Arguments -ne '--startup --profile=𠮷') { throw 'Lost startup arguments' }",
     "if ((Get-ChildItem $programs).Count -ne 1 -or (Get-ChildItem $startup).Count -ne 1) { throw 'Duplicate legacy links' }",
-    "if ($ws.CreateShortcut((Join-Path $desktop 'AI 桌宠.lnk')).TargetPath -ine $foreign) { throw 'Foreign shortcut was modified' }",
+    "if ((Read-Link $desktop 'AI 桌宠').Path -ine $foreign) { throw 'Foreign shortcut was modified' }",
     "& $env:SPECTRETTA_LINK_HELPER -Mode Uninstall @params",
     "& $env:SPECTRETTA_LINK_HELPER -Mode Migrate @params",
     "if ((Get-ChildItem $startup | Measure-Object).Count) { throw 'Startup should remain off' }",
   ].join('\n');
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
-    Buffer.from(script, 'utf16le').toString('base64')], {
-    windowsHide: true, timeout: 15000, stdio: 'pipe',
-    env: { ...process.env, SPECTRETTA_LINK_FIXTURE: fixture, SPECTRETTA_LINK_HELPER: helper },
-  });
+  const result = runWindowsPowerShell(script, { SPECTRETTA_LINK_FIXTURE: fixture, SPECTRETTA_LINK_HELPER: helper });
+  if (result) t.diagnostic(result);
 });
 
 test('transfer component contains the shared scripts and styles referenced by its HTML', () => {
@@ -334,9 +457,9 @@ test('transfer component contains the shared scripts and styles referenced by it
 
 
 test('installer stops only legacy processes under its installation directory', { skip: process.platform !== 'win32' }, async t => {
-  const { spawn, execFileSync } = require('node:child_process');
+  const { spawn } = require('node:child_process');
   const { once } = require('node:events');
-  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-process-'));
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-process-'));
   const children = [];
   t.after(async () => {
     await Promise.all(children.map(async child => {
@@ -347,21 +470,37 @@ test('installer stops only legacy processes under its installation directory', {
     }));
     fs.rmSync(fixture, { recursive: true, force: true });
   });
-  for (const name of ['upgrade', 'unrelated']) {
-    const dir = path.join(fixture, name);
+  const owned = path.join(fixture, '要升级的 app');
+  const foreign = path.join(fixture, '另一个 app');
+  const exeName = 'AI桌宠.exe';
+  for (const dir of [owned, foreign]) {
     fs.mkdirSync(dir);
-    const file = path.join(dir, 'AI桌宠.exe');
-    fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'ping.exe'), file);
-    const child = spawn(file, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
+    fs.copyFileSync(path.join(process.env.SystemRoot, 'System32', 'ping.exe'), path.join(dir, exeName));
+  }
+  const short = runWindowsPowerShell([
+    "$fs = New-Object -ComObject Scripting.FileSystemObject",
+    "$fs.GetFile($env:SPECTRETTA_PROCESS_EXE).ShortPath",
+  ].join('\n'), { SPECTRETTA_PROCESS_EXE: path.join(owned, exeName) });
+  if (process.env.SPECTRETTA_REQUIRE_SHORT_PATH) assert.notEqual(short.toLowerCase(), path.join(owned, exeName).toLowerCase());
+  if (short.toLowerCase() !== path.join(owned, exeName).toLowerCase()) t.diagnostic('Verified short alias for process fixture');
+
+  async function startFixture(executable) {
+    const child = spawn(executable, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
     children.push(child);
     await once(child, 'spawn');
+    return child;
   }
-  const stopped = once(children[0], 'exit');
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-    path.resolve(__dirname, 'install-shortcuts.ps1'), '-Mode', 'Stop', '-InstallRoot', path.join(fixture, 'upgrade')],
-  { windowsHide: true, timeout: 15000, stdio: 'pipe' });
-  // Resolves only when the matching process has actually exited.
-  assert.throws(() => process.kill(children[0].pid, 0), { code: 'ESRCH' });
-  await stopped;
-  assert.doesNotThrow(() => process.kill(children[1].pid, 0));
+
+  const unrelated = await startFixture(path.join(foreign, exeName));
+  for (const [executable, installRoot] of [[short, owned], [path.join(owned, exeName), path.dirname(short)]]) {
+    const matching = await startFixture(executable);
+    const stopDeadline = AbortSignal.timeout(30000);
+    const stopped = once(matching, 'exit', { signal: stopDeadline });
+    runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+      SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+      SPECTRETTA_INSTALL_ROOT: installRoot,
+    });
+    await stopped;
+    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+  }
 });

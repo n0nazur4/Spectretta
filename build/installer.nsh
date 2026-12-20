@@ -11,16 +11,24 @@
   ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
     StrCpy $R9 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   ${EndIf}
-  nsExec::ExecToLog '"$R9" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Spectretta-shortcuts.ps1" -Mode ${MODE} -InstallRoot "$INSTDIR" -Desktop "$DESKTOP" -Programs "$SMPROGRAMS" -Startup "$SMSTARTUP"'
+  nsExec::ExecToStack '"$R9" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\Spectretta-shortcuts.ps1" -Mode ${MODE} -InstallRoot "$INSTDIR" -Desktop "$DESKTOP" -Programs "$SMPROGRAMS" -Startup "$SMSTARTUP"'
   Pop $R0
+  Pop $R1
   ${If} $R0 != 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "无法更新此安装目录的进程或快捷方式。请退出桌宠，检查权限后重试。" /SD IDOK
+    StrCpy $R2 $R1 768
+    ClearErrors
+    FileOpen $R5 "$TEMP\Spectretta-install-error.log" w
+    FileWrite $R5 "Mode=${MODE}$\r$\nExitCode=$R0$\r$\nError (first 768 chars)$\r$\n$R2$\r$\n"
+    FileClose $R5
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法更新此安装目录的进程或快捷方式。请退出桌宠，检查权限后重试。诊断日志：$TEMP\Spectretta-install-error.log" /SD IDOK
     SetErrorLevel 2
     Abort
   ${EndIf}
 !macroend
 
 !ifndef BUILD_UNINSTALLER
+; Keep electron-builder's default Run checkbox and launch-as-user behavior.
+!define MUI_FINISHPAGE_TEXT "首次启动会自动导入本机账号和 AI 工具。$\r$\n$\r$\n如需用 Dot 接收 Schlenk 任务，请在「设置 → 快速设置」中启用并配对。"
 Var AipetDisableHandoff
 Var SpectrettaLegacyCommand
 Var SpectrettaLegacyKey
@@ -39,16 +47,31 @@ FunctionEnd
 
   !ifndef BUILD_UNINSTALLER
     ; Earlier uninstallers use WMI or terminate by executable name. Only bypass one
-    ; registered to this exact legacy installation. Keep the registration on failure.
+    ; registered to this exact legacy installation, including its 8.3 alias.
     ReadRegStr $R1 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" InstallLocation
-    ${If} $R1 == $INSTDIR
+    System::Call 'kernel32::GetLongPathNameW(w "$INSTDIR", w .r14, i ${NSIS_MAX_STRLEN}) i.r13'
+    ${If} $R3 == 0
+    ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+      StrCpy $R4 "$INSTDIR"
+    ${EndIf}
+    System::Call 'kernel32::GetLongPathNameW(w "$R1", w .r15, i ${NSIS_MAX_STRLEN}) i.r13'
+    ${If} $R3 == 0
+    ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+      StrCpy $R5 $R1
+    ${EndIf}
+    ${If} $R5 == $R4
     ${AndIf} ${FileExists} "$INSTDIR\resources\app.asar"
       ReadRegStr $R1 SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" UninstallString
       ${If} $R1 != ""
         !insertmacro GetInQuotes $R2 "$R1"
-        ${If} $R2 == "$INSTDIR\Uninstall AI桌宠.exe"
-        ${OrIf} $R2 == "$INSTDIR\Uninstall AI 桌宠.exe"
-        ${OrIf} $R2 == "$INSTDIR\Uninstall ToolPerch.exe"
+        System::Call 'kernel32::GetLongPathNameW(w "$R2", w .r15, i ${NSIS_MAX_STRLEN}) i.r13'
+        ${If} $R3 == 0
+        ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+          StrCpy $R5 $R2
+        ${EndIf}
+        ${If} $R5 == "$R4\Uninstall AI桌宠.exe"
+        ${OrIf} $R5 == "$R4\Uninstall AI 桌宠.exe"
+        ${OrIf} $R5 == "$R4\Uninstall ToolPerch.exe"
           StrCpy $SpectrettaLegacyUninstaller $R2
           StrCpy $SpectrettaLegacyCommand $R1
           StrCpy $SpectrettaLegacyKey "${UNINSTALL_REGISTRY_KEY}"
@@ -74,6 +97,25 @@ FunctionEnd
   StrCpy $SpectrettaLegacyCommand ""
   !insertmacro runShortcutHelper Migrate
   SetOutPath "$INSTDIR"
+  DetailPrint "正在检查 Schlenk 更新…"
+  ReadEnvStr $R3 ELECTRON_RUN_AS_NODE
+  System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", w "1") i.r14'
+  ${If} $R4 != 0
+    nsExec::ExecToStack /TIMEOUT=40000 '"$appExe" "$INSTDIR\resources\schlenk-install.cjs"'
+    Pop $R0
+    Pop $R1
+    ${If} $R3 == ""
+      System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", p 0)'
+    ${Else}
+      System::Call 'kernel32::SetEnvironmentVariableW(w "ELECTRON_RUN_AS_NODE", w r13)'
+    ${EndIf}
+    ${If} $R0 == 0
+      DetailPrint "$R1"
+    ${Else}
+      DetailPrint "无法检查 Schlenk 更新，保留内置版本。"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
   ${If} $SpectrettaLegacyUninstaller != ""
     Delete "$SpectrettaLegacyUninstaller"
     Delete "$INSTDIR\AI桌宠.exe"

@@ -567,3 +567,48 @@ test('T-150 空工作区判定：没有 .team 且没有常见项目文件才算�
   assert.equal(projectTarget.looksLikeEmptyWorkspace(path.join(root, 'missing')), false);
   assert.equal(projectTarget.looksLikeEmptyWorkspace(''), false);
 });
+
+/* ---------- T-266：Antigravity 会话转接可读 ---------- */
+
+test('T-266 Antigravity 从 conversation_summaries 解析工作区', (t) => {
+  const { root } = tempProject(t);
+  const workspace = path.join(root, 'school');
+  fs.mkdirSync(workspace, { recursive: true });
+  const dbFile = path.join(root, 'antigravity', 'conversation_summaries.db');
+  const id = '33333333-3333-3333-3333-333333333333';
+  fs.mkdirSync(path.join(root, 'antigravity', 'brain', id, '.system_generated', 'logs'), { recursive: true });
+  const at = Date.now() - 30e3;
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(dbFile);
+  try {
+    db.exec(`create table conversation_summaries (
+      conversation_id text primary key, title text, preview text, step_count integer,
+      last_modified_time text, workspace_uris text, status text, source text, project_id text,
+      agent_name text, parent_conversation_id text, nesting_depth integer, battle_id text,
+      winning_conversation_id text, not_fully_idle numeric, killed numeric,
+      last_user_input_time text, last_user_input_step_index integer, app_data_dir text,
+      raw_summary blob, group_id text
+    )`);
+    const uri = require('node:url').pathToFileURL(workspace).href;
+    db.prepare(`insert into conversation_summaries (
+      conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, source,
+      project_id, agent_name, parent_conversation_id, nesting_depth, battle_id, winning_conversation_id,
+      not_fully_idle, killed, last_user_input_time, last_user_input_step_index, app_data_dir, group_id
+    ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id, 'Antigravity 课设', '继续改外壳', 1, new Date(at).toISOString(), JSON.stringify([uri]), 'IDLE', '',
+      '', '', '', 0, '', '', 0, 0, new Date(at).toISOString(), 0, 'antigravity', ''
+    );
+  } finally { db.close(); }
+  fs.writeFileSync(path.join(root, 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({
+      step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+      created_at: new Date(at).toISOString(),
+      content: '<USER_REQUEST>\n继续改外壳\n</USER_REQUEST>',
+    }) + '\n', 'utf8');
+
+  const list = handoffApi.projectSessions('antigravity', [dbFile], 3);
+  assert.equal(list[0].kind, 'antigravity');
+  assert.equal(list[0].project, workspace);
+  assert.equal(list[0].title, 'Antigravity 课设');
+  assert.equal(handoffApi.KINDS.antigravity, 'antigravity');
+});

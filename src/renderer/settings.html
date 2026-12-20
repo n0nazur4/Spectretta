@@ -9,12 +9,14 @@
 <link rel="stylesheet" href="settings.css">
 </head>
 <body>
-<aside id="nav" role="tablist" aria-label="设置页导航">
+<aside id="nav">
+  <div class="nav-scroll" role="tablist" aria-label="设置页导航">
   <div class="brand">Spectretta<small id="brand-who">AI 桌宠</small></div>
   <div class="nav-label">桌宠</div>
   <a href="#appearance" data-tab="appearance" role="tab" aria-selected="false">外观</a>
   <a href="#general" data-tab="general" role="tab" aria-selected="false">常规</a>
   <div class="nav-label">连接</div>
+  <a href="#import" data-tab="import" role="tab" aria-selected="false">快速设置</a>
   <a href="#tools" data-tab="tools" role="tab" aria-selected="false">工具</a>
   <a href="#providers" data-tab="providers" role="tab" aria-selected="false">账号与额度</a>
   <div class="nav-label">提醒</div>
@@ -23,7 +25,9 @@
   <div class="nav-label">扩展</div>
   <a href="#components" data-tab="components" role="tab" aria-selected="false">扩展组件</a>
   <a href="#takeover" data-tab="takeover" data-capability="handoff" class="hidden" role="tab" aria-selected="false">接手与转接</a>
-  <div class="nav-foot"><a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a><button id="save" class="primary">保存设置</button><div id="save-msg" role="status"></div></div>
+  <a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a>
+  </div>
+  <div class="nav-foot"><button id="save" class="primary">保存设置</button><div id="save-msg" role="status"></div></div>
 </aside>
 <main>
   <section id="tab-tools" class="tab">
@@ -50,19 +54,37 @@
     </details>
   </section>
   <section id="tab-import" class="tab hidden">
-    <div class="page-heading"><div><h1>导入本机配置</h1><p class="hint">自动找出这台电脑上已有的 AI 工具和登录过的账号，接进桌宠。只在本机读取，不上传。</p></div></div>
-    <p id="import-status" class="hint" role="status"></p>
+    <div class="page-heading"><h1>快速设置</h1><span class="hint" id="guide-version"></span></div>
+    <p>桌宠已就绪。点角色查看额度，悬停右上角的「⋯」打开快捷面板。</p>
+    <section class="card dot-guide" aria-labelledby="dot-title">
+      <div class="dot-heading"><h2 id="dot-title">用 Dot 接收任务</h2><span class="hint" id="dot-version"></span></div>
+      <div role="status" aria-live="polite">
+        <strong id="dot-status">正在检测 Dot…</strong>
+        <p class="hint" id="dot-message"></p>
+      </div>
+      <p class="hint" id="dot-consent" hidden>启用后会为当前用户安装 Codex 的 Dot 技能，并将本机 Schlenk 登记为受信任的任务来源。配对需另行确认。</p>
+      <p id="dot-pair" hidden>在 Codex 中发送 <code>$dot 帮我配对并连接本机接单端</code>，确认后回到这里刷新状态。</p>
+      <div class="toolbar">
+        <button type="button" id="dot-enable" aria-describedby="dot-consent" hidden>启用 Dot</button>
+        <button type="button" id="dot-refresh">刷新状态</button>
+        <button type="button" id="dot-copy" hidden>复制增强版 PowerShell 命令</button>
+        <button type="button" id="dot-skip">暂时跳过</button>
+      </div>
+      <p id="dot-copy-result" class="hint" role="status"></p>
+    </section>
+    <h2 id="import-title" tabindex="-1">导入本机配置</h2>
+    <p class="hint">首次启动会自动导入支持的账号和工具。扫描只读取本机配置。</p>
+    <p id="import-status" role="status">正在扫描本机配置…</p>
     <div class="toolbar">
       <button id="import-all" class="hidden">导入全部并保存</button>
       <button id="import-rescan">重新扫描</button>
     </div>
     <p id="import-msg" class="hint" role="status" aria-live="polite"></p>
-    <h2>账号</h2>
-    <div id="import-accounts"></div>
-    <h2>AI 工具</h2>
-    <p id="import-tools-summary" class="hint"></p>
+    <h3>账号</h3>
+    <div id="import-accounts"><p class="hint">正在查找登录过的账号…</p></div>
+    <h3>AI 工具</h3>
+    <p id="import-tools-summary" class="hint">正在检测已安装的工具…</p>
     <div id="import-tools"></div>
-    <p class="hint">导入的账号会出现在「账号与额度」，随时可以修改或删除。</p>
   </section>
   <section id="tab-components" class="tab hidden">
     <h1>扩展</h1>
@@ -78,6 +100,7 @@
       <label class="wide">自定义 Schlenk 路径<input id="pm-cli-path" type="text" placeholder="留空自动检测"></label>
       <p class="hint">自定义安装可选择 <code>bin/schlenk.mjs</code>。</p>
       <p class="hint">接入项目看板，显示任务进度和 Agent 架构图。</p>
+      <p><a href="#import">设置 Dot 接单与配对</a></p>
       <button type="button" id="open-agent-map" data-capability="pm" class="hidden">打开 Agent 架构图</button>
       <div class="toolbar"><button type="button" id="component-packs">下载扩展包</button><button type="button" id="component-pm">获取 Schlenk</button></div>
     </div>
@@ -223,6 +246,7 @@
     </div>
     <div class="card">
       <h3>新手引导</h3>
+      <p><a href="#import">快速设置 · 导入本机配置和连接 Dot</a></p>
       <p class="hint">用三小步重新过一遍基础功能、扩展和账号。</p>
       <button type="button" id="restart-guide">重新打开引导</button>
       <span id="restart-guide-msg" class="hint" role="status"></span>

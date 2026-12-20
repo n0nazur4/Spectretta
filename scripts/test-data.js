@@ -2146,6 +2146,23 @@ test('ZCode digest drops UI-hidden reminders so they do not fill the 60000-chara
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('pathsIn preserves spaced project directories without swallowing neighboring paths', t => {
+  const { pathsIn } = require('../src/main/handoff-api');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), '项目 空格 fixture '));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, '另一个 目录');
+  fs.mkdirSync(project);
+  const file = path.join(project, 'source.js');
+  const other = path.join(dir, 'second.js');
+  const quoted = path.join(project, '带 空格.js');
+  assert.deepEqual(pathsIn(`edit ${file} and ${other}`), [file, other]);
+  assert.deepEqual(pathsIn(JSON.stringify({ cmd: `cat ${file}` })), [file]);
+  assert.deepEqual(pathsIn(JSON.stringify({ cmd: `cat "${quoted}"` })), [quoted]);
+  assert.deepEqual(pathsIn(`read '${quoted}'`), [quoted]);
+  assert.deepEqual(pathsIn(`cd "${project}\\"`), [project + '\\']);
+  assert.deepEqual(pathsIn('see D:\\x\\file.js and /mnt/c/u/z'), ['D:\\x\\file.js', 'C:\\u\\z']);
+});
+
 test('API handoff falls back to the most mentioned folder when the session runs inside a tool workspace', () => {
   const h = require('../src/main/handoff-api');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cwd-'));
@@ -3640,7 +3657,7 @@ test('pushData carries the tray-caliber character list and falls back before res
   assert.equal(sent.at(-1)[2].currentHarness.kind, 'exclusive');
   assert.equal(sent.at(-1)[2].currentHarness.host, 'codex');
   assert.deepEqual({ ...sent.at(-1)[2].harnessKinds.codex }, { kind: 'exclusive', label: 'Codex' });
-  assert.deepEqual(sent.at(-1)[2].usageRates, {});
+  assert.deepEqual(sent.at(-1)[2].usageRates, { relay: { perHour: 2 } }, '已匹配中转的真实速率样本不受 Codex 空闲隐藏影响');
   ctx.codexWorking = true;
   vm.runInContext('pushData()', ctx);
   assert.deepEqual(sent.at(-1)[2].usageRates, { codex: { perHour: 2 }, relay: { perHour: 2 } });
@@ -3663,6 +3680,191 @@ test('pushData carries the tray-caliber character list and falls back before res
   ctx.recent = { label: 'ZCode · MiniMax M2' };
   vm.runInContext('pushData()', ctx);
   assert.equal(sent.at(-1)[2].currentModelLabel, 'ZCode · MiniMax M2', '前台无标签时回退最近输入');
+});
+
+test('T-305 a live Codex rollout switches models inside the cache interval without borrowing a child turn', t => {
+  const models = require('../src/main/harness-model');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-turn-'));
+  t.after(() => { models.clearCache(); fs.rmSync(home, { recursive: true, force: true }); });
+  const dir = path.join(home, '.codex', 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'rollout-main.jsonl');
+  const meta = (extra = {}) => JSON.stringify({ type: 'session_meta', payload: { cwd: home, model_provider: 'openai', ...extra } }) + '\n';
+  const turn = model => JSON.stringify({ type: 'turn_context', payload: { cwd: home, model } }) + '\n';
+  fs.writeFileSync(file, meta() + turn('ccs-test/gpt-old'));
+  const read = () => models.read({ harness: 'codex', projectRoot: home, home, dirs: { codexSessionsDir: dir } })?.model;
+  assert.equal(read(), 'ccs-test/gpt-old');
+  fs.appendFileSync(file, turn('gpt-current') + JSON.stringify({ type: 'response_item', payload: { text: 'x'.repeat(800000) } }) + '\n');
+  fs.writeFileSync(path.join(dir, 'rollout-child.jsonl'), meta({ thread_source: 'subagent' }) + turn('ccs-test/child'));
+  assert.equal(read(), 'gpt-current', 'do not show the old relay model after the main session switched to official');
+  fs.appendFileSync(file, turn('ccs-test/gpt-next'));
+  assert.equal(read(), 'ccs-test/gpt-next');
+  fs.unlinkSync(file);
+  assert.equal(read(), undefined, 'a child by itself is not a main-session observation');
+});
+
+test('T-305 CC Switch never resolves a previous account when the latest proxy row loses its provider', t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { codexProxyProvider } = require('../src/main/cc-switch-usage');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-proxy-'));
+  const dbPath = path.join(home, 'fixture.db');
+  const db = new DatabaseSync(dbPath);
+  t.after(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
+  db.exec('create table providers (id text, app_type text, settings_config text, meta text);' +
+    'create table proxy_request_logs (provider_id text, app_type text, request_model text, status_code integer, data_source text, created_at integer)');
+  const provider = { id: 'quota-a', enabled: true, type: 'custom', adapter: 'ccswitch-usage', baseUrl: 'https://a.invalid/v1', apiKey: 'fixture' };
+  db.prepare("insert into providers values ('a', 'codex', ?, '{}')").run(JSON.stringify({
+    config: 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://a.invalid/v1"\n',
+    auth: { OPENAI_API_KEY: provider.apiKey },
+  }));
+  const insert = db.prepare("insert into proxy_request_logs values (?, 'codex', 'ccs-test/model', 200, 'proxy', ?)");
+  const route = () => codexProxyProvider(home, 'ccs-test/model', [provider], { dbPath });
+  const now = 1800000000750;
+  t.mock.method(Date, 'now', () => now);
+  insert.run('a', Math.floor(now / 1000) - 1);
+  assert.equal(route(), provider.id);
+  insert.run('removed-b', now - 100);
+  assert.equal(route(), null, 'do not skip a successful request this millisecond and display the previous account');
+  db.exec("update proxy_request_logs set created_at = created_at - 1000 where provider_id = 'removed-b'");
+  assert.equal(route(), null, 'a deleted provider is not proof of the remaining provider');
+});
+
+test('Codex ccs model routes only through its project model and matching CC Switch proxy evidence', (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { detectQuotaRoutes } = require('../src/main/quota-route');
+  const harnessModel = require('../src/main/harness-model');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ccswitch-route-'));
+  const project = path.join(home, 'project');
+  fs.mkdirSync(project, { recursive: true });
+  t.after(() => { harnessModel.clearCache(); fs.rmSync(home, { recursive: true, force: true }); });
+  const now = new Date();
+  const dateDir = path.join(home, '.codex', 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+  fs.mkdirSync(dateDir, { recursive: true });
+  const rollout = path.join(dateDir, 'rollout-fixture.jsonl');
+  const model = 'ccs-superahhil/gpt-6.3-astra';
+  fs.writeFileSync(rollout, [
+    { type: 'session_meta', payload: { cwd: project, model_provider: 'openai' } },
+    { type: 'turn_context', payload: { cwd: project, model } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model_provider = "openai"\nmodel = "gpt-6.3-astra"\n');
+
+  const dbPath = path.join(home, '.cc-switch', 'cc-switch.db');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('create table providers (id text, app_type text, name text, settings_config text, meta text, is_current integer)');
+  db.exec('create table proxy_request_logs (provider_id text, app_type text, request_model text, status_code integer, data_source text, created_at integer)');
+  db.prepare('insert into providers values (?, ?, ?, ?, ?, ?)').run('relay-account', 'codex', 'fixture', JSON.stringify({
+    config: 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\n',
+    auth: { OPENAI_API_KEY: 'fixture-key' },
+  }), '{}', 0);
+  const insert = db.prepare('insert into proxy_request_logs values (?, ?, ?, ?, ?, ?)');
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  for (let index = 0; index < 4; index++) insert.run('relay-account', 'codex', model, 200, 'proxy', nowSeconds - index);
+  insert.run('relay-account', 'codex', 'ccs-superahhil/gpt-6.2-sol', 200, 'proxy', nowSeconds);
+  db.close();
+
+  const relay = { id: 'quota-relay', type: 'custom', adapter: 'ccswitch-usage', baseUrl: 'https://relay.example/v1', apiKey: 'fixture-key', enabled: true };
+  const config = { providers: [relay] };
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'current project model plus four successful proxy samples resolves the account even when is_current is false');
+
+  config.providers.push({ ...relay, id: 'duplicate-relay' });
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'duplicate configured accounts remain ambiguous');
+  config.providers.pop();
+
+  const updated = new DatabaseSync(dbPath);
+  updated.prepare('update proxy_request_logs set status_code = 503 where rowid = (select max(rowid) from proxy_request_logs where request_model = ?)').run(model);
+  updated.close();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'a temporary newest failure does not hide recent successful evidence for the same model and account');
+
+  const samples = new DatabaseSync(dbPath);
+  samples.prepare('update proxy_request_logs set status_code = 503 where request_model = ?').run(model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'failed requests alone cannot confirm a route');
+  samples.prepare('update proxy_request_logs set status_code = 200, created_at = ? where rowid = (select min(rowid) from proxy_request_logs where request_model = ?)')
+    .run(nowSeconds - 86400, model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'one recent successful sample remains valid when later temporary failures occur');
+  samples.prepare('update proxy_request_logs set created_at = ? where request_model = ?').run(nowSeconds - 8 * 86400, model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'proxy evidence older than seven days expires');
+  samples.prepare('update proxy_request_logs set created_at = ? where request_model = ?').run(nowSeconds + 3600, model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'future-dated proxy evidence is rejected');
+  samples.prepare('update proxy_request_logs set created_at = NULL where request_model = ?').run(model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'missing timestamps cannot confirm a route');
+  samples.prepare('delete from proxy_request_logs where request_model = ?').run(model);
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'unmatched' }, 'missing model records cannot confirm a route');
+  samples.close();
+
+  const customCodexHome = path.join(home, 'custom-codex-home');
+  fs.writeFileSync(rollout, [
+    { type: 'session_meta', payload: { cwd: project, model_provider: 'openai' } },
+    { type: 'turn_context', payload: { cwd: project, model: 'gpt-6.3-astra' } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const customDay = path.join(customCodexHome, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+  fs.mkdirSync(customDay, { recursive: true });
+  fs.writeFileSync(path.join(customDay, 'rollout-custom.jsonl'), [
+    { type: 'session_meta', payload: { cwd: project, model_provider: 'openai' } },
+    { type: 'turn_context', payload: { cwd: project, model } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  const customDb = new DatabaseSync(dbPath);
+  customDb.prepare('insert into proxy_request_logs values (?, ?, ?, ?, ?, ?)').run('relay-account', 'codex', model, 200, 'proxy', nowSeconds);
+  customDb.close();
+  fs.writeFileSync(path.join(customCodexHome, 'config.toml'), 'model_provider = "openai"\nmodel = "gpt-6.3-astra"\n');
+  harnessModel.clearCache();
+  const staleDefaultCodexDir = { ...config, activity: { codexDir: path.join(home, '.codex') } };
+  assert.deepEqual(detectQuotaRoutes(staleDefaultCodexDir, { home, projectRoot: project, env: { CODEX_HOME: customCodexHome } }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'CODEX_HOME overrides a stale default Codex directory for both model observations and config');
+
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: path.join(home, 'other-project'), env: {} }).codex,
+    { mode: 'official' }, 'a ccs model observed in another project does not route this project');
+
+  const sessionsDir = path.join(home, '.codex', 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
+  const agentRollout = path.join(sessionsDir, 'rollout-agent.jsonl');
+  const writeRollout = (file, payload, model) => fs.writeFileSync(file, [
+    { type: 'session_meta', payload },
+    { type: 'turn_context', payload: { cwd: project, model } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  writeRollout(rollout, { cwd: project, model_provider: 'openai' }, 'gpt-6.3-astra');
+  writeRollout(agentRollout, { cwd: project, model_provider: 'openai', parent_thread_id: 'parent-fixture', agent_nickname: 'worker' }, model);
+  fs.utimesSync(rollout, now, new Date(now.getTime() - 2000));
+  fs.utimesSync(agentRollout, now, now);
+  harnessModel.clearCache();
+  assert.equal(harnessModel.read({ harness: 'codex', projectRoot: project, home })?.model, 'gpt-6.3-astra',
+    'a newer sub-agent rollout in the same project cannot replace the main-session model');
+  assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+    { mode: 'official' }, 'sub-agent proxy model evidence cannot change the main session route');
+
+  writeRollout(rollout, { cwd: project, model_provider: 'openai' }, model);
+  fs.appendFileSync(rollout, JSON.stringify({ type: 'event_msg', payload: { text: 'x'.repeat(650000) } }) + '\n');
+  fs.utimesSync(rollout, now, new Date(now.getTime() - 2000));
+  for (const agent of [{ thread_source: 'subagent' }, { source: { subagent: { thread_spawn: { parent_thread_id: 'parent' } } } }]) {
+    writeRollout(agentRollout, { cwd: project, model_provider: 'openai', ...agent }, 'gpt-6.2-sol');
+    fs.utimesSync(agentRollout, now, now);
+    harnessModel.clearCache();
+    assert.deepEqual(detectQuotaRoutes(config, { home, projectRoot: project, env: {} }).codex,
+      { mode: 'matched', id: 'quota-relay' }, 'a newer official sub-agent cannot mask the aggregate main model');
+  }
+
+  assert.deepEqual(detectQuotaRoutes(config, { home, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'without a locked project the latest main model overrides the official root default');
+  assert.deepEqual(detectQuotaRoutes(config, { home, env: {}, projectRoot: path.join(home, 'zcode'), projectRoots: { codex: '' } }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'an unrelated ZCode workspace cannot filter the active Codex main session');
+  fs.unlinkSync(rollout);
+  fs.unlinkSync(agentRollout);
+  fs.writeFileSync(path.join(home, '.codex', 'config.toml'), `model_provider = "openai"\nmodel = "${model}"\n`);
+  harnessModel.clearCache();
+  assert.deepEqual(detectQuotaRoutes(config, { home, env: {} }).codex,
+    { mode: 'matched', id: 'quota-relay' }, 'without project/session evidence the selected root model can route only after exact successful CC Switch evidence');
 });
 
 test('quota rows drop providers whose tool was deleted (quotaProviderIds) while config.providers keeps the entry', () => {
@@ -4882,10 +5084,12 @@ test('direct handoff infers the real workspace from bounded ZCode tool workdirs 
   try {const project=path.join(dir,'project'),scratch=path.join(dir,'scratch');fs.mkdirSync(project);fs.mkdirSync(path.join(project,'.git'));fs.mkdirSync(scratch);
     const file=path.join(dir,'state.sqlite'),db=new DatabaseSync(file);db.exec('create table session(id text,directory text,title text);create table message(id text,session_id text,time_created integer,data text);create table part(message_id text,session_id text,time_created integer,data text)');
     db.prepare('insert into session values(?,?,?)').run('chosen',scratch,'target');db.prepare('insert into message values(?,?,?,?)').run('m','chosen',1,JSON.stringify({role:'assistant'}));
-    const put=(session,n,workdir)=>db.prepare('insert into part values(?,?,?,?)').run('m',session,n,JSON.stringify({type:'tool',tool:'exec_command',state:{input:{workdir,cmd:'fixture'},output:'ok',status:'completed'}}));
+    const command = 'fixture:private-command';
+    const put=(session,n,workdir)=>db.prepare('insert into part values(?,?,?,?)').run('m',session,n,JSON.stringify({type:'tool',tool:'exec_command',state:{input:{workdir,cmd:command},output:'ok',status:'completed'}}));
     put('chosen',1,project);put('chosen',2,project);put('other',99,dir);db.close();
     const h=require('../src/main/handoff-api');const p=h.sessionPointer('zcode',[],'','zcode:'+file+'#chosen');assert.equal(p.project,project);
-    const r=require('../src/main/session-reader').readSession('zcode:'+file+'#chosen');assert.equal(r.cwd,scratch);assert.deepEqual(r.workspaceHints.map(h=>h.workdir),[project,project]);assert.ok(!JSON.stringify(r.workspaceHints).includes('fixture'));
+    const r=require('../src/main/session-reader').readSession('zcode:'+file+'#chosen');assert.equal(r.cwd,scratch);assert.deepEqual(r.workspaceHints.map(h=>h.workdir),[project,project]);assert.ok(!JSON.stringify(r.workspaceHints).includes(command));
+    assert.deepEqual(r.workspaceHints, [{ workdir: project }, { workdir: project }]);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -6214,6 +6418,20 @@ test('project:workspace includes Claude Code transcripts even without a foregrou
 
 // ---------- Codex 活跃会话识别：当前项目 > UI 打开过 > 全局最新 ----------
 
+test('T-305 usage rate starts a fresh sample when a live account changes at the same provider', () => {
+  const tracker = require('../src/main/usage-rate').createUsageRateTracker();
+  const provider = { type: 'antigravity', id: 'plan' };
+  const now = Date.now();
+  const sample = (accountKey, usedPercent, at) => tracker.sample(provider, {
+    ok: true, accountKey, at, windows: [{ key: 'primary', usedPercent }],
+  }, 60, at);
+  sample('fixture-a', 2, now - 120000);
+  sample('fixture-b', 72, now - 60000);
+  assert.equal(tracker.rates([provider], 60, now - 60000).plan, undefined);
+  sample('fixture-b', 73, now);
+  assert.equal(tracker.rates([provider], 60, now).plan.perHour, 60);
+});
+
 test('usage rate prefers cumulative spend, follows actual sample time and expires after inactivity', () => {
   const { createUsageRateTracker } = require('../src/main/usage-rate');
   const tracker = createUsageRateTracker();
@@ -6459,8 +6677,14 @@ test('acceptance deliverable bridge rejects traversal, streams and non-http prot
   fs.writeFileSync(inside, '# ok');
   fs.mkdirSync(path.dirname(outside), { recursive: true });
   fs.writeFileSync(outside, 'secret');
+  const insideStat = fs.statSync(inside, { bigint: true });
+  function assertSameFile(candidate) {
+    const actual = fs.statSync(candidate, { bigint: true });
+    assert.equal(actual.dev, insideStat.dev);
+    assert.equal(actual.ino, insideStat.ino);
+  }
   try {
-    assert.equal(await components.resolveDeliverable(repo, 'docs/note.md'), inside);
+    assertSameFile(await components.resolveDeliverable(repo, 'docs/note.md'));
     assert.equal(await components.resolveDeliverable(repo, '../' + path.basename(outside)), '');
     assert.equal(await components.resolveDeliverable(repo, 'docs/note.md:alt'), '');
     assert.equal(components.resolveDeliverableUrl('file:///etc/passwd'), '');
@@ -6475,7 +6699,8 @@ test('acceptance deliverable bridge rejects traversal, streams and non-http prot
       project: repo, value: 'docs/note.md',
       shell: { openExternal: () => {}, openPath: (p) => { opened.push(p); return ''; } },
     }), true);
-    assert.deepEqual(opened, [inside]);
+    assert.equal(opened.length, 1);
+    assertSameFile(opened[0]);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(path.dirname(outside), { recursive: true, force: true });
@@ -7768,7 +7993,7 @@ test('T-101 import:run 写盘后触发一次强制额度刷新，且不等待刷
     settingsWin: { isDestroyed: () => false, webContents: settingsWeb },
     launcher: { discover: async () => [] },
     AGENT_PRESETS: [],
-    config: { data: { providers: [], autoImport: null }, save: () => {} },
+    config: { data: { providers: [], autoImport: null }, save: () => true },
     providersOff: () => [],
     pushData: () => {},
     // 永不 resolve 的刷新：handler 若 await 它，这条用例会超时。
@@ -7819,7 +8044,7 @@ test('T-101 import:run 默认 replace:false（冲突进 skipped），只有 repl
     settingsWin: { isDestroyed: () => false, webContents: settingsWeb },
     launcher: { discover: async () => [] },
     AGENT_PRESETS: [],
-    config: { data: { providers: [], autoImport: null }, save: () => {} },
+    config: { data: { providers: [], autoImport: null }, save: () => true },
     pushData: () => {},
     refreshAll: () => Promise.resolve(),
     importers: {
@@ -8361,7 +8586,7 @@ test('T-111 设置页提供 PM CLI 路径输入并说明安装方式', () => {
   assert.match(js, /cfg\.pmCliPath \|\| ''/, '渲染组件时把配置值回填输入框');
   assert.match(js, /cfg\.pmCliPath = e\.target\.value/, '输入写回配置并点亮保存');
   assert.match(js, /未找到 Schlenk。请检查自定义路径或安装 Schlenk/);
-  assert.match(js, /SCHLENK_RELEASES_URL = 'https:\/\/github\.com\/akane-503\/project-team-pm\/releases'/, '获取 Schlenk 入口仍指向现发行仓');
+  assert.match(js, /SCHLENK_RELEASES_URL = 'https:\/\/github\.com\/n0nazur4\/Schlenk\/releases'/, '获取 Schlenk 入口指向当前发行仓');
 });
 
 test('T-111 defaultConfig 带空的 pmCliPath', () => {
@@ -8562,38 +8787,21 @@ test('T-113 main 侧顺序：先部署内置 PM 再接 cliPath，firstRun 才启
   assert.match(source.slice(Math.max(0, pmEnableAt - 300), pmEnableAt + 80), /firstRun && projectStatus\.pmCliAvailable\(\)/, 'components.pm 启用受 firstRun 与 pmCliAvailable 门控');
 });
 
-test('T-113 构建侧：writePmCliPayload 复制 payload 并写 pm-cli.json，源缺关键文件时失败', (t) => {
+test('T-113 构建侧：writePmCliPayload 从固定发行包部署两个 CLI 入口并记录版本', t => {
   const { writePmCliPayload } = require('./build-components');
-  const source = fs.mkdtempSync(path.join(os.tmpdir(), 'toolperch-pmsrc-'));
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'toolperch-pmws-'));
-  const previous = process.env.TEAM_PM_SRC;
-  t.after(() => {
-    fs.rmSync(source, { recursive: true, force: true });
-    fs.rmSync(workspace, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.TEAM_PM_SRC;
-    else process.env.TEAM_PM_SRC = previous;
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-pmws-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const version = writePmCliPayload(path.join(__dirname, '..'), workspace, '9.9.9');
+  const target = path.join(workspace, 'pm-cli');
+  for (const name of ['bin/team.mjs', 'bin/schlenk.mjs', 'src/board.mjs', 'skill/scripts/team.mjs', 'skill/pm-rules.json']) {
+    assert.ok(fs.statSync(path.join(target, name)).size > 0, name);
+  }
+  const meta = JSON.parse(fs.readFileSync(path.join(target, 'pm-cli.json'), 'utf8'));
+  assert.equal(version, '0.5.1');
+  assert.deepEqual(meta, {
+    schema: 1, appVersion: '9.9.9', source: 'schlenk', version, full: true,
+    sha256: 'cf49532070fd1f1194cc383bf374c6ebc5ca84a34fb0ff581df491771a7589d6'
   });
-  process.env.TEAM_PM_SRC = source;
-  for (const dir of ['bin', 'skill/scripts', 'src', 'adapters', 'templates']) fs.mkdirSync(path.join(source, dir), { recursive: true });
-  fs.writeFileSync(path.join(source, 'bin', 'team.mjs'), 'bin team');
-  fs.writeFileSync(path.join(source, 'bin', 'schlenk.mjs'), 'bin schlenk');
-  fs.writeFileSync(path.join(source, 'skill', 'pm-rules.json'), '{}');
-  fs.writeFileSync(path.join(source, 'skill', 'scripts', 'team.mjs'), 'skill team');
-  fs.writeFileSync(path.join(source, 'src', 'board.mjs'), 'src board');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.4.0' }));
-  const version = writePmCliPayload(source, workspace, '9.9.9');
-  assert.equal(version, '0.4.0', '返回 package.json 版本');
-  assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'bin', 'team.mjs'), 'utf8'), 'bin team');
-  assert.equal(fs.readFileSync(path.join(workspace, 'pm-cli', 'skill', 'scripts', 'team.mjs'), 'utf8'), 'skill team');
-  const meta = JSON.parse(fs.readFileSync(path.join(workspace, 'pm-cli', 'pm-cli.json'), 'utf8'));
-  assert.deepEqual(meta, { schema: 1, appVersion: '9.9.9', source: 'schlenk', version: '0.4.0' });
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.5.1' }));
-  assert.equal(writePmCliPayload(source, workspace, '9.9.9'), '0.5.1', 'T-252 接受 Schlenk 0.5.x');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.3.1' }));
-  assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /Expected Schlenk 0\.4\.x or 0\.5\.x/, '拒绝过旧 Schlenk');
-  fs.writeFileSync(path.join(source, 'package.json'), JSON.stringify({ name: 'schlenk', version: '0.4.0' }));
-  fs.rmSync(path.join(source, 'src', 'board.mjs'));
-  assert.throws(() => writePmCliPayload(source, workspace, '9.9.9'), /missing src\/board\.mjs/, '源缺关键文件时构建失败');
 });
 
 test('T-246 内置 PM：source=schlenk 时部署 bin/schlenk.mjs 并校验关键文件', (t) => {
@@ -8619,27 +8827,67 @@ test('T-246 内置 PM：source=schlenk 时部署 bin/schlenk.mjs 并校验关键
   assert.equal(fs.readFileSync(result.cli, 'utf8'), 'schlenk launcher\n');
 });
 
-test('T-246 pmSourceDir：无 TEAM_PM_SRC 时可落到 Active/schlenk 候选', () => {
-  const { pmSourceDir } = require('./build-components');
-  const previous = process.env.TEAM_PM_SRC;
-  try {
-    delete process.env.TEAM_PM_SRC;
-    const root = path.resolve(__dirname, '..');
-    const resolved = pmSourceDir(root);
-    assert.ok(fs.existsSync(path.join(resolved, 'bin', 'schlenk.mjs')), '能解析到带 schlenk.mjs 的源');
-    assert.match(resolved.replace(/\\/g, '/'), /schlenk$/i);
-  } finally {
-    if (previous === undefined) delete process.env.TEAM_PM_SRC;
-    else process.env.TEAM_PM_SRC = previous;
-  }
+test('T-308 构建侧：缺官方归档时拒绝使用旁边的 Schlenk 工作树', (t) => {
+  const { writePmCliPayload } = require('./build-components');
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-pm-source-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const root = path.join(fixture, '.flasks', 'Spectretta', 'worker');
+  const source = path.join(fixture, 'Active', 'schlenk');
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(path.join(source, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'bin', 'schlenk.mjs'), '// fixture\n');
+  assert.throws(() => writePmCliPayload(root, fixture, '1.2.3'), /ENOENT.*schlenk-0\.5\.1\.tgz/);
 });
 
-test('T-246 控制面文档指向 Schlenk 而非旧 project-team-pm 路径', () => {
-  const doc = fs.readFileSync(path.join(__dirname, '../docs/control-plane.md'), 'utf8');
-  assert.match(doc, /D:\/01_Projects\/Active\/schlenk/);
-  assert.match(doc, /bin\/schlenk\.mjs/);
-  assert.doesNotMatch(doc, /D:\/01_Projects\/Active\/project-team-pm/);
-  assert.doesNotMatch(doc, /D:\\01_Projects\\Active\\ai-pet/);
+test('公开文档中的 Schlenk 版本与随包 CLI 入口一致', (t) => {
+  const { writePmCliPayload, verifyPmCliPayload } = require('./schlenk-package');
+  const { installBundledPm } = require('../src/main/components');
+  const root = path.join(__dirname, '..');
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  const components = fs.readFileSync(path.join(root, 'docs/components.md'), 'utf8');
+  const settings = fs.readFileSync(path.join(root, 'src/renderer/settings.html'), 'utf8');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-schlenk-docs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const appVersion = '9.9.9';
+  const version = writePmCliPayload(root, dir, appVersion);
+  const payload = path.join(dir, 'pm-cli');
+  assert.equal(verifyPmCliPayload(root, payload, appVersion), version, '随包归档校验通过并返回发行版本');
+
+  const meta = JSON.parse(fs.readFileSync(path.join(payload, 'pm-cli.json'), 'utf8'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(payload, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, 'schlenk');
+  assert.equal(pkg.version, version, '归档 package.json 版本与随包模块一致');
+  assert.equal(meta.version, version);
+  assert.equal(meta.source, 'schlenk');
+  assert.equal(pkg.bin.schlenk, './bin/schlenk.mjs', '官方入口是 bin/schlenk.mjs');
+  assert.equal(pkg.bin.team, './bin/team.mjs');
+  for (const name of ['bin/schlenk.mjs', 'bin/team.mjs']) {
+    assert.ok(fs.statSync(path.join(payload, name)).size > 0, name);
+  }
+
+  const userData = path.join(dir, 'userData');
+  const deployed = installBundledPm({ resources: dir, userData });
+  assert.ok(deployed, '真实随包 CLI 可部署');
+  assert.equal(deployed.version, version);
+  assert.equal(deployed.cli, path.join(userData, 'pm-cli', 'bin', 'schlenk.mjs'), '部署后入口是 bin/schlenk.mjs');
+
+  const escaped = version.replace(/\./g, '\\.');
+  assert.match(readme, new RegExp('Schlenk\\s+' + escaped), 'README 写明随包 Schlenk 版本');
+  assert.match(readme, /`pm-cli`/, 'README 说明启动时部署 pm-cli');
+  assert.match(readme, /`TEAM_PM_CLI`/, 'README 说明可用 TEAM_PM_CLI 指定入口');
+  assert.match(readme, /vendor\/schlenk\//, 'README 指向随包官方归档目录');
+  assert.match(components, /`TEAM_PM_CLI`/);
+  assert.match(components, /随包 CLI/);
+  assert.match(settings, /bin\/schlenk\.mjs/, '设置页自定义路径指向当前 Schlenk 入口');
+  assert.match(settings, /自定义 Schlenk 路径/);
+
+  const publicGuide = readme + '\n' + settings;
+  assert.doesNotMatch(publicGuide, /project-team-pm/, '公开指引不再把旧 project-team-pm 当作当前入口');
+  assert.doesNotMatch(publicGuide, /[A-Z]:[\\/](?:Users|01_Projects)[\\/]/i, '公开指引不含本机私人绝对路径');
+  assert.doesNotMatch(settings, /自定义安装可选择\s*<code>bin\/team\.mjs<\/code>/, '自定义路径不再指引旧 team.mjs 入口');
+  assert.doesNotMatch(components, /全局安装的 `project-team-pm`/);
+  assert.doesNotMatch(components, /`bin\/team\.mjs` 的绝对路径/);
 });
 
 test('Gemini with no CLI foreground reports external web instead of falling back to the CLI relay', () => {
@@ -8943,6 +9191,7 @@ test('Qoder handoff lists sessions by human message time and reads qoder refs', 
   ]);
   const h = require('../src/main/handoff-api');
   assert.equal(h.KINDS.qoder, 'qoder');
+  assert.equal(h.KINDS.antigravity, 'antigravity');
   const list = h.recentSessions('qoder', [projects], 10);
   assert.deepEqual(list.map((s) => s.file), [`qoder:${newFile}`, `qoder:${oldFile}`]);
   assert.equal(list[0].name, '新会话的问题');
@@ -10130,7 +10379,7 @@ test('T-188 显式导入的源从墓碑里移除', async () => {
   vm.runInContext(T188_BLOCK, ctx);
   vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('import:run'"), t188Source.indexOf("ipcMain.handle('meta'")), ctx);
   await handlers['import:run']({ sender: win.webContents }, { ids: ['plan-1'] });
-  assert.deepEqual(Array.from(configData.providersOff), ['z'], '导入的源从墓碑里移除');
+  assert.deepEqual(Array.from(ctx.config.data.providersOff), ['z'], '导入的源从墓碑里移除');
   assert.equal(pushed.length, 1, '导入后推一次数据');
 });
 
@@ -10487,4 +10736,64 @@ test('Antigravity preset is a sessionDb tool without a session directory', () =>
   assert.ok(preset.sessionDb && preset.sessionDb.includes('conversation_summaries.db'), '活动来源是 conversation_summaries.db');
   assert.equal(preset.dir, undefined, 'Antigravity 不填 dir');
   assert.equal(preset.process, 'Antigravity.exe');
+});
+
+test('Windows settings and explicit import retry after a failed config commit without applying drafts twice', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-ipc-write-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const store = new JsonStore(file, defaultConfig);
+  store.load();
+  store.data.quips.apiKey = 'fixture-old';
+  assert.equal(store.save(), true);
+  const originalDisk = fs.readFileSync(file);
+  const box = t190HandlerSandbox();
+  const { ctx, handlers, pushed, win } = box;
+  ctx.config = store;
+  ctx.importPlanOptions = () => ({});
+  ctx.importers = { applyPlan(_ids, { config: draft }) {
+    draft.providers.push({ id: 'fixture-import', apiKey: 'fixture-import-key' });
+    return { added: ['fixture-import'], updated: [], skipped: [] };
+  } };
+  ctx.readImportSummary = async () => ({ accounts: [], tools: [] });
+  ctx.importSummaryCache = { accounts: [] };
+  vm.runInContext(t188Source.slice(t188Source.indexOf("ipcMain.handle('import:run'"), t188Source.indexOf("ipcMain.handle('meta'")), ctx);
+  const sender = { sender: win.webContents };
+  const settings = () => handlers['config:set'](sender, { quips: { apiKey: 'fixture-edit' }, appearance: { scale: 1.5 } });
+  const importAccount = () => handlers['import:run'](sender, { ids: ['plan-1'] });
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('injected primary rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try {
+    assert.throws(settings, /设置未能写入/);
+    await assert.rejects(importAccount, /导入结果未能写入/);
+    assert.equal(store.data.quips.apiKey, 'fixture-old');
+    assert.equal(store.data.appearance.scale, 1.25);
+    assert.equal(store.data.providers.some((p) => p.id === 'fixture-import'), false);
+    assert.deepEqual(fs.readFileSync(file), originalDisk);
+    assert.equal(pushed.length, 0);
+  } finally { fs.renameSync = rename; }
+  fs.renameSync = (from, to) => {
+    if (to === file + '.recovery') throw Object.assign(new Error('injected recovery rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try {
+    assert.throws(settings, /设置未能写入/);
+    await assert.rejects(importAccount, /导入结果未能写入/);
+    assert.equal(store.data.quips.apiKey, 'fixture-old');
+    assert.equal(store.data.providers.some((p) => p.id === 'fixture-import'), false);
+    assert.deepEqual(fs.readFileSync(file), originalDisk);
+  } finally { fs.renameSync = rename; }
+  assert.equal(settings().quips.apiKey, 'fixture-edit');
+  assert.deepEqual((await importAccount()).added, ['fixture-import']);
+  assert.equal(store.data.providers.filter((p) => p.id === 'fixture-import').length, 1);
+  const loaded = new JsonStore(file, defaultConfig).load();
+  assert.equal(loaded.quips.apiKey, 'fixture-edit');
+  assert.equal(loaded.appearance.scale, 1.5);
+  assert.equal(loaded.providers.find((p) => p.id === 'fixture-import').apiKey, 'fixture-import-key');
 });

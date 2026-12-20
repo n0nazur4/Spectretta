@@ -253,7 +253,7 @@ input[type=checkbox] { accent-color: var(--line); width: 14px; height: 14px; mar
 .pm-ag::details-content { block-size: 0; overflow: hidden; transition: block-size var(--dur-slow) var(--ease-out-soft), content-visibility var(--dur-slow) allow-discrete; }
 .pm-ag[open]::details-content { block-size: auto; }
 
-/* —— 六泳道驾驶舱（默认首屏） —— */
+/* —— 七泳道驾驶舱（默认首屏） —— */
 .pm-viewhint { align-self: center; padding: 0 3px; font-size: var(--font-size-2xs); color: var(--panel-ink-faint); }
 .cp-top { margin: var(--space-2) 0 var(--space-1); }
 .cp-headline { margin: 0 !important; font-size: var(--font-size-sm) !important; font-weight: 700; color: var(--panel-ink-strong) !important; }
@@ -266,7 +266,7 @@ input[type=checkbox] { accent-color: var(--line); width: 14px; height: 14px; mar
 .cp-empty { margin: var(--space-2) 0; padding: 8px 10px; border: 1px dashed var(--panel-line-strong); border-radius: var(--radius-md); background: var(--panel-tint); }
 .cp-empty b { display: block; font-size: var(--font-size-sm); color: var(--panel-ink); }
 .cp-empty p { margin: 3px 0 0 !important; color: var(--panel-ink-soft) !important; }
-/* 外部执行会话：Claude Code 的会话不是 ticket，单独一条带，不混进六泳道计数。 */
+/* 外部执行会话独立展示，不混进工单计数。 */
 .cp-external { margin: 0 0 var(--space-2); padding: 6px 8px 7px; border: 1px dashed var(--panel-line-strong); border-radius: var(--radius-lg); background: color-mix(in srgb, var(--panel-tint) 60%, var(--color-surface)); }
 .cp-external-band { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
 .cp-external-band b { font-size: var(--font-size-xs); color: var(--panel-ink-strong); }
@@ -283,14 +283,14 @@ input[type=checkbox] { accent-color: var(--line); width: 14px; height: 14px; mar
 .cp-external-tickets { margin: 3px 0 0 !important; color: var(--panel-ink-faint) !important; font-size: var(--font-size-2xs) !important; overflow-wrap: anywhere; }
 .cp-external-open { margin-top: 4px; padding: 2px 7px; border: 1px solid var(--panel-line-strong); border-radius: var(--radius-pill); background: var(--panel-field); color: var(--panel-accent-ink); font-size: var(--font-size-2xs); cursor: pointer; }
 .cp-external-open:hover { background: var(--panel-tint); border-color: var(--color-text); color: var(--panel-ink); }
-/* 驾驶舱主体自己滚动：顶部一句话和六泳道计数留在滚动区外。 */
+/* 驾驶舱主体自己滚动：顶部一句话和泳道计数留在滚动区外。 */
 .cp-scroll { max-height: min(420px, 60vh); overflow-y: auto; overflow-x: hidden; margin: var(--space-2) 0; padding-right: 2px; scrollbar-width: thin; scrollbar-color: var(--panel-line-strong) transparent; }
 .cp-lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); align-items: start; gap: 6px; margin: 0; }
 .cp-lane { min-width: 0; padding: 6px 8px 7px; border: 1px solid var(--panel-line); border-left: 3px solid var(--panel-idle-ink); border-radius: var(--radius-lg); background: var(--color-surface); box-shadow: var(--panel-shadow); }
 .cp-lane-confirm { border-left-color: var(--color-warn); background: color-mix(in srgb, var(--panel-warn-soft) 34%, var(--color-surface)); }
 .cp-lane-review { border-left-color: var(--color-warn); }
 .cp-lane-working { border-left-color: var(--line); background: color-mix(in srgb, var(--line) 5%, var(--color-surface)); }
-.cp-lane-queued { border-left-color: var(--panel-idle-ink); }
+.cp-lane-queued, .cp-lane-closed { border-left-color: var(--panel-idle-ink); }
 .cp-lane-landed { border-left-color: var(--color-ok); }
 .cp-lane-blocked { border-left-color: var(--color-danger); background: color-mix(in srgb, var(--panel-danger-soft) 34%, var(--color-surface)); }
 .cp-lane-head { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; }
@@ -300,6 +300,7 @@ input[type=checkbox] { accent-color: var(--line); width: 14px; height: 14px; mar
 .cp-lane-working .cp-lane-count { background: color-mix(in srgb, var(--line) 12%, var(--color-surface)); color: var(--panel-accent-ink); }
 .cp-lane-landed .cp-lane-count { background: var(--panel-ok-soft); color: var(--panel-ok-ink); }
 .cp-lane-blocked .cp-lane-count { background: var(--panel-danger-soft); color: var(--panel-danger-ink); }
+.cp-lane:has(.cp-lane-empty) { display: none; }
 .cp-lane-empty { margin: 0 !important; padding: 2px 0 1px; color: var(--panel-ink-faint) !important; font-size: var(--font-size-2xs) !important; }
 .cp-cards { display: grid; gap: 4px; min-width: 0; }
 .cp-card { min-width: 0; max-width: 100%; border: 1px solid var(--panel-line); border-radius: var(--radius-md); background: var(--color-surface); padding: 5px 7px; transition: border-color var(--dur-panel), box-shadow var(--dur-panel), background-color var(--dur-panel); }

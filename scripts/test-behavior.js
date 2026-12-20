@@ -755,3 +755,246 @@ test('MiniMax plan page drops the source badge and M4 keeps only the weekly wind
   ctx.data.quotaRoute = { tool: 'zcode', mode: 'matched', id: 'minimax-api', label: 'ZCode' };
   assert.deepEqual(pages(), [['API · ZCode', '¥26.86', '账户余额']]);
 });
+
+test('Windows config protects legacy credentials, recovery files, and account edits across Electron restarts', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const { spawnSync } = require('node:child_process');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const electron = require('electron');
+  const modulePath = require.resolve('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-dpapi-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const file = path.join(dir, 'config.json');
+  const first = 'fixture-key-初始';
+  const second = 'fixture-key-updated';
+  const token = 'fixture-access-token';
+  const cookie = 'fixture-session-cookie';
+  const quips = 'fixture-quips-secret';
+  const oldBackup = 'fixture-old-backup-secret';
+  const legacy = { projectLock: 'fixture-project', providers: [{ id: 'fixture', apiKey: first, accessToken: token, cookie }], quips: { apiKey: quips } };
+  fs.writeFileSync(file, '\uFEFF' + JSON.stringify(legacy));
+  fs.writeFileSync(file + '.bak', JSON.stringify({ ...legacy, quips: { apiKey: oldBackup } }));
+  fs.writeFileSync(file + '.tmp', JSON.stringify(legacy));
+  fs.writeFileSync(file + '.broken-fixture', '{"apiKey":"' + first);
+
+  const appFile = path.join(dir, 'fixture-app.js');
+  fs.writeFileSync(appFile, `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { app } = require('electron');
+    const { JsonStore, defaultConfig } = require(${JSON.stringify(modulePath)});
+    const dir = __dirname;
+    fs.mkdirSync(path.join(dir, 'profile'), { recursive: true });
+    app.setPath('userData', path.join(dir, 'profile'));
+    const store = new JsonStore(path.join(dir, 'config.json'), defaultConfig);
+    const mode = process.argv.at(-1);
+    try {
+      assert.equal(app.isReady(), false);
+      const cfg = store.load();
+      const provider = cfg.providers.find((item) => item.id === 'fixture');
+      assert.equal(cfg.projectLock, 'fixture-project');
+      assert.equal(provider.cookie, ${JSON.stringify(cookie)});
+      assert.equal(cfg.quips.apiKey, ${JSON.stringify(quips)});
+      if (mode === 'migrate') {
+        assert.equal(provider.apiKey, ${JSON.stringify(first)});
+        assert.equal(provider.accessToken, ${JSON.stringify(token)});
+        provider.apiKey = ${JSON.stringify(second)};
+        provider.accessToken = '';
+        assert.equal(store.save(), true);
+      } else {
+        assert.equal(provider.apiKey, ${JSON.stringify(second)});
+        assert.equal(provider.accessToken, '');
+        assert.equal(store.save(), true);
+      }
+      assert.ok(fs.statSync(path.join(dir, 'config.json.recovery')).isFile());
+      app.whenReady().then(() => app.quit());
+    } catch (error) {
+      console.error(error);
+      app.exit(1);
+    }
+  `);
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const launch = async (mode) => {
+    const args = [appFile, mode];
+    const options = { cwd: dir, env, timeout: 30000, encoding: 'utf8', windowsHide: true };
+    let result = spawnSync(electron, args, options);
+    // Windows can briefly hold the executable after extraction or a previous exit.
+    // EBUSY means the child never started. Do not retry a crash or failed assertion.
+    for (let attempt = 0; result.error?.code === 'EBUSY' && attempt < 8; attempt++) {
+      await delay(Math.min(100 * 2 ** attempt, 1000));
+      result = spawnSync(electron, args, options);
+    }
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `Electron config ${mode}: ${result.stderr}`);
+  };
+  await launch('migrate');
+  for (const name of fs.readdirSync(dir).filter((name) => name.startsWith('config.json'))) {
+    const disk = fs.readFileSync(path.join(dir, name), 'utf8');
+    for (const secret of [first, second, token, cookie, quips, oldBackup]) assert.ok(!disk.includes(secret), name);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).projectLock, 'fixture-project');
+  await launch('restart');
+
+  // Corrupt the primary after a successful write and recover the cleared value from the backup.
+  fs.writeFileSync(file, '{"apiKey":"' + first);
+  await launch('recover');
+  assert.ok(fs.readdirSync(dir).some((name) => name.startsWith('config.json.broken-') && name !== 'config.json.broken-fixture'));
+  for (const name of fs.readdirSync(dir).filter((name) => name.startsWith('config.json'))) {
+    assert.ok(!fs.readFileSync(path.join(dir, name), 'utf8').includes(first), name);
+  }
+});
+
+test('Windows config never overwrites unreadable ciphertext and can retry a failed save', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const store = new JsonStore(file, defaultConfig);
+  store.load().quips.apiKey = 'fixture-retry-secret';
+  fs.mkdirSync(file + '.bak');
+  assert.equal(store.save(), false);
+  for (const name of fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile())) {
+    assert.ok(!fs.readFileSync(path.join(dir, name.name), 'utf8').includes('fixture-retry-secret'));
+  }
+  fs.rmdirSync(file + '.bak');
+  assert.equal(store.save(), true);
+  const valid = fs.readFileSync(file, 'utf8');
+  const invalid = JSON.parse(valid);
+  invalid.quips.apiKey.$spectrettaDpapiV1 = 'Zml4dHVyZS1pbnZhbGlk';
+  fs.writeFileSync(file, JSON.stringify(invalid));
+  const reload = new JsonStore(file, defaultConfig);
+  assert.equal(reload.load().quips.apiKey, 'fixture-retry-secret');
+  reload.data.quips.apiKey = '';
+  assert.equal(reload.save(), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), invalid);
+  fs.writeFileSync(file, valid);
+  assert.equal(reload.load().quips.apiKey, 'fixture-retry-secret');
+  reload.data.quips.apiKey = '';
+  assert.equal(reload.save(), true);
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, '');
+});
+
+test('Windows private provider URLs migrate without changing the original endpoint or relay label', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-url-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const baseUrl = 'https://fixture-user:fixture-pass@example.test/custom';
+  const usageUrl = 'https://example.test/api?key=fixture-query';
+  const name = '中转站 ' + baseUrl.replace(/^https:\/\//, '');
+  const providers = [{ id: 'fixture', type: 'custom', name, baseUrl, usageUrl },
+    { id: 'plain', type: 'custom', baseUrl: 'https://public.example.test/api' }];
+  fs.writeFileSync(file, JSON.stringify({ providers }));
+  fs.writeFileSync(file + '.bak', JSON.stringify({ providers }));
+  const data = new JsonStore(file, defaultConfig).load();
+  assert.deepEqual(data.providers.find((p) => p.id === 'fixture'), providers[0]);
+  for (const snapshot of [file, file + '.bak']) {
+    const disk = fs.readFileSync(snapshot, 'utf8');
+    assert.ok(/public\.example\.test/.test(disk));
+    assert.doesNotMatch(disk, /fixture-user|fixture-pass|fixture-query/);
+  }
+  fs.unlinkSync(file);
+  assert.deepEqual(new JsonStore(file, defaultConfig).load().providers.find((p) => p.id === 'fixture'), providers[0]);
+});
+
+test('Windows failed primary rename leaves the sole readable backup available for restart', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-fallback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const backup = file + '.bak';
+  fs.writeFileSync(backup, JSON.stringify({ quips: { apiKey: 'fixture-old-key' } }));
+  const store = new JsonStore(file, defaultConfig);
+  assert.equal(store.load().quips.apiKey, 'fixture-old-key');
+  const previous = fs.readFileSync(backup);
+  store.data.quips.apiKey = 'fixture-new-key';
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file) throw Object.assign(new Error('injected primary rename failure'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try { assert.equal(store.save(), false); }
+  finally { fs.renameSync = rename; }
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(fs.readFileSync(backup), previous);
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, 'fixture-old-key');
+  assert.equal(store.save(), true);
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, 'fixture-new-key');
+});
+
+test('Windows committed recovery blocks stale backup credentials after denied backup update', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-recovery-commit-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const old = { id: 'fixture', type: 'custom', apiKey: 'fixture-old-key', baseUrl: 'https://example.test/?key=fixture-old-query',
+    usageUrl: 'https://fixture-user:fixture-password@example.test/usage', name: '中转站 example.test/?key=fixture-old-query' };
+  const cleared = { ...old, apiKey: '', baseUrl: 'https://example.test/', usageUrl: 'https://example.test/usage', name: '中转站 example.test' };
+  fs.writeFileSync(file, JSON.stringify({ providers: [old] }));
+  fs.writeFileSync(file + '.bak', JSON.stringify({ providers: [old] }));
+  const store = new JsonStore(file, defaultConfig);
+  const provider = store.load().providers.find((p) => p.id === 'fixture');
+  Object.assign(provider, cleared);
+  const oldBackup = fs.readFileSync(file + '.bak');
+
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file + '.bak') throw Object.assign(new Error('fixture denied backup'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try {
+    assert.equal(store.save(), true);
+    assert.deepEqual(fs.readFileSync(file + '.bak'), oldBackup);
+    assert.deepEqual(new JsonStore(file, defaultConfig).load().providers.find((p) => p.id === 'fixture'), cleared);
+    fs.writeFileSync(file, 'corrupt primary fixture');
+    const recovered = new JsonStore(file, defaultConfig);
+    assert.deepEqual(recovered.load().providers.find((p) => p.id === 'fixture'), cleared);
+    assert.equal(recovered.save(), true);
+  } finally { fs.renameSync = rename; }
+  const retry = new JsonStore(file, defaultConfig);
+  assert.deepEqual(retry.load().providers.find((p) => p.id === 'fixture'), cleared);
+  assert.equal(retry.save(), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file + '.bak', 'utf8')).providers.find((p) => p.id === 'fixture'), cleared);
+  for (const name of fs.readdirSync(dir)) {
+    assert.doesNotMatch(fs.readFileSync(path.join(dir, name), 'utf8'), /fixture-old-key|fixture-old-query|fixture-password/);
+  }
+});
+
+test('Windows recovery commit failure rolls primary back and allows retry', {
+  skip: process.platform !== 'win32',
+}, (t) => {
+  const { JsonStore, defaultConfig } = require('../src/main/config');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-config-recovery-rollback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  const store = new JsonStore(file, defaultConfig);
+  store.load().quips.apiKey = 'fixture-old';
+  assert.equal(store.save(), true);
+  const previous = [file, file + '.bak', file + '.recovery'].map((name) => fs.readFileSync(name));
+  store.data.quips.apiKey = '';
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === file + '.recovery') throw Object.assign(new Error('fixture denied recovery'), { code: 'EACCES' });
+    return rename(from, to);
+  };
+  try { assert.equal(store.save(), false); }
+  finally { fs.renameSync = rename; }
+  for (const [index, name] of [file, file + '.bak', file + '.recovery'].entries()) {
+    assert.deepEqual(fs.readFileSync(name), previous[index]);
+  }
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, 'fixture-old');
+  assert.equal(store.save(), true);
+  fs.writeFileSync(file, '{corrupt');
+  assert.equal(new JsonStore(file, defaultConfig).load().quips.apiKey, '');
+});

@@ -5,7 +5,9 @@
 body { margin: 0; display: flex; height: 100vh; font-family: var(--font-sans); font-size: var(--font-size-md); line-height: 1.5; color: var(--color-ink); background: var(--page); }
 
 /* 侧栏 */
-#nav { width: 178px; flex-shrink: 0; background: var(--line); color: var(--color-surface); display: flex; flex-direction: column; padding: 24px 12px 16px; gap: 2px; overflow-y: auto; }
+#nav { width: 178px; flex-shrink: 0; background: var(--line); color: var(--color-surface); display: flex; flex-direction: column; padding: 0 12px 12px; gap: 2px; min-height: 0; }
+#nav .nav-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding-top: 20px; scrollbar-color: var(--hint) transparent; }
+#nav .nav-scroll > * { flex-shrink: 0; }
 #nav .brand { font-weight: 800; font-size: 17px; letter-spacing: .5px; padding: 4px 12px 18px; color: var(--color-surface); }
 #nav .brand small { display: block; font-weight: 400; font-size: var(--font-size-xs); letter-spacing: 0; opacity: .6; margin-top: 2px; }
 #nav .nav-label { font-size: var(--font-size-xs); letter-spacing: .12em; opacity: .6; padding: 12px 12px 2px; }
@@ -13,11 +15,10 @@ body { margin: 0; display: flex; height: 100vh; font-family: var(--font-sans); f
 #nav a:hover { background: color-mix(in srgb, var(--color-surface) 8%, transparent); color: var(--color-surface); }
 #nav a.active { background: color-mix(in srgb, var(--color-surface) 13%, transparent); color: var(--color-surface); font-weight: 700; }
 #nav a.active::before { content: ""; position: absolute; left: -12px; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: var(--color-surface); }
-.nav-foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
-.nav-foot a { margin-bottom: 6px; }
+.nav-foot { flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--color-surface) 20%, transparent); }
 /* 保存提示三态：成功 / 脏 / 失败各用一个文字色令牌（不再把背景色令牌当文字色）。
    侧栏是深底，所以各自向 --color-surface 提亮到可读；默认态直接继承侧栏文字色。 */
-#save-msg { font-size: var(--font-size-xs); color: inherit; padding: 6px 2px; min-height: 18px; }
+#save-msg { font-size: var(--font-size-xs); color: inherit; padding: 6px 2px; min-height: 18px; max-height: 80px; overflow: auto; overflow-wrap: anywhere; }
 #save-msg[data-state="ok"] { color: color-mix(in srgb, var(--ok) 55%, var(--color-surface)); }
 #save-msg[data-state="dirty"] { color: color-mix(in srgb, var(--color-warn) 55%, var(--color-surface)); }
 #save-msg[data-state="error"] { color: color-mix(in srgb, var(--err) 55%, var(--color-surface)); }
@@ -184,7 +185,7 @@ body.wizard-open #nav{opacity:.45;pointer-events:none}
 .setup-wizard .wizard-tool .hint{margin:0 0 0 auto;font-family:Consolas,"Cascadia Mono",monospace;font-size:var(--font-size-xs)}
 .setup-wizard .muted{opacity:.45}
 .setup-wizard .wizard-test-row{display:flex;align-items:center;gap:12px;margin-top:14px}
-.setup-wizard .wizard-actions{position:sticky;bottom:0;background:linear-gradient(transparent,var(--page) 32%);padding:24px 0 8px}
+.setup-wizard .wizard-actions{display:block;padding:16px 0 8px}
 .setup-wizard #guide-result{margin:0}
 /* 三小步引导：基础功能清单、可选组件行。沿用现有 .setup-guide/.wizard-* 配色，不加新视觉体系。 */
 .setup-wizard .guide-points{margin:8px 0 0;padding-left:20px;line-height:1.8}
@@ -205,11 +206,12 @@ body.wizard-open #nav{opacity:.45;pointer-events:none}
   .capability-line { grid-template-columns: 1fr 1fr; }.capability-line span:last-child { grid-column: 1/-1; }
 }
 @media(max-width: 540px) {
-  body { display: block; height: auto; } #nav { width: 100%; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 4px; padding: 10px; }
+  body { flex-direction: column; } #nav { width: 100%; max-height: 45vh; padding: 6px 10px; }
+  #nav .nav-scroll { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 4px; padding-top: 0; }
   #nav .brand { grid-column: 1/-1; padding: 0 8px 8px; } #nav .brand small { display: none; }
   #nav a { padding: 7px; font-size: var(--font-size-sm); } #nav a.active::before { display: none; }
-  .nav-foot { grid-column: 1/-1; display: flex; gap: 10px; align-items: center; }.nav-foot #save { width: auto; }
-  main { overflow: visible; padding: 20px 12px; }.tool-row { padding: 16px; }.tool-heading { align-items: start; }
+  .nav-foot { flex-direction: row; gap: 10px; align-items: center; }.nav-foot #save { width: auto; flex-shrink: 0; }
+  main { padding: 20px 12px; }.tool-row { padding: 16px; }.tool-heading { align-items: start; }
   .tool-controls { flex-wrap: wrap; }.tool-controls input { flex-basis: 100%; }
 }
 
@@ -257,3 +259,19 @@ body.wizard-open #nav{opacity:.45;pointer-events:none}
 .import-action .hint { margin: 0; font-size: var(--font-size-sm); }
 .import-action a { color: var(--text); }
 #import-accounts, #import-tools { margin-bottom: 8px; }
+#tab-import { overflow-wrap: anywhere; }
+#tab-import .page-heading, .dot-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+#tab-import .page-heading > *, .dot-heading > *, .dot-guide .toolbar { margin: 0; }
+.dot-heading { margin-bottom: 8px; }
+.dot-guide [role=status] { margin-bottom: 10px; }
+.dot-guide p:empty { display: none; }
+#dot-enable { background: var(--line); color: var(--color-surface); border-color: var(--line); }
+#dot-enable:hover { opacity: .86; }
+#dot-copy-result { margin: 8px 0 0; user-select: text; }
+#dot-pair code { user-select: all; }
+@media (max-width: 720px) {
+  .import-row, .import-action { flex-wrap: wrap; gap: 6px; }
+  .import-main { flex-basis: 100%; }
+  .import-action { max-width: 100%; }
+  #tab-import button { max-width: 100%; height: auto; min-height: calc(var(--space-4) * 2); white-space: normal; }
+}

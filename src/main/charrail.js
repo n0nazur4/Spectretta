@@ -210,7 +210,8 @@ function dedupeRoster(entries) {
     const seen = new Set();
     for (const entry of list) {
       for (const ticket of entry.tickets) {
-        const key = itemKey(ticket);
+        // A child session's visible id can be a shared nickname, not a ticket id.
+        const key = ticket.source === 'codex' && ticket.sessionId ? 'codex:' + ticket.sessionId : itemKey(ticket);
         if (!seen.has(key)) tickets.push(ticket);
         seen.add(key);
       }
@@ -230,6 +231,7 @@ function dedupeRoster(entries) {
       quotaSource: entry.quotaSource || '',
       quotaSourceLabel: entry.quotaSourceLabel || entry.quotaSource || '',
       quotaSourceKind: entry.quotaSourceKind || null,
+      quota: entry.quota,
       session: entry.sessionLabel || entry.session || '',
       project: entry.project || '',
       state: entry.state,
@@ -284,10 +286,19 @@ function filterEnabledHosts(radar, enabledIds) {
   return radar;
 }
 
-function rateOf(rates, host) {
-  const rate = rates && typeof rates === 'object' ? rates[host] : null;
-  if (!rate || rate.kind !== 'window' || !(Number(rate.perHour) > 0)) return null;
-  return Math.round(rate.perHour * 10) / 10;
+function railRate(rate, quota, currency, now) {
+  if (!Number.isFinite(rate?.perHour) || rate.perHour <= 0
+      || (rate.expiresAt != null && !(rate.expiresAt > now))
+      || (rate.elapsedMs != null && !(rate.elapsedMs >= 60000))) return null;
+  const value = rate.perHour;
+  if (quota.amountLabel) {
+    if (rate.kind !== 'money' || (currency && currency !== rate.currency)) return null;
+    const speed = value < 0.01 ? '<' + fmtMoney(0.01, rate.currency) : fmtMoney(value, rate.currency);
+    return { value, label: '↓' + speed + '/h' };
+  }
+  if (rate.kind !== 'window' || !Number.isFinite(quota.percent)) return null;
+  const percent = Math.round(value * 10) / 10;
+  return { value: percent || value, label: '↓' + (percent || '<0.1') + '%/h' };
 }
 
 /**
@@ -296,7 +307,7 @@ function rateOf(rates, host) {
  */
 function buildRail(options = {}) {
   const radar = asObject(options.radar) || {};
-  const rates = asObject(options.rates) || {};
+  const ratesByProvider = asObject(options.ratesByProvider);
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   // 项目来源模式：locked = 用户锁定；auto = 跟随最近真实输入。缺省按 auto。
   const projectMode = options.projectMode === 'locked' ? 'locked' : 'auto';
@@ -313,7 +324,13 @@ function buildRail(options = {}) {
   };
   for (const item of items) takeTicket(item);
   // Codex GPT 子会话等「有执行证据」的现场票：与 PM 票同一套芯片，不放宽其它宿主。
-  for (const item of (Array.isArray(options.sessionTickets) ? options.sessionTickets : [])) takeTicket(item);
+  for (const item of (Array.isArray(options.sessionTickets) ? options.sessionTickets : [])) {
+    // ticketItems only emits proven children. Its unbound rows keep the human
+    // title in id, and some Desktop versions omit the parent UUID entirely.
+    if (item?.source === 'codex' && item.sessionId && item.ticketId === '') {
+      takeTicket({ ...item, subagent: true, title: item.title || (item.id !== item.sessionLabel ? item.id : '') });
+    } else takeTicket(item);
+  }
   for (const host of (options.runningHosts || [])) {
     if (typeof host === 'string' && host && !grouped.has(host)) grouped.set(host, []);
   }
@@ -336,18 +353,21 @@ function buildRail(options = {}) {
     const idleMinutes = firstAt ? Math.max(0, Math.round((now - firstAt) / 60000)) : null;
 
     const quotaSourceLabel = host.quotaSource
-      ? (oneLine(sourceLabels[host.quotaSource], 40) || host.quotaSource) : '';
+      ? (oneLine(sourceLabels[host.quotaSource], 120) || host.quotaSource) : '';
     const quotaSourceKind = sourceKindOf(options.sourceKinds, host.quotaSource);
     const hostKind = harnessRegistry.harnessKind(host.host);
     // 当前宿主的悬停卡必须与桌宠/面板的实时路由一致：PM radar 的 provider 只是配置默认，
     // 实际模型（如 ZCode · Kimi K3）matched 到 Kimi API 时，不能被旧的 zhipu 覆盖。
-    const live = options.live && sameHost(options.live.host, host.host) ? options.live : null;
+    const candidate = options.liveByHost?.[host.host] || options.live;
+    const live = candidate && sameHost(candidate.host, host.host) ? candidate : null;
     const liveModel = live ? modelOnly(live.modelLabel) : '';
     const liveHasSource = !!(live?.providerId && !['unmatched', 'direct', 'external'].includes(live.quotaMode));
-    const unbound = ['unmatched', 'direct', 'external'].includes(live?.quotaMode) || (live?.quotaMode === 'matched' && !liveHasSource);
+    const unbound = ['unmatched', 'direct', 'external'].includes(live?.quotaMode)
+      || (live?.quotaMode === 'matched' && !liveHasSource)
+      || (live?.quotaMode === 'official' && quotaSourceKind !== 'official');
     const effectiveSource = liveHasSource ? live.providerId : (unbound ? '' : host.quotaSource || '');
     const effectiveSourceLabel = liveHasSource
-      ? (oneLine(live.sourceLabel, 40) || live.providerId)
+      ? (oneLine(live.sourceLabel, 120) || live.providerId)
       : (unbound ? '' : quotaSourceLabel);
     const effectiveSourceKind = liveHasSource
       ? (badgeKind(live.sourceKind) || sourceKindOf(options.sourceKinds, live.providerId))
@@ -364,8 +384,14 @@ function buildRail(options = {}) {
     const missingQuota = unbound || !effectiveSource || (!liveHasSource && host.state === 'unknown' && !host.free);
     const liveQuotaFields = missingQuota ? { state: 'unknown', percent: null, amountLabel: '', availability: '' }
       : liveHasSource ? liveQuota(live) : null;
-    const rate = effectiveSource && effectiveSource === host.quotaSource && liveQuotaFields?.state !== 'unknown'
-      ? rateOf(rates, host.host) : null;
+    // 先匹配账户，再取速率。旧调用方的 host 索引只能证明 radar.provider，
+    // 不能用于不同的实时账户；提供了新索引但还没样本时也不能回填旧速率。
+    const quota = liveQuotaFields || host;
+    const sample = ratesByProvider ? ratesByProvider[effectiveSource]
+      : effectiveSource === host.provider ? options.rates?.[host.host] : null;
+    const available = effectiveSource && (liveHasSource || effectiveSource === host.provider)
+      && !quota.free && ['ok', 'low'].includes(quota.state);
+    const rate = available ? railRate(sample, quota, liveHasSource ? live.snapshot?.currency : null, now) : null;
     const entry = {
       host: host.host,
       harness: host.harness || host.host,
@@ -419,13 +445,16 @@ function buildRail(options = {}) {
         source: effectiveSource,
         sourceLabel: effectiveSourceLabel,
         sourceKind: effectiveSourceKind,
-        ratePerHour: rate,
-        rateLabel: rate === null ? '' : `↓${rate}%/h`,
+        ratePerHour: rate?.value ?? null,
+        rateLabel: rate?.label || '',
+        rateStatus: !rate && available && liveHasSource && (quota.amountLabel || Number.isFinite(quota.percent))
+          ? '速率采样中' : '',
         amountLabel: liveQuotaFields ? liveQuotaFields.amountLabel : (host.amountLabel || ''),
       },
       tickets: tickets.map((item) => ({
         id: item.id,
         source: item.source,
+        subagent: !!item.subagent,
         title: oneLine(item.title, 40),
         lane: item.lane,
         laneLabel: laneLabel(item.lane),
@@ -440,10 +469,10 @@ function buildRail(options = {}) {
         sessionLabel: oneLine(item.sessionLabel, 80),
         sessionId: oneLine(item.sessionId, 80),
         parentSession: oneLine(item.parentSession || item.parentSessionId || '', 80),
-        observedModel: host.observedModel || '',
-        observedModelLabel: host.observedModelLabel || '未知',
-        quotaSource: host.quotaSource || '',
-        quotaSourceLabel,
+        observedModel: effectiveObservedModel,
+        observedModelLabel: effectiveModelLabel,
+        quotaSource: effectiveSource,
+        quotaSourceLabel: effectiveSourceLabel,
         worktree: worktreeLabel(item.worktree),
         lastActivityAt: item.lastActivityAt || '',
       })),
@@ -483,7 +512,7 @@ function buildRail(options = {}) {
 }
 
 function laneLabel(lane) {
-  return { working: '进行中', confirm: '等你确认', review: '待验收', blocked: '卡住', queued: '排队中', landed: '已落地' }[lane] || lane;
+  return { working: '进行中', confirm: '等你确认', review: '待验收', blocked: '卡住', queued: '排队中', landed: '已落地', closed: '已结束' }[lane] || lane;
 }
 
 /* ---------- 事件与气泡 ---------- */

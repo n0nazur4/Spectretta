@@ -383,7 +383,7 @@ test('about page shows current/latest versions and a manual release entry', () =
   assert.match(js, /已下载，重启即可安装/, 'downloaded 文案带最新版本');
   assert.match(html, /id="update-manual"/, '手动安装包入口存在');
   assert.match(html, /打开发布页（手动安装包）/, '入口文案');
-  assert.match(js, /https:\/\/github\.com\/akane-503\/ai-pet\/releases\/latest/, '入口指向发布页');
+  assert.match(js, /https:\/\/github\.com\/n0nazur4\/Spectretta\/releases\/latest/, '入口指向发布页');
 });
 
 // T-131：关于页打开即显示最近检查状态与时间——状态机新增 checkedAt（epoch ms）。

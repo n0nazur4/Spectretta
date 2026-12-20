@@ -28,9 +28,16 @@
     if (!reopen && !shouldOpen(cfg, meta)) return;
     const clone = x => JSON.parse(JSON.stringify(x));
     const host = document.createElement('div');
+    if (document.querySelector('.setup-wizard')) return;
+    const opener = document.activeElement;
+    const background = [...document.body.children].filter(el => !el.inert);
     host.className = 'setup-guide setup-wizard';
+    host.setAttribute('role', 'dialog');
+    host.setAttribute('aria-modal', 'true');
+    host.setAttribute('aria-labelledby', 'wizard-title');
+    host.tabIndex = -1;
     host.innerHTML = `<div class="wizard-inner">
-      <div class="wizard-head"><p class="wizard-step" id="wizard-step"></p><h2 id="wizard-title"></h2></div>
+      <div class="wizard-head"><p class="wizard-step" id="wizard-step"></p><h2 id="wizard-title" tabindex="-1"></h2></div>
       <section id="wizard-basics">
         <ul class="guide-points">
           <li><b>看额度</b>：桌宠旁边显示当前工具的余额、窗口用量和消耗速度；点角色弹气泡。</li>
@@ -59,9 +66,19 @@
       </div>
     </div>`;
     document.body.append(host);
+    background.forEach(el => { el.inert = true; });
+    host.addEventListener('keydown', e => {
+      if (e.key !== 'Tab') return;
+      const controls = [...host.querySelectorAll('input,select,button')].filter(el => !el.disabled && el.getClientRects().length);
+      const first = controls[0], last = controls[controls.length - 1];
+      if (!first || (e.shiftKey ? document.activeElement === first : document.activeElement === last) || document.activeElement === host || document.activeElement === $('#wizard-title')) {
+        e.preventDefault();
+        (e.shiftKey ? last || host : first || host).focus();
+      }
+    });
     document.body.classList.add('wizard-open');
     const $ = s => host.querySelector(s);
-    let step = 0, busy = false, providerIndex = 0, draft = null, verified = false;
+    let step = 0, busy = false, providerIndex = 0, draft = null, verified = false, requestId = 0;
 
     // 首次显示就算看过：关掉设置窗口也不会下次再弹；老用户由主进程迁移拦住。
     if (!reopen) {
@@ -122,21 +139,38 @@
     // ---------- 账号 ----------
     function renderProvider() {
       const box = $('#wizard-provider');
-      box.innerHTML = `<p class="hint">选择来源，填写信息，测试成功后启用。只查询额度，不发送聊天或生成内容。这一步也可以跳过，之后在「账号与额度」里连。</p>
+      box.innerHTML = `<p class="hint">选择来源，填写信息，测试成功后启用；没有通过测试的账号不会随引导保存。只查询额度，不发送聊天或生成内容。这一步也可以跳过，之后在「账号与额度」里连。</p>
         <label>选择来源 <select id="guide-source"></select></label><div id="guide-auth"></div><div id="guide-fields" class="guide-fields"></div>
         <p id="guide-help" class="hint"></p>
         <div class="wizard-test-row"><button id="guide-test">测试连接</button><span id="guide-result" class="hint" role="status" aria-live="polite">填写后先测试一下，确认能读到余额或额度。</span></div>`;
       const options = [];
-      (cfg.providers || []).forEach((p, i) => { const o = document.createElement('option'); o.value = i; o.textContent = TITLES[p.type] || p.name; $('#guide-source').append(o); options.push(i); });
-      $('#guide-source').onchange = () => { providerIndex = Number($('#guide-source').value); draft = clone((cfg.providers || [])[providerIndex] || {}); verified = false; renderFields(); };
+      (cfg.providers || []).forEach((p, i) => { const o = document.createElement('option'); o.value = i; o.textContent = p.name || TITLES[p.type] || p.type; $('#guide-source').append(o); options.push(i); });
+      $('#guide-source').onchange = () => {
+        providerIndex = Number($('#guide-source').value);
+        draft = clone((cfg.providers || [])[providerIndex] || {});
+        invalidate('来源已切换，请测试新账号。');
+        renderFields();
+      };
       $('#guide-test').onclick = testProvider;
       if (!(cfg.providers || []).length) { box.querySelector('#guide-source').closest('label').textContent = '没有可用的账号，稍后在设置里添加。'; }
       providerIndex = options[0] || 0; draft = clone((cfg.providers || [])[providerIndex] || {}); renderFields();
     }
-    function invalidate() { verified = false; $('#guide-result').textContent = '信息已修改，请重新测试。'; }
+    function invalidate(message = '信息已修改，请重新测试。') {
+      requestId++;
+      verified = false;
+      $('#guide-result').textContent = message;
+      $('#guide-test').disabled = false;
+    }
     function renderFields() {
       $('#guide-fields').replaceChildren(); $('#guide-auth').replaceChildren();
-      if (!draft || !draft.type) return;
+      const hasFields = draft && fieldsFor(draft).length > 0;
+      $('#guide-test').disabled = !hasFields;
+      if (!hasFields) {
+        const name = draft?.name || TITLES[draft?.type] || '所选来源';
+        $('#guide-help').textContent = '请在「设置 → 账号与额度」找到「' + name + '」账号（如已停用，请展开「已停用」），启用并打开「连接与提醒设置」后按该来源的字段配置，再点「测试」。';
+        $('#guide-result').textContent = '此来源在引导中不提供配置；完成引导不会更改它。';
+        return;
+      }
       if (draft.type === 'gemini') {
         const label = document.createElement('label'); label.textContent = '连接方式 ';
         const select = document.createElement('select');
@@ -154,16 +188,21 @@
         : '填写该服务自己的 Key。测试只查询余额或订阅额度，Key 保存在本机。';
     }
     async function testProvider() {
-      if (busy || !draft) return;
-      verified = false; lock(true); $('#guide-result').textContent = '正在查询，请稍候…';
+      if (busy || !draft || !fieldsFor(draft).length) return;
+      const id = ++requestId;
+      const testedDraft = clone(draft);
+      verified = false;
+      $('#guide-test').disabled = true;
+      $('#guide-result').textContent = '正在查询，请稍候…';
       try {
-        const needsAccount = draft.type === 'newapi' || (draft.type === 'gemini' && draft.auth === 'relay');
-        if (needsAccount && (!draft.accessToken || !draft.userId || !draft.baseUrl)) throw new Error('请填写地址、系统访问令牌和用户 ID。');
-        const r = await invoke('provider:test', { ...draft, enabled: true, announcements: false });
+        const needsAccount = testedDraft.type === 'newapi' || (testedDraft.type === 'gemini' && testedDraft.auth === 'relay');
+        if (needsAccount && (!testedDraft.accessToken || !testedDraft.userId || !testedDraft.baseUrl)) throw new Error('请填写地址、系统访问令牌和用户 ID。');
+        const r = await invoke('provider:test', { ...testedDraft, enabled: true, announcements: false });
+        if (id !== requestId) return;
         verified = usable(r);
-        $('#guide-result').textContent = verified ? '连接成功，已读到有效额度。点「完成设置」保存。' : r.error || '接口未返回可用余额或额度，请检查账户查询权限。';
-      } catch (e) { $('#guide-result').textContent = '测试未通过：' + e.message; }
-      finally { lock(false); }
+        $('#guide-result').textContent = verified ? '连接成功，已读到有效额度。点「完成设置」保存。' : r?.error || '接口未返回可用余额或额度，请检查账户查询权限。';
+      } catch (e) { if (id === requestId) $('#guide-result').textContent = '测试未通过：' + e.message; }
+      finally { if (id === requestId && !busy) $('#guide-test').disabled = false; }
     }
 
     // ---------- 步骤与完成 ----------
@@ -175,12 +214,14 @@
       $('#wizard-step').textContent = '第 ' + (step + 1) + ' 步 / 共 ' + STEPS.length + ' 步 · ' + STEPS[step].label;
       $('#wizard-title').textContent = STEPS[step].title;
       $('#wizard-msg').textContent = '';
+      host.scrollTop = 0;
+      $('#wizard-title').focus({ preventScroll: true });
     }
     function lock(v) {
       busy = v;
       host.querySelectorAll('input,select,button').forEach(e => {
         if (v) { e.disabled = true; return; }
-        e.disabled = e.dataset.guideComponent ? e.dataset.guideLocked === '1' : false;
+        e.disabled = e.dataset.guideComponent ? e.dataset.guideLocked === '1' : e.id === 'guide-test' && !fieldsFor(draft || {}).length;
       });
     }
     function selectedComponents() {
@@ -206,15 +247,24 @@
         const components = selectedComponents();
         if (components) patch.components = components;
       }
+      if (!verified && fieldsFor(draft || {}).length) invalidate('账号尚未通过测试，本次不会保存该账号。');
+      requestId++;
       lock(true);
+      host.focus({ preventScroll: true });
       $('#wizard-msg').textContent = '正在保存…';
       try {
         await apply(patch);
         const openSkills = !skip && $('#guide-skills').checked;
         close(); done(openSkills);
-      } catch (e) { $('#wizard-msg').textContent = '保存失败：' + e.message; lock(false); }
+      } catch (e) { $('#wizard-msg').textContent = '保存失败：' + e.message; lock(false); $('#wizard-next').focus(); }
     }
-    function close() { document.body.classList.remove('wizard-open'); host.remove(); }
+    function close() {
+      document.body.classList.remove('wizard-open');
+      host.remove();
+      background.forEach(el => { el.inert = false; });
+      if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+      else document.querySelector('#nav a.active')?.focus();
+    }
 
     $('#wizard-back').onclick = () => { if (step > 0) showStep(step - 1); };
     $('#wizard-skip').onclick = () => finish(true);
@@ -225,7 +275,80 @@
     showStep(0);
   }
 
-  const api = { usable, fieldsFor, shouldOpen, mount };
+  // The inline guide shares the import route. Opening it only reads status.
+  function dotGuide($, invoke) {
+    const labels = {
+      missing: '增强版 Schlenk 不可用', disabled: '尚未启用', unpaired: '等待配对',
+      offline: '接单端离线', ready: '已连接，可以接单', busy: '正在执行任务', error: '检测失败',
+    };
+    const enable = $('#dot-enable');
+    const refresh = $('#dot-refresh');
+    const skip = $('#dot-skip');
+    const status = $('#dot-status');
+    const message = $('#dot-message');
+    const copy = $('#dot-copy');
+    const feedback = $('#dot-copy-result');
+    let command = '';
+    let busy = false;
+
+    async function update(install) {
+      if (busy || (install && enable.hidden)) return;
+      busy = refresh.disabled = enable.disabled = true;
+      command = feedback.textContent = '';
+      copy.hidden = true;
+      skip.disabled = install;
+      status.textContent = install ? '正在启用 Dot…' : '正在检测 Dot…';
+      message.textContent = '';
+      $('#dot-pair').hidden = true;
+      try {
+        const result = install ? await invoke('dot:enable') : await invoke('dot:status');
+        if (!result || !Object.hasOwn(labels, result.state)) throw new Error();
+        const { state, schlenkVersion, enhanced, enabled } = result;
+        $('#dot-version').textContent = schlenkVersion ? 'Schlenk ' + schlenkVersion : '';
+        status.textContent = labels[state];
+        message.textContent = ['missing', 'error'].includes(state) ? result.message || '' : '';
+        enable.hidden = $('#dot-consent').hidden = !(enhanced && !enabled && state === 'disabled');
+        $('#dot-pair').hidden = state !== 'unpaired' && state !== 'offline';
+        if (!$('#dot-pair').hidden) {
+          $('#dot-pair code').textContent = state === 'offline'
+            ? '$dot 帮我连接已配对的本机接单端' : '$dot 帮我配对并连接本机接单端';
+        }
+        skip.textContent = enabled ? '查看本机配置' : '暂时跳过';
+        if (enabled && typeof result.cli === 'string' && result.cli.trim()) {
+          command = result.cli;
+          copy.hidden = false;
+        }
+      } catch {
+        status.textContent = install ? '启用未完成' : '无法读取 Dot 状态';
+        message.textContent = '请刷新状态后重试。也可以稍后从「快速设置」继续。';
+        enable.hidden = $('#dot-consent').hidden = true;
+      } finally {
+        busy = refresh.disabled = enable.disabled = skip.disabled = false;
+      }
+    }
+    copy.onclick = async () => {
+      const text = command;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        if (text === command) feedback.textContent = '已复制。请粘贴到 PowerShell 中使用。';
+      } catch {
+        if (text === command) feedback.textContent = '请手动复制以下命令：' + text;
+      }
+    };
+    skip.onclick = () => {
+      $('.dot-guide').hidden = true;
+      $('#import-title').focus();
+    };
+    enable.onclick = () => update(true);
+    refresh.onclick = () => update(false);
+    return () => {
+      $('.dot-guide').hidden = false;
+      return update(false);
+    };
+  }
+
+  const api = { usable, fieldsFor, shouldOpen, mount, dotGuide };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.PetOnboarding = api;
 })(typeof globalThis === 'object' ? globalThis : this);

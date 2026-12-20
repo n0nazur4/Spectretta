@@ -636,7 +636,7 @@ test('char rail writes its dedupe ledger under the app data directory', async ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/* ---------- 六泳道驾驶舱（T-019） ---------- */
+/* ---------- 七泳道驾驶舱（T-019 / T-298） ---------- */
 
 const CP_NOW = Date.parse('2026-12-02T09:00:00.000Z');
 
@@ -653,7 +653,7 @@ function cockpitFixture() {
   const tickets = [
     { id: 'T-101', title: '六泳道驾驶舱', status: 'working', assignment: { workerId: 'w-cdp', worktree: 'D:/ai-pet.wt/w-cdp', branch: 'team/w-cdp' }, reports: [{ conclusion: '正在接面板', at: '2026-12-02T08:59:00Z' }] },
     { id: 'T-102', title: '角色值守条', status: 'working', assignment: { workerId: 'w-rail', worktree: 'D:/ai-pet.wt/w-rail', branch: 'team/w-rail' } },
-    { id: 'T-103', title: '已完成票', status: 'done' },
+    { id: 'T-103', title: '已完成票', status: 'done', assignment: { branch: 'team/w-merged' } },
     { id: 'T-104', title: '待验收票', status: 'ready', assignment: { worktree: 'D:/ai-pet.wt/w-review' } },
   ];
   const legacyBoard = { tasks: {
@@ -661,13 +661,15 @@ function cockpitFixture() {
     'T-202': { id: 'T-202', title: '等接口', status: '阻塞', blockedReason: '接口没回' },
     'T-203': { id: 'T-203', title: '排队中的票', status: '待认领' },
     'T-204': { id: 'T-204', title: '未合入待确认', status: '待验收', needsHuman: true, dispatch: { worktree: 'D:/ai-pet.wt/w-cdp', branch: 'team/w-cdp' }, evidence: [{ head: 'def5678', exit: 0, at: '2026-12-02T08:30:00Z', needsHuman: true }] },
+    'T-205': { id: 'T-205', title: '已结束', status: '关闭', dispatch: { worktree: 'D:/ai-pet.wt/w-closed' } },
   } };
   const worktrees = [
     { path: 'D:/ai-pet.wt/w-cdp', branch: 'team/w-cdp', head: 'aaa1111', dirty: 2 },
     { path: 'D:/ai-pet.wt/w-rail', branch: 'team/w-rail', head: 'bbb2222', dirty: 0 },
     { path: 'D:/ai-pet.wt/w-done', branch: 'team/w-done', head: 'ccc3333', dirty: 0 },
-    { path: 'D:/ai-pet.wt/product-build', branch: '', head: 'ddd4444', dirty: 0 },
-    { path: 'D:/ai-pet.wt/orphan-tree', branch: '', head: 'eee5555', dirty: 0 },
+    { path: 'D:/ai-pet.wt/w-closed', branch: '', head: 'ddd4444', dirty: 0 },
+    { path: 'D:/ai-pet.wt/product-build', branch: '', head: 'eee5555', dirty: 0 },
+    { path: 'D:/ai-pet.wt/orphan-tree', branch: '', head: 'fff6666', dirty: 0 },
   ];
   const gitFacts = {
     main: 'main0000',
@@ -675,19 +677,22 @@ function cockpitFixture() {
       'team/w-cdp': { landed: false, changedFiles: 4, head: 'aaa1111' },
       'team/w-rail': { landed: 'ancestor', changedFiles: 2, head: 'bbb2222' },
       'team/w-done': { landed: 'ancestor', changedFiles: 3, head: 'ccc3333' },
+      'team/w-merged': { landed: 'content', changedFiles: 1, head: 'abc3456' },
     },
     merged: [], unknownShas: [], worktrees,
   };
   return teamRadar.buildRadar({ status, tickets, legacyBoard, worktrees, gitFacts, now: CP_NOW });
 }
 
-test('cockpit lists six lanes in spec order with counts and the one-line headline', () => {
+test('cockpit lists seven lanes in spec order with counts and the one-line headline', () => {
   const model = cockpit.buildCockpit(cockpitFixture(), { now: CP_NOW });
-  assert.deepEqual(model.lanes.map((lane) => lane.key), ['confirm', 'review', 'working', 'queued', 'landed', 'blocked']);
-  assert.deepEqual(model.lanes.map((lane) => lane.label), ['等你确认', '待验收', '正在做', '排队', '已落地', '卡住']);
-  assert.deepEqual(model.lanes.map((lane) => lane.count), [2, 1, 2, 1, 1, 1]);
-  assert.deepEqual(model.counts, { confirm: 2, review: 1, working: 2, queued: 1, landed: 1, blocked: 1 });
+  assert.deepEqual(model.lanes.map((lane) => lane.key), ['confirm', 'review', 'working', 'queued', 'landed', 'closed', 'blocked']);
+  assert.deepEqual(model.lanes.map((lane) => lane.label), ['等你确认', '待验收', '正在做', '排队', '已落地', '已结束', '卡住']);
+  assert.deepEqual(model.lanes.map((lane) => lane.count), [2, 1, 2, 1, 1, 1, 1]);
+  assert.deepEqual(model.counts, { confirm: 2, review: 1, working: 2, queued: 1, landed: 1, closed: 1, blocked: 1 });
   assert.equal(model.summary.headline, '现在 2 个 Agent 在干 · 2 项等你确认');
+  assert.equal(model.lanes.find((lane) => lane.key === 'landed').items[0].id, 'T-103');
+  assert.equal(model.lanes.find((lane) => lane.key === 'closed').items[0].id, 'T-205');
   const confirm = model.lanes[0].items;
   assert.deepEqual(confirm.map((card) => card.id), ['T-201', 'T-204']);
   assert.ok(confirm.every((card) => card.canAck), '等你确认的卡片必须能写台账');
@@ -701,7 +706,7 @@ test('cockpit lists six lanes in spec order with counts and the one-line headlin
   assert.ok(working.every((card) => !card.canAck), '进行中的卡片不该出现验收按钮');
 });
 
-test('cockpit renderer wires six lanes, ack buttons, worktree groups and empty state', () => {
+test('cockpit renderer wires seven lanes, ack buttons, worktree groups and empty state', () => {
   assert.match(panelJs, /let projectMode = 'cockpit'/);
   assert.match(panelJs, /make\('project-mode-cockpit', '驾驶舱', 'cockpit'\)/);
   assert.match(panelJs, /make\('project-mode-tree', '任务树', 'tree'\)/);
@@ -715,8 +720,8 @@ test('cockpit renderer wires six lanes, ack buttons, worktree groups and empty s
   assert.match(panelJs, /window\.cockpit\.ack/);
   assert.match(panelJs, /function cpWorktrees/);
   assert.match(panelJs, /只显示，不自动删除任何工作树。/);
-  assert.match(panelJs, /cpEmpty\('现在没有任务在跑'/);
-  for (const lane of ['confirm', 'review', 'working', 'queued', 'landed', 'blocked']) {
+  assert.match(panelJs, /cpEmpty\('当前项目暂无工单或执行会话'/);
+  for (const lane of ['confirm', 'review', 'working', 'queued', 'landed', 'closed', 'blocked']) {
     assert.match(panelCss, new RegExp('\\.cp-lane-' + lane), 'lane style missing: ' + lane);
   }
   for (const group of ['active', 'landed', 'scratch', 'orphan']) {
@@ -725,7 +730,7 @@ test('cockpit renderer wires six lanes, ack buttons, worktree groups and empty s
   assert.match(panelCss, /\.cp-headline/);
   assert.match(panelCss, /\.cp-ack-ok/);
   assert.match(panelCss, /\.cp-ack-issue/);
-  assert.match(panelHtml, /六泳道驾驶舱/);
+  assert.match(panelHtml, /七泳道驾驶舱/);
 });
 
 test('cockpit keeps its lane body in a capped scroll area with fixed headline and counts', () => {
@@ -766,7 +771,7 @@ test('acceptance cards put decisions and approved deliverables ahead of optional
   assert.match(card, /cpFact\(outcome, '结论', card\.summary\)/);
   assert.match(card, /cpFact\(outcome, '缺口', card\.gap\)/);
   assert.match(card, /card\.deliverablePath && window\.cockpit\?\.openAcceptanceDeliverable/);
-  assert.match(card, /openAcceptanceDeliverable\(\{\s*root: cockpitRoot, id: card\.id, source: card\.source, head: card\.head,\s*\}\)/);
+  assert.match(card, /openAcceptanceDeliverable\(\{\s*root, id: card\.id, source: card\.source, head: card\.head,\s*\}\)/);
   assert.ok(card.indexOf('body.append(cpAckBox(card))') < card.indexOf('body.append(evidence)'));
   assert.match(card, /evidence\.className = 'cp-evidence'/);
   assert.doesNotMatch(card, /evidence\.open\s*=/);
@@ -802,7 +807,7 @@ test('cockpit ack writes team-acks.json and moves the item across lanes', async 
 
   const okRadar = teamRadar.buildRadar(radarInput);
   assert.deepEqual(okRadar.lanes.find((lane) => lane.key === 'confirm').items, []);
-  assert.deepEqual(okRadar.lanes.find((lane) => lane.key === 'landed').items.map((item) => item.id), ['T-901']);
+  assert.deepEqual(okRadar.lanes.find((lane) => lane.key === 'review').items.map((item) => item.id), ['T-901']);
 
   await assert.rejects(() => cockpit.writeAck(dir, { projectRoot: dir, id: 'T-901', head, decision: 'issue', note: '   ' }), /有问题必须填一行原因/);
   await cockpit.writeAck(dir, { projectRoot: dir, id: 'T-901', head, decision: 'issue', note: '按钮错位' });
@@ -817,13 +822,14 @@ test('cockpit ack writes team-acks.json and moves the item across lanes', async 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('cockpit groups worktrees into active, cleanable landed, scratch and orphan', () => {
+test('cockpit groups worktrees into active, landed, scratch and orphan', () => {
   const model = cockpit.buildCockpit(cockpitFixture(), { now: CP_NOW });
-  assert.deepEqual(model.worktrees.groups.map((group) => group.label), ['进行中', '已落地可清理', '构建临时', '无主']);
-  assert.deepEqual(model.worktrees.groups.map((group) => group.count), [2, 1, 1, 1]);
-  assert.deepEqual(model.worktrees.summary, { total: 5, cleanable: 1, active: 2, landed: 1, scratch: 1, orphan: 1 });
-  assert.equal(model.worktrees.groups.find((group) => group.key === 'landed').cleanable, 1);
+  assert.deepEqual(model.worktrees.groups.map((group) => group.label), ['进行中', '已合入', '构建临时', '无主']);
+  assert.deepEqual(model.worktrees.groups.map((group) => group.count), [2, 1, 1, 2]);
+  assert.deepEqual(model.worktrees.summary, { total: 6, cleanable: 0, active: 2, landed: 1, scratch: 1, orphan: 2 });
+  assert.equal(model.worktrees.groups.find((group) => group.key === 'landed').cleanable, 0);
   assert.equal(model.worktrees.groups.find((group) => group.key === 'active').items[0].name, 'w-cdp');
+  assert.deepEqual(model.worktrees.groups.find((group) => group.key === 'orphan').items.map((tree) => tree.name), ['w-closed', 'orphan-tree']);
 });
 
 test('cockpit tray badge shows confirm plus blocked and the menu item opens the panel', () => {
@@ -850,12 +856,12 @@ test('cockpit tray badge shows confirm plus blocked and the menu item opens the 
   assert.match(mainSource, /ipcMain\.handle\('cockpit:open'/);
 });
 
-test('cockpit renders an empty six-lane model without throwing', () => {
+test('cockpit renders an empty seven-lane model without throwing', () => {
   const emptyRadar = teamRadar.buildRadar({ now: CP_NOW });
   const model = cockpit.buildCockpit(emptyRadar, { now: CP_NOW });
   assert.equal(model.empty, true);
   assert.equal(model.summary.headline, '现在 0 个 Agent 在干 · 0 项等你确认');
-  assert.deepEqual(model.lanes.map((lane) => lane.count), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(model.lanes.map((lane) => lane.count), [0, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(model.worktrees.groups.map((group) => group.count), [0, 0, 0, 0]);
   assert.equal(model.worktrees.summary.total, 0);
   assert.doesNotThrow(() => cockpit.buildCockpit(null, { now: CP_NOW }));
@@ -1187,7 +1193,44 @@ test('disabled relay hosts disappear before rail and cockpit render', () => {
   assert.match(mainSource, /filterDisabledHosts\(radar\);[\s\S]*?visibleRadarHosts\(radar/);
   assert.match(mainSource, /pruneDisabledNotifications\(\)/);
   assert.match(mainSource, /state\.data\.notifications\.filter\(\(n\) => !n\.providerId \|\| ids\.has\(n\.providerId\)\)/);
-  assert.match(mainSource, /Object\.entries\(state\.data\.snapshots\)\.filter\(\(\[id\]\) => enabledIds\.has\(id\)\)/);
+});
+
+test('pushData removes disabled provider snapshots and notifications from all three windows', () => {
+  const push = mainSource.slice(mainSource.indexOf('function pushData('), mainSource.indexOf('function panelPlace('));
+  const sent = new Map();
+  const capture = (window) => (channel, payload) => {
+    assert.equal(channel, 'data');
+    sent.set(window, payload);
+  };
+  const data = {
+    snapshots: { relay: { balance: 10 }, deepseek: { balance: 31 } },
+    notifications: [{ providerId: 'relay' }, { providerId: 'deepseek' }, { title: '系统通知' }],
+  };
+  // 让额度视图故意保留已禁用的旧快照，检验最后一道窗口推送过滤。
+  let viewCalled = false;
+  require('node:vm').runInNewContext(push + '\npushData()', {
+    state: { data }, config: { data: { refresh: { intervalSec: 60 } } },
+    enabledProviders: () => [{ id: 'deepseek', type: 'deepseek' }],
+    quotaView: (_sources, snapshots, usageRates) => {
+      viewCalled = true;
+      return { snapshots: { ...snapshots, deepseek: { balance: 32 } }, usageRates };
+    },
+    toolBoundProviderAlive: () => true, idleProvider: () => false, providers: { TYPE_META: {} },
+    usageRate: { rates: () => ({}) }, focusedQuotaRoute: () => null, quotaRoutes: {}, codexWorking: false,
+    currentCharacter: 'deepseek', resolveCharacter: () => 'deepseek', allCharacters: () => [{ id: 'deepseek' }],
+    menuCharacters: () => [], characterImages: () => ({}), currentPortraitState: () => null,
+    launchCharacterFor: () => null, currentLaunchTarget: null, launcher: { resolve: () => null }, launchCfg: () => ({}),
+    lastActivity: null, publicConfig: () => ({}), liveCapabilities: () => ({}), activeProviderIds: () => ['deepseek'],
+    winsnap: { available: () => false }, refreshing: false, whyCharacter: () => '', canUseModelApi: () => false,
+    sendPet: capture('pet'), sendSettings: capture('settings'), sendPanel: capture('panel'),
+  });
+  assert.equal(sent.size, 3);
+  for (const [window, payload] of sent) {
+    assert.deepEqual(Object.keys(payload.snapshots), ['deepseek'], window);
+    assert.equal(payload.snapshots.deepseek.balance, viewCalled ? 32 : 31, window);
+    assert.deepEqual(payload.notifications, data.notifications.slice(1), window);
+  }
+  assert.equal(data.snapshots.relay.balance, 10, '只过滤下发内容，保留禁用源的本地记录');
 });
 
 test('rail tooltips are hoverable, dwell before switching and never share the main bubble slot', () => {
@@ -1493,7 +1536,7 @@ test('clicking a rail confirm item opens the cockpit confirm lane with that card
   assert.match(panelJs, /watch\.timer = setTimeout\(watch\.stop, 2500\)/);
   // 同一个入口连点时不能因为签名相同就停在别的视图/折叠状态。
   assert.match(panelJs, /const sameRoot = !hasTarget \|\| cockpitRoot === target\.root;/);
-  assert.match(panelJs, /const same = projectView\.open && signature === projectOpenSignature && !projectLoadFailed && sameRoot;/);
+  assert.match(panelJs, /const same = projectView\.open && signature === projectOpenSignature && !projectLoadFailed && !projectReading && sameRoot;/);
   assert.match(panelJs, /if \(projectMode === 'cockpit'\) \{/);
   assert.match(panelJs, /if \(card\) \{ selectCockpitCard\(card\); return; \}/);
 });

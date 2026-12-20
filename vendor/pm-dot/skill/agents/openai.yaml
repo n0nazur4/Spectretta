@@ -1,0 +1,7 @@
+interface:
+  display_name: "PM"
+  short_description: "Router：只派工、收短回写、做决策，不写业务代码"
+  default_prompt: "Use $pm to take over this project as Router and only dispatch workers."
+
+policy:
+  allow_implicit_invocation: true

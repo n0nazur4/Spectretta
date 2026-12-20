@@ -1,0 +1,50 @@
+{
+  "name": "schlenk",
+  "version": "0.5.1",
+  "private": true,
+  "description": "Cross-harness multi-agent orchestration control plane",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "schlenk": "./bin/schlenk.mjs",
+    "slk": "./bin/schlenk.mjs",
+    "team": "./bin/team.mjs",
+    "project-team": "./bin/team.mjs",
+    "team-pm": "./bin/team.mjs"
+  },
+  "scripts": {
+    "schlenk": "node ./bin/schlenk.mjs",
+    "slk": "node ./bin/schlenk.mjs",
+    "team": "node ./bin/team.mjs",
+    "test": "node ./scripts/test-isolated.mjs",
+    "smoke": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-fixture.ps1",
+    "smoke:pintu": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-pintu.ps1",
+    "install:dsh": "node ./adapters/_install.mjs --host dsh --skill pm",
+    "install:pm": "node ./adapters/_install.mjs --skill pm",
+    "smoke:engage": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-engage.ps1",
+    "smoke:run": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-run.ps1",
+    "smoke:parallel": "powershell -ExecutionPolicy Bypass -File ./scripts/smoke-parallel.ps1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/n0nazur4/Schlenk.git"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill",
+    "adapters",
+    "scripts",
+    "services",
+    "docs",
+    "README.md",
+    "CHANGELOG.md",
+    "!adapters/cursor/_gen-cursor-open-materials.mjs",
+    "!adapters/cursor/_gen-named-sessions.mjs",
+    "!adapters/cursor/team-auto.ps1",
+    "!adapters/dsh/install-dsh.ps1"
+  ],
+  "license": "MIT"
+}

@@ -4,7 +4,7 @@
  * 团队驾驶舱界面层（m-team-cockpit）的纯逻辑。
  *
  * 职责：
- *   - 把只读雷达折成面板能直接渲染的六泳道视图模型（标题、宿主、最后动作、
+ *   - 把只读雷达折成面板能直接渲染的泳道视图模型（标题、宿主、最后动作、
  *     工作树短名、徽标、血统轨、工作树四组计数、顶部一句概括）。
  *   - 写本地验收台账 `%APPDATA%/AI 桌宠/team-acks.json`（通过/有问题）。
  *     只写这一份本地台账：不改旧板状态、不写 .team/**、不删除工作树。
@@ -22,20 +22,21 @@ const ACK_MAX_BYTES = 2 * 1024 * 1024;
 const NOTE_MAX = 160;
 const ID_MAX = 64;
 
-/** 面板里的六泳道：顺序即界面顺序，key 与雷达一致。 */
+/** 顺序即界面顺序，key 与雷达一致。 */
 const COCKPIT_LANES = Object.freeze([
   { key: 'confirm', label: '等你确认' },
   { key: 'review', label: '待验收' },
   { key: 'working', label: '正在做' },
   { key: 'queued', label: '排队' },
   { key: 'landed', label: '已落地' },
+  { key: 'closed', label: '已结束' },
   { key: 'blocked', label: '卡住' },
 ]);
 
-/** 工作树四组：进行中 / 已落地可清理 / 构建临时 / 无主。 */
+/** 已落地的工作树可能还在等人工确认，能否清理单独显示。 */
 const WORKTREE_GROUPS = Object.freeze([
   { key: 'active', label: '进行中' },
-  { key: 'landed', label: '已落地可清理' },
+  { key: 'landed', label: '已合入' },
   { key: 'scratch', label: '构建临时' },
   { key: 'orphan', label: '无主' },
 ]);
@@ -63,8 +64,7 @@ function countOf(value) {
 }
 
 function shortName(worktree) {
-  const text = String(worktree || '').replace(/[\\/]+$/, '');
-  return text ? path.basename(text) : '';
+  return path.posix.basename(String(worktree || '').replace(/\\/g, '/'));
 }
 
 /** 卡片上的「最后动作」只给相对时间；没有心跳就说没有，不编数字。 */
@@ -130,6 +130,7 @@ function cardOf(item, laneKey, now) {
     landedLabel: landedLabel(source.landed),
     lineage: lineageOf(source),
     lastActivityAt,
+    activitySource: oneLine(source.activitySource, 20),
     lastActivityLabel: activityLabel(lastActivityAt, now),
     evidenceAt: oneLine(source.evidenceAt, 40),
     badges: Array.isArray(source.badges) ? source.badges.map((badge) => oneLine(badge, 30)).filter(Boolean) : [],
@@ -137,7 +138,7 @@ function cardOf(item, laneKey, now) {
       ? { decision: source.ack.decision, at: oneLine(source.ack.at, 40), note: oneLine(source.ack.note, NOTE_MAX) }
       : null,
     run: run ? {
-      running: !!run.running,
+      running: !!run.running && !run.stale && laneKey === 'working',
       log: typeof run.log === 'string' ? run.log : '',
       cwd: typeof run.cwd === 'string' ? run.cwd : '',
       changedFiles: Number.isFinite(run.changedFiles) ? run.changedFiles : null,
@@ -154,20 +155,14 @@ function laneItemsOf(radar, key) {
 
 /**
  * 顶部一句：现在 N 个 Agent 在干 · M 项等你确认。
- * N 取「正在做」与 radar.live 里去重后的宿主数，再加活跃的外部 Claude Code 会话；
- * 没有宿主记录时退回条目数。
+ * 取有运行证据的 PM Worker 和有活动证据的外部会话。
  */
 function summaryOf(radar, laneCounts, external = []) {
   const working = laneItemsOf(radar, 'working');
   const live = radar && Array.isArray(radar.live) ? radar.live.filter((item) => asObject(item)) : [];
-  const hosts = new Set();
-  for (const item of working) if (item.host) hosts.add(item.host);
-  for (const item of live) if (item.host) hosts.add(item.host);
-  // 外部会话是独立的执行实例；同一 host 已经有 PM 条目时不重复算一个 Agent。
-  const activeExternal = external.filter((item) => item.active).length;
-  const duplicateHost = external.some((item) => item.active && hosts.has(item.host)) ? 1 : 0;
-  const baseAgents = hosts.size || working.length;
-  const agents = baseAgents + Math.max(0, activeExternal - duplicateHost);
+  const workers = new Set(live.map((item) => item.workerId || `${item.source}:${item.id}`));
+  const activeExternal = new Set(external.filter((item) => item.active).map((item) => item.id)).size;
+  const agents = workers.size + activeExternal;
   const confirm = laneCounts.confirm;
   const blocked = laneCounts.blocked;
   return {
@@ -191,6 +186,7 @@ function worktreeEntry(tree) {
     branch: oneLine(source.branch, 200),
     head: oneLine(source.head, 64),
     dirty: Number.isFinite(source.dirty) ? source.dirty : -1,
+    cleanable: source.cleanable === true,
     tasks: owners.map((item) => ({
       id: oneLine(item.id, 40),
       source: item.source === 'pm' ? 'pm' : 'legacy',
@@ -209,7 +205,7 @@ function worktreesOf(radar) {
       key,
       label,
       count: entries.length,
-      cleanable: key === 'landed' ? entries.filter((tree) => tree.dirty === 0).length : 0,
+      cleanable: key === 'landed' ? entries.filter((tree) => tree.cleanable).length : 0,
       items: entries,
     };
   });

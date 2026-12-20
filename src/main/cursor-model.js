@@ -35,19 +35,25 @@ function isAuto(id) { return !id || /^(default|auto)$/i.test(String(id).trim());
 // 有些版本把参数一起写进 modelName：claude-4.6-sonnet[thinking=true,context=200k]
 function bareModel(id) { return String(id || '').replace(/\s*\[[^\]]*\]\s*$/, '').trim(); }
 
+// CC Switch 的 ccs-<线路>/ 只是路由标识。只在显示和角色匹配时剥离，
+// 不能改写传给代理记录匹配、额度绑定的原始 model。
+function displayModel(id) {
+  return bareModel(id).replace(/^ccs-[\w.:+-]+\/(?=[\w.+:-])/i, '');
+}
+
 // "claude-opus-4-7" → "Claude Opus 4.7"（拿不到 Cursor 自带的显示名时才用）
 function prettyModel(id) {
-  const words = bareModel(id).split(/[-_]+/).filter(Boolean);
+  const words = displayModel(id).split(/[-_]+/).filter(Boolean);
   const out = words.map((w) => {
     if (/^mimo$/i.test(w)) return 'MiMo';
     if (/^minimax$/i.test(w)) return 'MiniMax';
     return /^(gpt|glm|ai)$/i.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1);
   });
-  return out.join(' ').replace(/\b(\d+)\s+(\d+)\b/g, '$1.$2');
+  return out.join(' ').replace(/\b(\d+)\s+(\d+)\b/g, '$1.$2').replace(/^GPT (?=\d)/, 'GPT-');
 }
 
 function characterForModel(model, vendor) {
-  const id = bareModel(model).toLowerCase();
+  const id = displayModel(model).toLowerCase();
   if (!id || isAuto(id)) return null;
   for (const [re, ch] of RULES) if (re.test(id)) return ch;
   return VENDOR[String(vendor || '').toLowerCase()] || null;

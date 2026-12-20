@@ -163,20 +163,41 @@
   function modelLine(harnessLabel, harnessKindValue, modelLabel, sourceLabel, sourceKind) {
     const line = tipPart('div', 'tip-model', '');
     if (harnessLabel) {
-      line.append(document.createTextNode('Harness · ' + harnessLabel));
+      const host = tipPart('span', 'tip-harness', 'Harness · ' + harnessLabel);
       const badge = badgeNode(harnessKindValue === 'exclusive' ? 'official' : (harnessKindValue ? 'open' : null));
-      if (badge) line.append(badge);
+      if (badge) host.append(badge);
+      line.append(host);
     }
     if (modelLabel && modelLabel !== '未知') {
-      line.append(document.createTextNode((line.textContent ? ' · ' : '') + '模型 ' + modelLabel));
+      line.append(tipPart('span', 'tip-model-name', '模型 ' + modelLabel));
     }
     if (sourceLabel) {
-      line.append(document.createTextNode((line.textContent ? ' · ' : '') + '额度源 '));
+      const source = tipPart('span', 'tip-source', '');
+      const generatedRelay = sourceKind === 'relay' && /^中转站余额\s+\S/.test(sourceLabel);
+      const kind = tipPart('span', 'tip-source-kind', generatedRelay ? '' : '额度源 ');
       const badge = badgeNode(sourceKind);
-      if (badge) line.append(badge);
-      line.append(document.createTextNode((badge ? ' ' : '') + sourceLabel));
+      if (badge) kind.append(badge);
+      // 自动生成的站名已带「中转站余额」，徽标表达了来源；保留域名和账户序号。
+      const account = generatedRelay ? sourceLabel.replace(/^中转站余额\s+/, '') : sourceLabel;
+      source.append(kind, tipPart('span', 'tip-account', (badge ? ' ' : '') + account));
+      line.append(source);
     }
     return line;
+  }
+
+  function appendQuota(line, item) {
+    const value = tipQuota(item);
+    if (value && (item.quotaSourceLabel || item.quotaSource || item.quota?.free)) {
+      const amounts = tipPart('span', 'tip-amounts', '');
+      const amount = tipPart('span', 'tip-quota', value);
+      amount.dataset.tone = quotaTone(item.quota);
+      amounts.append(amount);
+      const rate = item.quota.rateLabel || item.quota.rateStatus;
+      if (rate && ['ok', 'low'].includes(item.quota.state) && !item.quota.free) {
+        amounts.append(tipPart('span', 'tip-rate', rate));
+      }
+      line.append(amounts);
+    }
   }
 
   function tipQuota(entry) {
@@ -273,6 +294,10 @@
     return /^T-\d+$/i.test(String(id || ''));
   }
 
+  function isChildSession(item) {
+    return item?.source === 'codex' && item.sessionId && (item.subagent || item.parentSession) && !isBoundTicketId(item.id);
+  }
+
   // T-078：「在干什么」一行 —— 用户最想先看到的信息，放在位置与时间之下、额度之上。
   // 有票写票号+标题并可点；无票管理会话蓝行只写「打开管理会话」，不回填昵称/工单/UUID。
   function workRow(entry) {
@@ -281,22 +306,26 @@
     const chip = entry.chip || null;
     const ticket = chip || (Array.isArray(entry.tickets) ? entry.tickets[0] : null) || null;
     const bound = !!(ticket && isBoundTicketId(ticket.id));
+    // 同名子会话可能并行，先按当前会话定位完整记录。
+    const matches = ticket ? (entry.tickets || []).filter(item => item.id === ticket.id && item.source === ticket.source) : [];
+    const original = matches.find(item => item.sessionId && item.sessionId === entry.sessionId) || matches[0] || ticket;
+    const child = original && isChildSession(original);
     if (bound) {
       const task = tipPart('div', 'tip-task', [ticket.id, ticket.title].filter(Boolean).join(' · '));
       watchTruncation(task, task.textContent, 'height');
       row.append(task);
+    } else if (child) {
+      row.append(tipPart('div', 'tip-task', '打开子 Agent 会话'));
     } else if (ticket && ticket.id) {
       row.append(tipPart('div', 'tip-task', '打开管理会话'));
     }
     const progress = progressText(entry);
     if (progress) row.append(tipPart('div', 'tip-progress', progress));
     if (!ticket || !ticket.id) return row;
-    // chip 只有 id/source/title：泳道从 tickets 里同一张工单取，保证与工单卡的载荷一致。
-    const original = (entry.tickets || []).find(item => item.id === ticket.id && item.source === ticket.source) || ticket;
     const lane = original.lane;
     const openLabel = bound
       ? ['打开工单 ' + ticket.id, ticket.title, progress].filter(Boolean).join(' · ')
-      : '打开管理会话';
+      : child ? '打开子 Agent 会话' : '打开管理会话';
     return makeClickable(row, openLabel, {
       kind: 'item', id: ticket.id, source: ticket.source, host: original.host || entry.host,
       character: original.character || entry.character, lane, project: original.project || entry.project || '',
@@ -307,8 +336,11 @@
 
   // T-078：位置与时间合成一行；「多久没动」只在这里出现一次（改动前「上次活动」与「最近活动」
   // 各渲染一遍同一个 recentActivityLabel）。有项目时这一行可点进项目面板。
-  function whereRow(entry, text) {
-    const row = tipPart('div', 'tip-meta tip-where', text);
+  function whereRow(entry, location, activity) {
+    const row = tipPart('div', 'tip-meta tip-where', '');
+    if (location) row.append(tipPart('span', 'tip-location', location));
+    // 位置可换行，时间短语在窄卡片上整体移到下一行，不把「前」单独留下。
+    if (activity) row.append(tipPart('span', 'tip-activity', '最近活动 ' + activity));
     const project = String(entry.project || '');
     if (!project) return row;
     return makeClickable(row, '打开项目 ' + project, {
@@ -368,8 +400,8 @@
         const sessionText = workTicket && isBoundTicketId(workTicket.id) && session === workTicket.id
           ? ''
           : session;
-        const where = [entry.project, sessionText, activity ? '最近活动 ' + activity : ''].filter(Boolean).join(' · ');
-        if (where) tipBox.append(whereRow(entry, where));
+        const where = [entry.project, sessionText].filter(Boolean).join(' · ');
+        if (where || activity) tipBox.append(whereRow(entry, where, activity));
         if (workTicket) tipBox.append(workRow(entry));
         if (entry.reason && entry.reason !== (workTicket && workTicket.title)) {
           tipBox.append(tipPart('div', 'tip-reason', entry.reason));
@@ -384,22 +416,19 @@
         const harnesses = Array.isArray(entry.harnesses) && entry.harnesses.length > 1 ? entry.harnesses : null;
         if (harnesses) {
           for (const item of harnesses) {
-            details.append(modelLine(item.harnessLabel || item.host, item.harnessKind,
+            const line = modelLine(item.harnessLabel || item.host, item.harnessKind,
               item.observedModelLabel, item.quotaSourceLabel || item.quotaSource,
-              item.quotaSourceKind));
+              item.quotaSourceKind);
+            appendQuota(line, item);
+            details.append(line);
           }
         } else {
           // T-078：标题里已经写了模型名时，「模型 X」这一段也是重复，只留额度源。
           const modelShown = String(entry.label || '').toLowerCase().includes(String(modelText).toLowerCase());
           const line = modelLine(harness, entry.harnessKind, modelShown ? '' : modelText + rawModel + (age ? ' · ' + age : ''),
             source, entry.quotaSourceKind);
+          appendQuota(line, entry);
           if (line.textContent) details.append(line);
-        }
-        const value = tipQuota(entry);
-        if (value && (source || entry.quota?.free)) {
-          const amount = tipPart('span', 'tip-quota', value);
-          amount.dataset.tone = quotaTone(entry.quota);
-          details.append(amount);
         }
         if (details.children.length) tipBox.append(details);
       }
@@ -595,13 +624,19 @@
     node.append(ring, chip, title, quota, qtext);
     node.parts = { ring, img, mono, badge, extra, free, chip, chipId, chipText, title, quota, fill, qtext };
     // 头像候选链：faces[0] 是分档首选，解码失败时逐个回退，最后才落到首字母。
-    node.face = { faces: [], index: 0, key: '' };
+    // null 是尚未初始化；空字符串则是「没有候选」，首帧也必须显示首字母。
+    node.face = { faces: [], index: 0, key: null };
 
     // 不再「先显示首字母、等 load 再换图」：节点一建出来 <img> 就可见，轮询复用时更不会闪。
     // load / error 仍然必须留着 —— 解码失败要退回下一候选，全部失败才落回首字母。
-    img.addEventListener('load', () => { img.hidden = false; delete node.dataset.mono; });
+    img.addEventListener('load', () => {
+      if (!node.face.faces.length) return;
+      img.hidden = false;
+      delete node.dataset.mono;
+    });
     img.addEventListener('error', () => {
       const face = node.face;
+      if (!face.faces.length) return;
       const next = face.faces[face.index + 1];
       if (next) { face.index += 1; img.src = next; return; }
       img.hidden = true;
@@ -643,7 +678,10 @@
     setData(node, 'character', entry.character);
     setData(node, 'recent', String(!!entry.recentActivity));
     setData(node, 'placeholder', String(!!entry.placeholder));
-    const label = [entry.label, entry.stateLabel].filter(Boolean).join(' · ');
+    const primary = entry.tickets?.find(item => item.sessionId && item.sessionId === entry.sessionId);
+    const child = !!isChildSession(primary);
+    setData(node, 'subagent', String(child));
+    const label = [entry.label, child && '子 Agent', child && primary.sessionLabel, entry.stateLabel].filter(Boolean).join(' · ');
     if (node.getAttribute('aria-label') !== label) node.setAttribute('aria-label', label);
     node.tipEntry = entry;
 
@@ -657,11 +695,11 @@
       face.faces = faces;
       face.index = 0;
       if (faces.length) {
-        delete node.dataset.mono;
-        img.hidden = false;
+        // 正在显示兜底时等新候选真正加载成功再换，轮询不能把旧图/兜底提前清空。
         img.src = faces[0];
         warmFaces(faces);
       } else {
+        img.removeAttribute('src');
         img.hidden = true;
         node.dataset.mono = '1';
       }
@@ -679,7 +717,7 @@
 
     setHidden(parts.free, !(entry.quota && entry.quota.free));
 
-    setText(parts.chipId, entry.chip ? entry.chip.id : '');
+    setText(parts.chipId, child ? (primary.sessionLabel || '子 Agent') : (entry.chip ? entry.chip.id : ''));
     const chipText = entry.chip ? '' : (entry.external ? 'Claude Code'
       : (entry.quota?.observedModel ? (entry.quota.modelLabel || entry.quota.observedModel) : entry.stateLabel));
     if (parts.chipText.data !== chipText) parts.chipText.data = chipText;
@@ -874,6 +912,7 @@
       return;
     }
     const tickets = entry.tickets.slice(0, 4);
+    const sessionCount = entry.tickets.filter(item => item.source === 'codex' && !isBoundTicketId(item.id)).length;
     const externalSessions = entry.external ? (entry.externalSessions || []).slice(0, 4) : [];
     const linkedTickets = entry.external ? (entry.linkedTickets || []).slice(0, 4) : [];
     const projectName = entry.project ?? model?.project?.name ?? '';
@@ -882,8 +921,9 @@
     const projectMode = model && model.projectMode === 'locked' ? 'locked' : 'auto';
     const projectModeLabel = projectMode === 'locked' ? '已锁定' : '跟随最近输入';
     // 轮询重建行时不重造卡片：内容没变就复用旧节点，避免白底和文字在数据刷新时闪一下。
-    const signature = [entry.host, entry.label, projectName, projectMode, tickets.map((ticket) =>
-      [ticket.id, ticket.lane, ticket.title, ticket.worktree].join('\u0001')).join('\u0002'),
+    const signature = [entry.host, entry.label, projectName, projectMode, entry.tickets.length, sessionCount, tickets.map((ticket) =>
+      [ticket.id, ticket.source, ticket.lane, ticket.title, ticket.worktree, ticket.sessionLabel,
+        ticket.sessionId, ticket.parentSession, ticket.subagent].join('\u0001')).join('\u0002'),
     externalSessions.map((session) => [session.project, session.title, session.active].join('\u0001')).join('\u0002'),
     linkedTickets.map((ticket) => [ticket.id, ticket.status].join('\u0001')).join('\u0002')].join('\u0003');
     const changed = signature !== listSignature;
@@ -896,6 +936,10 @@
       if (entry.external) {
         who.textContent = [entry.label, (externalSessions[0] && (externalSessions[0].projectName || externalSessions[0].project)) || projectName,
           externalSessions.length + ' 个会话'].filter(Boolean).join(' · ');
+      } else if (sessionCount) {
+        const ticketCount = entry.tickets.length - sessionCount;
+        who.textContent = [entry.label, projectName, ticketCount && ticketCount + ' 张工单',
+          sessionCount + ' 个会话'].filter(Boolean).join(' · ');
       } else {
         who.textContent = [entry.label, projectName, entry.tickets.length + ' 张工单'].filter(Boolean).join(' · ');
       }
@@ -949,25 +993,33 @@
       }
       for (const ticket of tickets) {
         const button = document.createElement('button');
-        button.className = 'ticket';
+        const subagent = isChildSession(ticket);
+        button.className = subagent ? 'ticket session subagent' : 'ticket';
         button.type = 'button';
         button.dataset.lane = ticket.lane;
         button.dataset.host = ticket.host || entry.host;
         button.dataset.project = ticket.project || projectName;
-        button.setAttribute('data-focus', 'ticket:' + [ticket.source, ticket.id].join(':'));
+        button.setAttribute('data-focus', subagent
+          ? 'session:' + ticket.sessionId
+          : 'ticket:' + [ticket.source, ticket.id].join(':'));
         const id = document.createElement('span');
         id.className = 'tid';
-        id.textContent = ticket.id;
+        id.textContent = subagent ? '子 Agent' : ticket.id;
         const title = document.createElement('span');
         title.className = 'ttl';
-        title.textContent = ticket.title;
+        title.textContent = subagent
+          ? ([...new Set([ticket.sessionLabel, ticket.title].filter(Boolean))].join(' · ') || '子会话')
+          : ticket.title;
         // 工单标题是 nowrap + ellipsis：真被截断时才补 title，未截断不给（否则满屏 tooltip）。
-        watchTruncation(title, ticket.title);
+        watchTruncation(title, title.textContent);
         const lane = document.createElement('span');
         lane.className = 'lane';
         lane.textContent = ticket.laneLabel;
         button.append(id, title, lane);
-        button.setAttribute('aria-label', [ticket.id, ticket.title, ticket.laneLabel, entry.label, projectName, ticket.worktree].filter(Boolean).join(' · '));
+        button.setAttribute('aria-label', [
+          subagent ? '无工单子 Agent' : ticket.id,
+          title.textContent, ticket.laneLabel, entry.label, projectName, ticket.worktree,
+        ].filter(Boolean).join(' · '));
         button.addEventListener('click', (event) => {
           event.stopPropagation();
           api.open({
@@ -1419,6 +1471,8 @@
     if (hit) keepAlive();
   });
   document.addEventListener('mouseleave', () => {
+    // 离窗会重新开启穿透，原头像同点重入也必须重新判定命中。
+    lastMoveTarget = null;
     pointerTip = '';
     clearTimeout(showTimer); showTimer = null;
     if (!focusTip) scheduleHide();

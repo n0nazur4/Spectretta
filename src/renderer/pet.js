@@ -80,6 +80,11 @@
     if (ch === character && data.quotaRoute?.mode === 'matched') {
       return cfgP.find((p) => p.id === data.quotaRoute.id && data.snapshots[p.id]) || null;
     }
+    // 排他宿主的立绘不代表账户。没有唯一官方源时不要借同角色中转的余额或速率。
+    if (ch === character && data.currentHarness?.kind === 'exclusive') {
+      const official = cfgP.filter(p => p.type === data.currentHarness.host);
+      return official.length === 1 && data.snapshots[official[0].id] ? official[0] : null;
+    }
     if (ch === character && data.quotaRoute?.tool === 'gemini' && data.quotaRoute.mode === 'official') {
       return cfgP.find((p) => p.type === 'gemini' && p.auth !== 'relay' && data.snapshots[p.id] && !data.snapshots[p.id].relay) || null;
     }
@@ -324,6 +329,7 @@
   }
   function setLines(lines, opts = {}) {
     rollVersion++;
+    textBox.classList.remove('fade');
     clearTimeout(gifTimer); gifTimer = null;
     const els = [l1, l2, l3];
     gif.style.display = 'none';
@@ -359,7 +365,8 @@
         e.replaceChildren(copy);
       } else e.textContent = ln.t;
     }
-    if (opts.fade) { textBox.classList.remove('fade'); void textBox.offsetWidth; textBox.classList.add('fade'); }
+    // 仅在已完全展开的气泡内换页淡入。开合中更新内容不再叠加第二次显隐。
+    if (opts.fade && getComputedStyle(bubble).opacity === '1') textBox.classList.add('fade');
   }
   function amountStyle(t) { return t.length > 9 ? 'S' : t.length > 6 ? 'P' : 'B'; }
   function shortName(p) { const n = String(p.name || quotaHostname(p) || p.id || '').replace(/\s*\/.*$/, '').replace(/^中转站\s*/, '').replace(/^https?:\/\//, '').trim(); return n.length > 13 ? n.slice(0, 12) + '…' : n; }
@@ -419,16 +426,32 @@
   }
 
   // T-158：气泡的提示行只有一行宽，共享文案带供应商名且长度不受控，会把整页挤到下限字号并裁行。
-  // 本页标题行已经写明数据源，提示行只留「截至时间 + 会自动更新」；刷新失败仍用共享文案（本来就短）。
   function bubbleStaleNote(s) {
     if (!s.stale) return null;
-    if (!s.ok || s.error) return window.PetUsage.staleNote(s, null);
-    return window.PetUsage.recordTime(s);
+    const time = window.PetUsage.successTime(s);
+    if (!s.ok || s.error) return time ? '刷新失败 · ' + time : window.PetUsage.staleNote(s, null);
+    return time ? '陈旧 ' + time : '记录时间未知';
+  }
+
+  // 只有已确认的同一钱包可以共享余额。比较成功观测时间，失败重试时间不代表余额更新。
+  function walletSnapshotOrder(candidate, previous, now) {
+    const { observedAt } = window.PetUsage;
+    const validTime = snapshot => {
+      const at = observedAt(snapshot);
+      return at && at <= now ? at : null;
+    };
+    const nextAt = validTime(candidate), oldAt = validTime(previous);
+    if (Number.isFinite(nextAt) && Number.isFinite(oldAt) && nextAt !== oldAt) return nextAt - oldAt;
+    if (Number.isFinite(nextAt) !== Number.isFinite(oldAt)) return Number(Number.isFinite(nextAt)) - Number(Number.isFinite(oldAt));
+    const fresh = (snapshot) => !!(snapshot.ok && !snapshot.stale && !snapshot.error);
+    return Number(fresh(candidate)) - Number(fresh(previous));
   }
 
   function buildPages() {
     const out = [];
     const cfgP = quotaProviders();
+    const now = Date.now();
+    const snapshots = new Map(cfgP.map(p => [p.id, window.PetUsage.quotaSnapshot(p, data.snapshots[p.id], data.config?.refresh?.intervalSec, now)]));
     const route = data.quotaRoute;
     const portrait = activePortrait();
     const host = currentHarness();
@@ -447,19 +470,43 @@
       const source = cfgP.find((p) => p.id === portrait.providerId);
       if (source) ordered.unshift(source);
     }
+    const bestWallets = new Map();
+    for (const provider of [...ordered, ...cfgP.filter((p) => !ordered.includes(p))]) {
+      const snapshot = snapshots.get(provider.id);
+      if (!snapshot || (!snapshot.ok && !snapshot.stale)) continue;
+      const wallet = window.PetUsage.walletIdentity(provider, snapshot);
+      if (!wallet) continue;
+      const previous = bestWallets.get(wallet);
+      if (!previous || walletSnapshotOrder(snapshot, previous.snapshot, now) > 0) {
+        bestWallets.set(wallet, { provider, snapshot });
+      }
+    }
     const seenWallets = new Set();
     for (const p of ordered) {
-      const s = data.snapshots[p.id];
-      if (!s || (!s.ok && !s.stale) || (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length)) continue;
+      const s = snapshots.get(p.id);
+      if (!s) continue;
+      const current = toolTitle && p.id === currentId;
+      const local = ['session-log', 'cli', 'local'].includes(s.source) && window.PetUsage.quotaSource(p, s);
+      const name = [sourceName(p, current ? toolTitle : shortName(p)), local].filter(Boolean).join(' · ');
+      const statusText = portrait?.providerId === p.id
+        ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
+      if (!s.ok && !s.stale) {
+        if ((current && route.mode === 'matched') || window.PetUsage.isRelay(p, s) || sourceFamily(p) === 'relay') {
+          const reason = window.PetUsage.errorKind(s.error).label;
+          out.push({ pid: p.id, quotaSummary: true, lines: [
+            { t: name, s: 'A', w: true },
+            { t: statusText || '额度读取失败', s: 'S' },
+            { t: [current ? shortName(p) : quotaHostname(p), reason].filter(Boolean).join(' · '), s: 'C', w: true },
+          ] });
+        }
+        continue;
+      }
+      if (p.type === 'kimi' && !window.PetUsage.quotaWindows(p, s).length) continue;
       const wallet = window.PetUsage.walletIdentity(p, s);
       if (wallet && seenWallets.has(wallet)) continue;
       if (wallet) seenWallets.add(wallet);
       const led = data.ledgers[p.id];
-      const statusText = portrait?.providerId === p.id
-        ? ({ retry: '额度查询重试中', signin: '额度查询需重新登录' })[portrait.variant] : null;
-      const staleText = statusText || (p.type === 'antigravity' && s.stale ? window.PetUsage.recordTime(s) : bubbleStaleNote(s));
-      const current = toolTitle && p.id === currentId;
-      const name = sourceName(p, current ? toolTitle : shortName(p));
+      const staleText = statusText || bubbleStaleNote(s);
       if (p.type === 'gemini' && s.source === 'api-key') continue;
       if (p.type === 'gemini' && !s.relay && s.windows?.length) {
         const lines = geminiQuotaLines(s, Number(p.warnPercent) || 90, staleText);
@@ -467,13 +514,24 @@
         continue;
       }
       if (window.PetUsage.isRelay(p, s) || (current && (Number.isFinite(s.balance) || Number.isFinite(s.usedTotal)))) {
-        const metric = window.PetUsage.relayMetric(s, led);
+        const best = bestWallets.get(wallet);
+        const reading = best?.snapshot || s;
+        const source = best?.provider || p;
+        const metric = window.PetUsage.relayMetric(reading, data.ledgers[source.id]);
         if (!Number.isFinite(metric.value)) continue;
-        const t = fmtMoney(metric.value, s.currency);
-        out.push({ pid: p.id, lines: [
-          { t: current ? name : name + ' ' + metric.label, s: 'A', w: true },
-          { t, s: amountStyle(t), roll: metric.value, cur: s.currency },
-          { t: current ? relayHint(metric, p, staleText) : staleText || relayHint(metric, p, ''), s: 'C', w: true },
+        const t = fmtMoney(metric.value, reading.currency);
+        const shared = source.id !== p.id;
+        const routeStatus = statusText || (s.error || !s.ok
+          ? `${current ? '当前' : '本源'}刷新失败（${window.PetUsage.errorKind(s.error).label}）`
+          : s.stale ? `${current ? '当前' : '本源'}记录陈旧` : '');
+        const title = shared && current ? `${name} · ${shortName(p)}` : name;
+        const hint = shared
+          ? ['取自 ' + shortName(source), bubbleStaleNote(reading) || window.PetUsage.snapshotClock(reading.at), routeStatus].filter(Boolean).join(' · ')
+          : current ? relayHint(metric, p, staleText) : staleText || relayHint(metric, p, '');
+        out.push({ pid: p.id, quotaSummary: true, lines: [
+          { t: current ? title : title + ' ' + metric.label, s: 'A', w: true },
+          { t, s: amountStyle(t), roll: metric.value, cur: reading.currency },
+          { t: hint, s: 'C', w: true },
         ] });
         continue;
       }
@@ -512,8 +570,8 @@
             { t: '剩 ' + pack.remaining.toLocaleString(), s: 'P' }, { t: staleText || '', s: 'C' }] });
         }
       }
-      if (Number.isFinite(s.granted) && s.granted > 0) out.push({ pid: p.id, lines: [{ t: name + ' 赠送余额', s: 'A' }, { t: fmtMoney(s.granted, s.currency), s: 'P' }, { t: Number.isFinite(s.toppedUp) ? '充值余额 ' + fmtMoney(s.toppedUp, s.currency) : '', s: 'C' }] });
-      if (!window.PetUsage.isRelay(p, s) && Number.isFinite(s.extra && s.extra.total) && !s.extra.unlimited) out.push({ pid: p.id, lines: [{ t: name + ' 令牌额度', s: 'A' }, { t: fmtMoney(s.extra.total, s.currency), s: 'P' }, { t: Number.isFinite(s.extra.used) ? '累计已用 ' + fmtMoney(s.extra.used, s.currency) : '', s: 'C' }] });
+      if (Number.isFinite(s.granted) && s.granted > 0) out.push({ pid: p.id, lines: [{ t: name + ' 赠送余额', s: 'A' }, { t: fmtMoney(s.granted, s.currency), s: 'P' }, { t: staleText || (Number.isFinite(s.toppedUp) ? '充值余额 ' + fmtMoney(s.toppedUp, s.currency) : ''), s: 'C' }] });
+      if (!window.PetUsage.isRelay(p, s) && Number.isFinite(s.extra && s.extra.total) && !s.extra.unlimited) out.push({ pid: p.id, lines: [{ t: name + ' 令牌额度', s: 'A' }, { t: fmtMoney(s.extra.total, s.currency), s: 'P' }, { t: staleText || (Number.isFinite(s.extra.used) ? '累计已用 ' + fmtMoney(s.extra.used, s.currency) : ''), s: 'C' }] });
 
       // DeepSeek（DSH 模式）：额度后面紧跟峰谷时段页
       if (p.type === 'deepseek' && character === 'deepseek' && out.at(-1)?.pid === p.id) { const pk = peakPage(); if (pk) out.push(pk); }
@@ -580,7 +638,8 @@
 
   function findInfoPage(list, previous) {
     if (!previous) return 0;
-    return Math.max(0, list.findIndex((page) => page.pid === previous.pid && page.lines[0]?.t === previous.lines[0]?.t));
+    return Math.max(0, list.findIndex((page) => page.pid === previous.pid &&
+      ((page.quotaSummary && previous.quotaSummary) || page.lines[0]?.t === previous.lines[0]?.t)));
   }
 
   // ---------- 主气泡让位（T-073） ----------
@@ -992,9 +1051,13 @@
     // 单击动作延后约 250ms：双击发生时把它取消掉，不再先闪一下气泡。
     // 单击/双击各自的语义不变（单击开关气泡并触发刷新，双击收起气泡并启动）。
     clearTimeout(clickTimer);
+    const modeAtRelease = bubbleMode;
+    const openAtRelease = bubble.classList.contains('open');
     clickTimer = setTimeout(() => {
       clickTimer = null;
-      if (bubble.classList.contains('open') && bubbleMode !== 'usage-rate') hideBubble(); else {
+      // 等待双击时若已自动收起或换成通知，不把旧单击作用在新气泡上。
+      if (modeAtRelease !== bubbleMode || openAtRelease !== bubble.classList.contains('open')) return;
+      if (openAtRelease && modeAtRelease !== 'usage-rate') hideBubble(); else {
         showBubble();
         clearTimeout(refreshClickTimer);
         refreshClickTimer = setTimeout(() => { refreshClickTimer = null; window.pet.send('refresh'); }, 600);

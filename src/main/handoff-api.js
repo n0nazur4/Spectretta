@@ -11,7 +11,7 @@ const cursorModel = require('./cursor-model');
 
 // 角色 → 记录格式；deepseek 角色也包括网页版，run 里再用窗口标题确认是 DSH
 // minimax-code 的工具 id 与角色 id（minimax）都归到 minimax 记录格式（sqlite）。
-const KINDS = { claude: 'claude', codex: 'codex', workbuddy: 'workbuddy', zcode: 'zcode', cursor: 'cursor', deepseek: 'dsh', minimax: 'minimax', 'minimax-code': 'minimax', qoder: 'qoder' };
+const KINDS = { claude: 'claude', codex: 'codex', workbuddy: 'workbuddy', zcode: 'zcode', cursor: 'cursor', deepseek: 'dsh', minimax: 'minimax', 'minimax-code': 'minimax', qoder: 'qoder', antigravity: 'antigravity' };
 const DIGEST_CHARS = 60000;
 
 function jsonlFiles(dir, depth, out = [], ext = '.jsonl') {
@@ -168,6 +168,7 @@ function codexProjectSessions(dirs, n = 3) {
 function projectSessions(kind, dirs, n = 3) {
   if (kind === 'zcode') return zcodeProjectSessions(dirs, n);
   if (kind === 'codex') return codexProjectSessions(dirs, n);
+  if (kind === 'antigravity') return antigravityProjectSessions(dirs, n);
   // Claude Code 的 jsonl 里 tool_result 也会被写成 role=user；文件 mtime 会被工具输出刷新，
   // 只有「最后一次真人输入」才能代表用户还在用哪个项目。交给专用扫描器有界读取头尾。
   if (kind === 'claude') {
@@ -224,6 +225,8 @@ function newestTranscript(kind, dirs, winTitle = '') {
     .find((f) => { try { return readTranscript(f.p).includes('"role":"user"'); } catch (_) { return false; } }) || {}).p || null;
   // MiniMax Code：按最新消息时间取最近会话
   if (kind === 'minimax') return (minimaxSessions(dirs, 20)[0] || {}).p || null;
+  // Antigravity：按 last_user_input_time 取最近会话
+  if (kind === 'antigravity') return (antigravitySessions(dirs, 20)[0] || {}).p || null;
   // Qoder：按真人用户消息时间取最近会话（工具结果也是 type:'user'，不能按文件 mtime）
   if (kind === 'qoder') return (qoderSessions(dirs, 20)[0] || {}).p || null;
   const all = dirs.flatMap((d) => kind === 'codex' ? jsonlFiles(path.join(d, 'sessions'), 3) : jsonlFiles(path.join(d, 'projects'), 1)).sort((a, b) => b.m - a.m);
@@ -504,6 +507,106 @@ function minimaxOpen(file) {
   const s = String(file).slice(MINIMAX.length);
   const i = s.lastIndexOf('#');
   return new DatabaseSync(s.slice(0, i), { readOnly: true });
+}
+
+// Antigravity：会话索引在 conversation_summaries.db，正文在 brain/<id>/.../transcript.jsonl。
+// 合成路径形如 antigravity:<db 路径>#<conversationId>。dirs 若不是该 db，回落到默认本机路径。
+const ANTIGRAVITY = 'antigravity:';
+function antigravityDbPath() {
+  return path.join(process.env.USERPROFILE || os.homedir(), '.gemini', 'antigravity', 'conversation_summaries.db');
+}
+function antigravityDirs(dirs) {
+  const hit = (dirs || []).map(String).filter((d) => d && /conversation_summaries\.db$/i.test(d));
+  const existing = hit.filter((d) => { try { return fs.existsSync(d); } catch (_) { return false; } });
+  if (existing.length) return existing;
+  const def = antigravityDbPath();
+  try { return fs.existsSync(def) ? [def] : []; } catch (_) { return []; }
+}
+function antigravityOpen(file) {
+  const { DatabaseSync } = require('node:sqlite');
+  const s = String(file).slice(ANTIGRAVITY.length);
+  const i = s.lastIndexOf('#');
+  return new DatabaseSync(s.slice(0, i), { readOnly: true });
+}
+function antigravityWorkspace(urisJson) {
+  let uris;
+  try { uris = JSON.parse(String(urisJson || '[]')); } catch (_) { return ''; }
+  if (!Array.isArray(uris) || !uris[0]) return '';
+  return require('./session-reader').normalizeWorkspace(uris[0]);
+}
+function antigravityUserText(content) {
+  const raw = String(content || '');
+  const m = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  return (m ? m[1] : raw).replace(/\s+/g, ' ').trim();
+}
+function antigravityTranscriptFile(dbFile, id) {
+  const root = path.dirname(dbFile);
+  const slim = path.join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  if (fs.existsSync(slim)) return slim;
+  const full = path.join(root, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl');
+  return fs.existsSync(full) ? full : slim;
+}
+function antigravitySessions(dirs, n) {
+  const { DatabaseSync } = require('node:sqlite');
+  const out = [];
+  for (const file of antigravityDirs(dirs)) {
+    let db;
+    try { db = new DatabaseSync(file, { readOnly: true }); } catch (_) { continue; }
+    try {
+      const rows = db.prepare(
+        "select conversation_id id, title, preview, workspace_uris, last_user_input_time, last_modified_time " +
+        "from conversation_summaries where coalesce(killed, 0) = 0 and last_user_input_time not like '0001%' " +
+        "order by last_user_input_time desc limit ?"
+      ).all(Math.max(1, n));
+      for (const r of rows) {
+        const at = Date.parse(String(r.last_user_input_time || r.last_modified_time || '')) || 0;
+        if (!at || at > Date.now()) continue;
+        const title = String(r.title || '').trim() || antigravityUserText(r.preview).slice(0, 80);
+        out.push({
+          p: `${ANTIGRAVITY}${file}#${r.id}`,
+          m: at,
+          size: 0,
+          name: title,
+          dir: antigravityWorkspace(r.workspace_uris) || '',
+        });
+      }
+    } catch (_) { /* 老库或缺表 */ } finally { try { db.close(); } catch (_) { /* */ } }
+  }
+  return out.sort((a, b) => b.m - a.m).slice(0, n);
+}
+function antigravityText(file) {
+  const id = String(file).slice(String(file).lastIndexOf('#') + 1);
+  const dbFile = String(file).slice(ANTIGRAVITY.length, String(file).lastIndexOf('#'));
+  let title = '', cwd = '';
+  let sqlite;
+  try {
+    sqlite = antigravityOpen(file);
+    const row = sqlite.prepare('select title, preview, workspace_uris from conversation_summaries where conversation_id = ?').get(id) || {};
+    title = String(row.title || '').trim() || antigravityUserText(row.preview).slice(0, 80);
+    cwd = antigravityWorkspace(row.workspace_uris) || '';
+  } catch (_) { /* 索引读不到仍可试 transcript */ } finally { try { if (sqlite) sqlite.close(); } catch (_) { /* */ } }
+  const lines = [{ type: 'ai-title', aiTitle: title, cwd }];
+  let text = '';
+  try { text = fs.readFileSync(antigravityTranscriptFile(dbFile, id), 'utf8'); } catch (_) { return lines.map((l) => JSON.stringify(l)).join('\n'); }
+  for (const line of text.split(/\r?\n/)) {
+    let o; try { o = JSON.parse(line); } catch (_) { continue; }
+    if (o.type === 'USER_INPUT') {
+      const t = antigravityUserText(o.content);
+      if (t) lines.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: t }] });
+      continue;
+    }
+    if (o.type === 'PLANNER_RESPONSE') {
+      const t = String(o.content || o.text || o.response || '').trim();
+      if (t) lines.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: t }] });
+    }
+  }
+  return lines.map((l) => JSON.stringify(l)).join('\n');
+}
+function antigravityProjectSessions(dirs, n) {
+  return antigravitySessions(dirs, Math.max(3, n))
+    .filter((s) => s.dir && s.m)
+    .map((s) => ({ kind: 'antigravity', ref: s.p, project: s.dir, at: s.m, title: s.name || '' }))
+    .slice(0, n);
 }
 // 列出最近会话：排除 archived / visibility='hidden' 的内部会话（如 ~/.minimax/bunny），按最新消息时间倒序。
 function minimaxSessions(dirs, n) {
@@ -841,6 +944,7 @@ function readTranscript(file, from = 0) {
   if (String(file).startsWith(CURSOR)) return cursorText(file);
   if (String(file).startsWith(ZCODE)) return zcodeText(file);
   if (String(file).startsWith(MINIMAX)) return minimaxText(file);
+  if (String(file).startsWith(ANTIGRAVITY)) return antigravityText(file);
   // Qoder：去掉 thinking/tool 噪音后再给 parseTranscript，user 原话逐字保留。
   if (String(file).startsWith(QODER)) return qoderText(file);
   const pathRef = file;
@@ -859,6 +963,7 @@ function recentTranscripts(kind, dirs, n) {
   if (kind === 'cursor') return cursorSessions(cursorDb(dirs), n).map((s) => ({ p: s.ref, m: s.at, size: 0, name: s.name, dir: s.project, current: s.current }));
   if (kind === 'zcode') return zcodeSessions(dirs, n);
   if (kind === 'minimax') return minimaxSessions(dirs, n);
+  if (kind === 'antigravity') return antigravitySessions(dirs, n);
   if (kind === 'qoder') return qoderSessions(dirs, n);
   const list = (d) => kind === 'codex' ? jsonlFiles(path.join(d, 'sessions'), 3) : kind === 'dsh' ? jsonlFiles(path.join(d, 'sessions'), 2, [], '.jsonl.zstd') : kind === 'workbuddy' ? jsonlFiles(path.join(d, 'projects'), 2) : jsonlFiles(path.join(d, 'projects'), 1);
   return dirs.flatMap(list).sort((a, b) => b.m - a.m).slice(0, n);
@@ -953,6 +1058,13 @@ function threadLabel(kind, file, dir, cwd) {
       try {
         const r = sqlite.prepare('select title, updated_at_ms, created_at_ms from local_runtime_sessions where session_id = ?').get(String(file).slice(String(file).lastIndexOf('#') + 1)) || {};
         name = r.title || ''; updated = Number(r.updated_at_ms) || 0; born = Number(r.created_at_ms) || 0;
+      } finally { sqlite.close(); }
+    } else if (kind === 'antigravity') {
+      const sqlite = antigravityOpen(file);
+      try {
+        const r = sqlite.prepare('select title, preview, last_user_input_time from conversation_summaries where conversation_id = ?').get(String(file).slice(String(file).lastIndexOf('#') + 1)) || {};
+        name = String(r.title || '').trim() || antigravityUserText(r.preview).slice(0, 80);
+        updated = Date.parse(String(r.last_user_input_time || '')) || 0;
       } finally { sqlite.close(); }
     } else if (kind === 'cursor') {
       const { db, id } = parseCursorRef(file);
@@ -1082,6 +1194,10 @@ function recentSessions(kind, dirs, n = 5) {
       const minutes = f.m ? Math.max(0, Math.round((Date.now() - f.m) / 60000)) : null;
       return { file: f.p, name: (f.name || '（无标题）').slice(0, 40), project: f.dir ? path.basename(f.dir) : '', fresh: freshText(minutes), minutes };
     }
+    if (kind === 'antigravity') {
+      const minutes = f.m ? Math.max(0, Math.round((Date.now() - f.m) / 60000)) : null;
+      return { file: f.p, name: (f.name || '（无标题）').slice(0, 40), project: f.dir ? path.basename(f.dir) : '', fresh: freshText(minutes), minutes };
+    }
     if (kind === 'qoder') {
       const minutes = f.m ? Math.max(0, Math.round((Date.now() - f.m) / 60000)) : null;
       return { file: f.p, name: (f.name || '（无标题）').slice(0, 40), project: f.dir ? path.basename(f.dir) : '', fresh: freshText(minutes), minutes };
@@ -1126,9 +1242,9 @@ function parseTranscript(text, kind) {
         if (o.role === 'user') { if (!isNoise(t) && !CURSOR_NOISE.test(t.trim())) { user.push(t.trim()); items.push({ role: 'user', t }); } }
         else if (o.role === 'assistant' && t.trim()) items.push({ role: 'ai', t });
       }
-    } else if (kind === 'workbuddy' || kind === 'zcode' || kind === 'minimax' || kind === 'qoder') {
+    } else if (kind === 'workbuddy' || kind === 'zcode' || kind === 'minimax' || kind === 'qoder' || kind === 'antigravity') {
       // CodeBuddy 系：{type:'message', role, content:[{type:'input_text'|'output_text'|'function_call'}]}
-      // MiniMax / Qoder 用同一形状（qoderText/minimaxText 合成），user 原话直接落在 input_text。
+      // MiniMax / Qoder / Antigravity 用同一形状（合成 jsonl），user 原话直接落在 input_text。
       if (o.type === 'ai-title') { if (o.cwd) cwd = String(o.cwd).replace(/^\\\\\?\\/, ''); }
       else if (o.type === 'message') {
         // WorkBuddy 把「真正的提问」包在 <user_query> 里，前面是整段 <system-reminder> 脚手架
@@ -1168,12 +1284,42 @@ function parseTranscript(text, kind) {
 // 对话里出现的绝对路径 → Windows 路径（WSL 的 /mnt/x/ 和 /home/ 都转过去）
 function pathsIn(t, distro = 'Ubuntu') {
   const out = [];
-  for (const m of String(t).matchAll(/(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|\/home\/)[^\s"'`<>|*?,;:()\]]+/g)) {
-    let p = m[0].replace(/\\\\/g, '\\');
+  const text = String(t);
+  const windowsPath = raw => {
+    let p = raw.replace(/\\\\/g, '\\');
     const mnt = /^\/mnt\/([a-z])\/(.*)$/.exec(p);
     if (mnt) p = `${mnt[1].toUpperCase()}:\\${mnt[2].replace(/\//g, '\\')}`;
     else if (p.startsWith('/home/')) p = `\\\\wsl.localhost\\${distro}${p.replace(/\//g, '\\')}`;
-    out.push(p.replace(/\//g, '\\'));
+    return p.replace(/\//g, '\\');
+  };
+  const token = /(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|\/home\/)[^\s"'`<>|*?,;:()\]]+/g;
+  let m;
+  while ((m = token.exec(text))) {
+    const quote = text[m.index - 1];
+    if (quote === '"' || quote === "'") {
+      const end = text.indexOf(quote, m.index);
+      if (end > m.index) {
+        const escaped = text[m.index - 2] === '\\' && text[end - 1] === '\\';
+        const raw = text.slice(m.index, escaped ? end - 1 : end);
+        if (!/[\r\n<>|*?:]/.test(raw.slice(2))) {
+          out.push(windowsPath(raw));
+          token.lastIndex = end + 1;
+          continue;
+        }
+      }
+    }
+    // 未加引号的工具记录只在后续有分隔符且整段目录确实存在时跨过空格。
+    while (text[token.lastIndex] === ' ') {
+      const tail = text.slice(token.lastIndex, token.lastIndex + 1024);
+      const more = /^( [^\\/"'`<>|*?,;:()\]&\r\n]+)[\\/]+[^\s"'`<>|*?,;:()\]&]+/.exec(tail);
+      if (!more) break;
+      const dir = text.slice(m.index, token.lastIndex + more[1].length);
+      try {
+        if (!fs.statSync(windowsPath(dir)).isDirectory()) break;
+      } catch (_) { break; }
+      token.lastIndex += more[0].length;
+    }
+    out.push(windowsPath(text.slice(m.index, token.lastIndex)));
   }
   return out;
 }
@@ -1489,4 +1635,4 @@ function sessionPointer(kind, dirs, winTitle, session) {
   }
 }
 
-module.exports = { KINDS, sessionName, newestTranscript, readTranscript, watchSent, threadLabel, freshText, pickFile, recentSessions, zcodeProject, codexActiveRoot, codexThread, projectSessions, looksLikeProjectDir, digestFor, pruneOldHandoffs, commonDir, dominantDir, parseTranscript, pathsIn, projectRoot, buildDigest, compose, summarize, prepareSource, run, sessionPointer, sessionWorkspace, referenceKey:require('./session-reader').referenceKey };
+module.exports = { KINDS, sessionName, newestTranscript, readTranscript, watchSent, threadLabel, freshText, pickFile, recentSessions, zcodeProject, codexActiveRoot, codexThread, projectSessions, looksLikeProjectDir, digestFor, pruneOldHandoffs, commonDir, dominantDir, parseTranscript, pathsIn, projectRoot, buildDigest, compose, summarize, prepareSource, run, sessionPointer, sessionWorkspace, antigravityDbPath, antigravityDirs, referenceKey:require('./session-reader').referenceKey };

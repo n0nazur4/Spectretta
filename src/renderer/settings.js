@@ -61,10 +61,28 @@
       const host = document.createElement('div');
       host.className = 'guard-overlay';
       host.innerHTML = `<div class="guard" role="alertdialog" aria-modal="true" aria-labelledby="guard-title"><h3 id="guard-title">有未保存的更改</h3><p class="hint">${esc(what)}</p><div class="guard-actions"><button type="button" data-guard="save">先保存</button><button type="button" data-guard="discard">放弃更改</button><button type="button" data-guard="cancel">取消</button></div></div>`;
-      const close = (choice) => { host.remove(); resolve(choice); };
+      const opener = document.activeElement;
+      const background = [...document.body.children].filter(el => !el.inert);
+      const close = (choice) => {
+        host.remove();
+        background.forEach(el => { el.inert = false; });
+        opener?.focus();
+        resolve(choice);
+      };
       host.addEventListener('click', (e) => { const choice = e.target.dataset.guard; if (choice) close(choice); });
-      host.addEventListener('keydown', (e) => { if (e.key === 'Escape') close('cancel'); });
+      host.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') close('cancel');
+        if (e.key === 'Tab') {
+          const controls = [...host.querySelectorAll('button')];
+          const first = controls[0], last = controls[controls.length - 1];
+          if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          }
+        }
+      });
       document.body.appendChild(host);
+      background.forEach(el => { el.inert = true; });
       const first = host.querySelector('[data-guard="save"]');
       if (first) first.focus();
     });
@@ -156,7 +174,7 @@
     const mainEl = document.querySelector('main');
     if (mainEl) mainEl.scrollTop = 0;
     document.querySelectorAll('#nav a').forEach((a) => {
-      const on = a.dataset.tab === (tab === 'import' ? 'tools' : tab);
+      const on = a.dataset.tab === tab;
       a.classList.toggle('active', on);
       a.setAttribute('aria-selected', String(on));
     });
@@ -176,7 +194,11 @@
     if (tab === 'appearance') renderPreview();
     if (tab === 'components' && cfg) renderComponents();
     if (tab === 'takeover' && cfg) { loadSkills(); if (!environment) scanEnvironment(); }
-    if (tab === 'import' && cfg) { if (!importSummary) loadImportSummary(); if (!environment) scanEnvironment(); }
+    if (tab === 'import' && cfg) {
+      showDotGuide();
+      if (!importSummary) loadImportSummary();
+      if (!environment) scanEnvironment();
+    }
     // 「安装位置」的字段来自 environment.activityFields：进「AI 工具」时若还没扫过本机就先扫一次。
     if (tab === 'tools' && !environment && cfg) scanEnvironment();
     // 旧地址 #activity / #launch：展开对应折叠区并滚到位。
@@ -200,7 +222,7 @@
   window.addEventListener('hashchange', () => goto(location.hash.slice(1)));
   // tab 键盘可达：方向键在 tab 间移动焦点，空格切换；回车由原生 <a> 触发 click 走 navigateTo，不重复拦截。
   document.querySelector('#nav').addEventListener('keydown', (e) => {
-    const tabs = [...document.querySelectorAll('#nav a')];
+    const tabs = [...document.querySelectorAll('#nav a')].filter(a => a.getClientRects().length);
     const idx = tabs.indexOf(document.activeElement);
     if (e.key === 'ArrowDown' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
       if (idx < 0) return;
@@ -219,6 +241,7 @@
   async function scanEnvironment() {
     if (!cfg) return;
     const version = ++scanVersion;
+    environmentFailed = false;
     $('#environment-scan').disabled = true;
     $('#environment-status').textContent = '正在检查运行进程、安装入口、数据目录与读取能力…';
     try {
@@ -232,6 +255,8 @@
       $('#environment-status').textContent = `可启动 ${environment.tools.filter(t => t.launchAvailable).length} 个 · 已识别模型 ${environment.tools.filter(t => t.model?.ok && t.model.label && !t.model.auto).length} 个 · ${new Date(environment.at).toLocaleTimeString()}`;
     } catch (error) {
       if (version === scanVersion) {
+        environmentFailed = true;
+        renderImport();
         $('#environment-status').textContent = '检测失败：' + error.message;
         $('#takeover-capabilities').textContent = '检测失败，请到「工具」重新检测。';
       }
@@ -304,7 +329,7 @@
     if(action==='activity') { openFold('install-location'); document.querySelector(`[data-act="${t.activityKey}"]`)?.focus({ preventScroll: true }); }
   });
   const componentNames = ['modelApi', 'handoff', 'pm'];
-  function renderComponents() {
+  function renderComponents(statusOnly = false) {
     if (!cfg || !meta?.components) return;
     for (const name of componentNames) {
       const info = meta.components[name];
@@ -326,7 +351,11 @@
       } else {
         status.textContent = info.available ? '已启用' : '已安装，未启用';
       }
+      if (selected !== !!baseline?.components?.[name]) {
+        status.textContent += selected ? ' · 待保存后启用' : ' · 待保存后停用';
+      }
     }
+    if (statusOnly) return;
     const cliPathInput = $('#pm-cli-path');
     if (cliPathInput) cliPathInput.value = cfg.pmCliPath || '';
     document.querySelectorAll('[data-capability]').forEach((element) => {
@@ -338,14 +367,15 @@
   document.querySelectorAll('[data-component]').forEach((input) => input.addEventListener('change', () => {
     cfg.components = { ...(cfg.components || {}), [input.dataset.component]: input.checked };
     markDirty();
+    renderComponents(true);
   }));
   $('#pm-cli-path').addEventListener('input', (e) => {
     cfg.pmCliPath = e.target.value;
     markDirty();
   });
-  // 产品扩展包仍发在 ai-pet 仓；Schlenk 源码/发行仍用 project-team-pm 仓名（包名已是 schlenk）。
-  const COMPONENT_PACKS_URL = 'https://github.com/akane-503/ai-pet/releases';
-  const SCHLENK_RELEASES_URL = 'https://github.com/akane-503/project-team-pm/releases';
+  // 扩展包随 Spectretta 仓发布；Schlenk 源码与发行包位于独立仓库 n0nazur4/Schlenk。
+  const COMPONENT_PACKS_URL = 'https://github.com/n0nazur4/Spectretta/releases';
+  const SCHLENK_RELEASES_URL = 'https://github.com/n0nazur4/Schlenk/releases';
   $('#component-packs').addEventListener('click', () => window.pet.send('open-external', COMPONENT_PACKS_URL));
   $('#component-pm').addEventListener('click', () => window.pet.send('open-external', SCHLENK_RELEASES_URL));
   $('#open-agent-map').addEventListener('click', () => window.pet.send('open-agent-map'));
@@ -507,7 +537,8 @@
     document.querySelectorAll('.prov').forEach((card) => {
       const p = cfg.providers[+card.dataset.i], out = card.querySelector('.prov-status');
       if (!p || !out) return;
-      const s = data && data.snapshots && data.snapshots[p.id];
+      const usage = window.PetUsage;
+      const s = usage.quotaSnapshot(p, data?.snapshots?.[p.id], data?.config?.refresh?.intervalSec ?? cfg.refresh?.intervalSec);
       out.removeAttribute('title');
       if (!p.enabled) { out.textContent = '已停用'; return; }
       if (p.type === 'antigravity' && (!s || (!s.ok && !s.stale))) {
@@ -515,15 +546,14 @@
         return;
       }
       if (!s) { out.textContent = ''; return; }
-      const usage = window.PetUsage;
+      const source = usage.quotaSource(p, s);
       if (s.error) out.title = s.error;
-      if (!s.ok && !s.stale) { out.textContent = usage.errorKind(s.error).label; return; }
+      if (!s.ok && !s.stale) { out.textContent = [source, usage.errorKind(s.error).label].filter(Boolean).join(' · '); return; }
       const fmt = n => (s.currency === 'CNY' ? '¥' : s.currency === 'USD' ? '$' : s.currency ? s.currency + ' ' : '') + n.toFixed(2);
       const parts = [];
       if (usage.isRelay(p, s)) {
         const metric = usage.relayMetric(s, data.ledgers?.[p.id]);
         if (Number.isFinite(metric.value)) parts.push(metric.label + ' ' + fmt(metric.value));
-        if (metric.kind === 'used') parts.push(usage.providerHostname(p));
         if (metric.kind === 'unknown') parts.push(metric.hint);
       } else if (Number.isFinite(s.balance)) {
         parts.push('余额 ' + fmt(s.balance));
@@ -540,12 +570,11 @@
           parts.push([w.label, state].filter(Boolean).join(' '));
         }
       }
-      const note = window.PetUsage.staleNote(s, p);
+      const note = s.error || !s.ok ? window.PetUsage.staleNote(s, null) : s.stale ? '记录陈旧' : '';
       if (!parts.length && !note) { out.textContent = ''; return; }
-      const source = ['local', 'session-log'].includes(s.source) ? '本地记录' : s.source === 'relay' ? '中转站' : '';
-      const time = !(p.type === 'antigravity' && s.stale) && s.at && Number.isFinite(new Date(s.at).getTime()) ? usage.recordTime(s) : '';
+      const time = usage.successTime(s);
       const tool = data.quotaRoute?.mode === 'matched' && data.quotaRoute.id === p.id && data.quotaRoute.tool;
-      out.textContent = [...parts, note || source, time, tool && '当前工具 ' + tool].filter(Boolean).join(' · ');
+      out.textContent = [...parts, source, note, time ? '上次成功 ' + time : '记录时间未知', tool && '当前工具 ' + tool].filter(Boolean).join(' · ');
     });
   }
   // 启用开关是用户的显式动作：主进程当场入/出墓碑（墓碑只由这一步产生）。
@@ -655,9 +684,12 @@
   };
   let importSummary = null;
   let importLoading = false;
+  let importChanged = false;
+  let environmentFailed = false;
   async function loadImportSummary(force) {
     if (importLoading) return;
     importLoading = true;
+    $('#import-rescan').disabled = true;
     try {
       // 默认走会话缓存；重新扫描时明确要求主进程跳过缓存重读磁盘。
       importSummary = force
@@ -667,7 +699,14 @@
     } catch (e) {
       importSummary = { error: e && e.message ? String(e.message) : String(e) };
       renderImport();
-    } finally { importLoading = false; }
+    } finally {
+      importLoading = false;
+      $('#import-rescan').disabled = false;
+      if (importChanged) {
+        importChanged = false;
+        loadImportSummary();
+      }
+    }
   }
   function accountName(item) { return IMPORT_ACCOUNT_NAMES[item.type] || item.name || item.type; }
   function detectedTools() {
@@ -706,11 +745,18 @@
   function renderImport() {
     const summary = importSummary;
     const status = $('#import-status');
-    if (!summary) { status.textContent = '正在读取本机配置…'; return; }
+    if (!summary) {
+      status.textContent = '正在扫描本机配置…';
+      $('#import-all').classList.add('hidden');
+      $('#import-accounts').textContent = '正在查找登录过的账号…';
+      $('#import-tools-summary').textContent = '正在检测已安装的工具…';
+      $('#import-tools').replaceChildren();
+      return;
+    }
     if (summary.error) {
       status.textContent = `读取本机配置失败：${summary.error}`;
-      $('#import-accounts').innerHTML = '';
-      $('#import-tools-summary').textContent = '';
+      $('#import-accounts').textContent = '请重新扫描，或在「账号与额度」手动添加。';
+      $('#import-tools-summary').innerHTML = '<a href="#tools">到工具页查看检测结果</a>';
       $('#import-tools').innerHTML = '';
       $('#import-all').classList.add('hidden');
       return;
@@ -720,37 +766,51 @@
     const tools = (summary.tools || []).filter((i) => i.state === 'importable');
     $('#import-accounts').innerHTML = accounts.length
       ? accounts.map(accountRow).join('')
-      : '<p class="empty-state">没有发现可以导入的账号。可以到「账号与额度」手动添加。</p>';
+      : '<p class="hint">没有发现可导入的账号。<a href="#providers">手动添加账号</a></p>';
     const detected = detectedTools();
-    $('#import-tools-summary').innerHTML = detected.length
-      ? `已检测到：${detected.map((t) => esc(t.name)).join('、')} <a href="#tools">管理</a>`
-      : '还没检测到 AI 工具。';
+    $('#import-tools-summary').innerHTML = environmentFailed ? '检测失败，请重新扫描。'
+      : !environment ? '正在检测已安装的工具…'
+      : detected.length ? `已检测到：${detected.map((t) => esc(t.name)).join('、')} <a href="#tools">管理</a>`
+      : tools.length ? '以下工具可添加到桌宠。' : '没有检测到 AI 工具。<a href="#tools">手动配置工具</a>';
     $('#import-tools').innerHTML = tools.length ? tools.map(toolRow).join('') : '';
     $('#import-all').classList.toggle('hidden', !importableItems().length);
   }
+  let importing = false;
   async function runImport(ids, opts = {}) {
-    if (!ids || !ids.length) return;
-    const choice = await resolveUnsaved('导入前要先处理设置页里未保存的更改。');
-    if (choice === 'cancel') return;
+    if (!ids || !ids.length || importing) return;
+    importing = true;
     const msg = $('#import-msg');
-    msg.textContent = '正在导入…';
     try {
+      const choice = await resolveUnsaved('导入前要先处理设置页里未保存的更改。');
+      if (choice === 'cancel') return;
+      msg.textContent = '正在导入…';
       const result = await window.pet.invoke('import:run', { ids, replace: !!opts.replace });
-      // 导入会在主进程改账号列表：整页 cfg / baseline 换成最新，避免之后「保存设置」把刚导入的账号覆盖掉。
-      cfg = await window.pet.invoke('config:get');
-      baseline = clone(cfg);
-      markClean();
+      // 导入已经写盘，更新设置页基线，避免后续保存覆盖刚导入的账号。
       setSaveState('ok', '✓ 已导入');
-      importSummary = result;
-      renderImport();
-      renderProviders(); renderAgents(); renderAgentPresets();
-      await scanEnvironment();
+      try {
+        cfg = await window.pet.invoke('config:get');
+        baseline = clone(cfg);
+        markClean();
+        importSummary = result;
+        renderImport();
+        renderProviders(); renderAgents(); renderAgentPresets();
+        await scanEnvironment();
+      } catch (_) {
+        msg.textContent = '导入已保存，设置页刷新失败。请重新打开设置页。';
+        return;
+      }
       const skipped = result.skipped || [];
       msg.textContent = skipped.length ? `${skipped.length} 项因为已有账号用的是另一个 Key，没有改动。` : '';
-    } catch (e) { msg.textContent = '导入失败：' + e.message; }
+    } catch (e) {
+      msg.textContent = '导入未完成：' + e.message;
+    } finally {
+      importing = false;
+    }
   }
   async function rescanImport() {
-    $('#import-status').textContent = '正在扫描本机…';
+    $('#import-rescan').disabled = true;
+    importSummary = null;
+    renderImport();
     $('#import-msg').textContent = '';
     await scanEnvironment();
     // 重新扫描是明确动作：跳过主进程的会话缓存，重读磁盘上的本机配置。
@@ -1208,7 +1268,8 @@
   });
 
   // ---------- Init ----------
-  // 首启引导和「关于 → 重新打开引导」共用同一套保存/完成回调；是否自动弹由 onboarding.js 判定。
+  const showDotGuide = window.PetOnboarding.dotGuide($, name => window.pet.invoke(name));
+  // 快速设置使用原导入页。三步向导可在「常规」中重新打开。
   const guideHooks = {
     invoke: (name, p) => window.pet.invoke(name, p),
     apply: (patch) => applyGuidePatch(patch),
@@ -1235,13 +1296,14 @@
     baseline = clone(cfg);
     renderProviders();
     renderAgents();
-    if (importSummary) loadImportSummary();
+    if (importLoading) importChanged = true;
+    else if (importSummary) loadImportSummary();
     if (environment) scanEnvironment();
   });
   window.pet.on('notification', () => { window.pet.invoke('notifications:list').then((l) => { data = data || {}; data.notifications = l; renderNotifications(); }); });
   // ---------- 在线更新（设置 → 关于） ----------
   // 状态机在主进程 updater.js；这里只按 phase 换文案与按钮显隐，不轮询、不重建整页。
-  const UPDATE_RELEASES_URL = 'https://github.com/akane-503/ai-pet/releases/latest';
+  const UPDATE_RELEASES_URL = 'https://github.com/n0nazur4/Spectretta/releases/latest';
   let lastUpdate = null;
   function updateVersionsText(s) {
     const current = (s && s.current) || (lastUpdate && lastUpdate.current) || '—';
@@ -1302,6 +1364,7 @@
   initUpdates();
   (async () => {
     meta = await window.pet.invoke('meta');
+    $('#guide-version').textContent = 'Spectretta ' + meta.version;
     cfg = await window.pet.invoke('config:get');
     baseline = clone(cfg);
     applyTheme(data && data.colors ? data : { character: cfg.appearance.character === 'auto' ? (data && data.character) || cfg.appearance.favorite : cfg.appearance.character });

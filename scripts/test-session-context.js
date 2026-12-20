@@ -55,6 +55,54 @@ test('独立分发的读取器按指定会话和 scoped 当前源码接手', t =
   assert.equal(fs.readFileSync(doc, 'utf8'), '保留旧文档');
 });
 
+test('T-305 Git ls-files 只重试一次超时；持续失败或溢出时不采纳部分列表', t => {
+  const { root, git } = fixture(t);
+  git(root, 'init', '-q');
+  fs.writeFileSync(path.join(root, '.gitignore'), 'src/ignored.js\n');
+  for (const name of ['ignored.js', 'included.js']) fs.writeFileSync(path.join(root, 'src', name), 'const Widget = 1;\n');
+  const { navigate } = require('../src/main/session-reader');
+  const search = () => navigate({ project: root, workspaceHints: [] }, { scope: 'src', find: 'Widget' });
+  let calls = 0, failures = [];
+  t.mock.method(require('node:child_process'), 'spawnSync', (exe, args, options) => {
+    if (exe === 'git' && args.includes('ls-files')) {
+      calls++;
+      assert.ok(args.includes('--exclude-standard') && args.includes('--literal-pathspecs'));
+      assert.equal(options.timeout, 1500);
+      assert.equal(options.maxBuffer, 131072);
+      const code = failures.shift();
+      if (code) return { status: null, error: Object.assign(new Error(code), { code }), stdout: 'src/ignored.js\0' };
+    }
+    return spawnSync(exe, args, options);
+  });
+  for (const errors of [['ENOBUFS'], ['ETIMEDOUT', 'ETIMEDOUT'], ['ETIMEDOUT', 'ENOBUFS']]) {
+    calls = 0;
+    failures = [...errors];
+    assert.throws(search, /Git 文件列表超限或无法读取/);
+    assert.equal(calls, errors.length);
+  }
+  calls = 0;
+  failures = ['ETIMEDOUT'];
+  assert.deepEqual(search().results.map(row => row.path), ['src/included.js']);
+  assert.equal(calls, 2);
+});
+
+test('T-305 Git 目录搜索中途文件被替换，保留其余命中并标记不完整', t => {
+  const { root, git } = fixture(t);
+  git(root, 'init', '-q');
+  const { navigate } = require('../src/main/session-reader');
+  for (const name of ['busy.js', 'ready.js']) fs.writeFileSync(path.join(root, 'src', name), 'const Widget = 1;\n');
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', function (file, ...args) {
+    if (path.basename(file) === 'busy.js') throw Object.assign(new Error('fixture: file being replaced'), { code: 'EBUSY' });
+    return open(file, ...args);
+  });
+  const session = { project: root, workspaceHints: [] };
+  const result = navigate(session, { scope: 'src', find: 'Widget' });
+  assert.deepEqual(result.results.map(row => row.path), ['src/ready.js']);
+  assert.equal(result.limited, true);
+  assert.throws(() => navigate(session, { scope: 'src/busy.js', find: 'Widget' }), { code: 'EBUSY' });
+});
+
 test('相同 Git 项目的另一棵工作树也不能成为此次导航的目标', t => {
   const { dir, root, run, git } = fixture(t);
   git(root, 'init', '-q');
@@ -178,9 +226,11 @@ test('默认首读概览提供真实 HEAD、分支及来自当前会话和暂存
   const selected = path.join(root, 'src', 'selected.js');
   fs.writeFileSync(outside, 'outside worktree');
   fs.writeFileSync(selected, 'current implementation');
+  const linked = path.join(root, 'linked');
+  fs.symlinkSync(path.join(root, 'src'), linked, process.platform === 'win32' ? 'junction' : 'dir');
   fs.writeFileSync(path.join(root, 'src', 'next.js'), 'staged implementation');
   git(root, 'add', 'src/next.js');
-  for (const file_path of [outside, selected]) {
+  for (const file_path of [outside, path.join(linked, 'selected.js'), selected]) {
     fs.appendFileSync(from, '\n' + JSON.stringify({
       type: 'response_item', payload: { type: 'function_call', arguments: JSON.stringify({ file_path }) }
     }));
@@ -201,6 +251,32 @@ test('默认首读概览提供真实 HEAD、分支及来自当前会话和暂存
   const limited = JSON.parse(run('--overview').stdout).navigation;
   assert.equal(limited.scopes.length, 12);
   assert.equal(limited.limited, true);
+});
+
+test('Windows 会话仅记录 8.3 短路径时仍能定位当前工作树文件', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { from, root, run, git } = fixture(t);
+  const result = spawnSync('cmd.exe', ['/d', '/u', '/c', 'for %I in (.) do @echo %~sI'], {
+    cwd: root, encoding: 'utf16le', windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const shortRoot = result.stdout.trim();
+  const longRoot = fs.realpathSync.native(root);
+  assert.equal(fs.realpathSync.native(shortRoot), longRoot);
+  if (!path.relative(longRoot, shortRoot)) return t.skip('当前卷没有生成 8.3 别名');
+  git(longRoot, 'init', '-q');
+  fs.writeFileSync(path.join(longRoot, 'src', 'selected.js'), 'current implementation');
+  fs.appendFileSync(from, '\n' + JSON.stringify({
+    type: 'response_item', payload: {
+      type: 'function_call', arguments: JSON.stringify({ file_path: path.join(shortRoot, 'src', 'selected.js') })
+    }
+  }));
+  const read = run('--overview', '--workspace', longRoot);
+  assert.equal(read.status, 0, read.stderr);
+  assert.deepEqual(JSON.parse(read.stdout).navigation.scopes, [
+    { scope: 'src/selected.js', evidence: ['session'] }
+  ]);
 });
 
 test('无法确定 Git 工作树时首读仍返回会话正文', t => {
