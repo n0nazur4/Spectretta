@@ -51,7 +51,81 @@ function Test-OwnedTarget([string]$Path) {
     return $Path -and [IO.Path]::IsPathRooted($Path) -and $ownedTargets -contains (Get-LongPath $Path)
 }
 
-if ($Mode -eq 'Stop') {
+function Get-ProcessCommandLine([int]$ProcessId) {
+    try {
+        return [string](Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId").CommandLine
+    } catch {
+        return ''
+    }
+}
+
+function Test-HelperProcess([string]$CommandLine) {
+    return $CommandLine -and $CommandLine -match '(^|[\s"])--type='
+}
+
+function Test-IsolatedInstance([string]$CommandLine) {
+    return $CommandLine -and $CommandLine -match '--data-dir='
+}
+
+function Test-AsarHasLifecycleMember([string]$AsarPath) {
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($AsarPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        if ($stream.Length -lt 16) { return $false }
+        $sizeBuf = New-Object byte[] 8
+        if ($stream.Read($sizeBuf, 0, 8) -ne 8) { return $false }
+        $headerSize = [BitConverter]::ToUInt32($sizeBuf, 4)
+        if ($headerSize -lt 8 -or $headerSize -gt 16MB -or ($stream.Length -lt (8 + $headerSize))) { return $false }
+        $headerBuf = New-Object byte[] $headerSize
+        if ($stream.Read($headerBuf, 0, [int]$headerSize) -ne [int]$headerSize) { return $false }
+        $jsonLen = [BitConverter]::ToInt32($headerBuf, 4)
+        if ($jsonLen -lt 2 -or (8 + $jsonLen) -gt $headerSize) { return $false }
+        $json = [Text.Encoding]::UTF8.GetString($headerBuf, 8, $jsonLen)
+        $header = $json | ConvertFrom-Json
+        $node = $header
+        foreach ($part in @('src', 'main', 'update-lifecycle.js')) {
+            if (!$node -or !$node.files) { return $false }
+            $node = $node.files.$part
+        }
+        return [bool]$node
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
+function Test-QuitApiSupport([string]$Root) {
+    $member = 'src\main\update-lifecycle.js'
+    foreach ($relative in @((Join-Path 'resources\app' $member), (Join-Path 'resources\app.asar.unpacked' $member))) {
+        $unpacked = Join-Path $Root $relative
+        if (Test-Path -LiteralPath $unpacked -PathType Leaf) { return $true }
+    }
+    $asar = Join-Path $Root 'resources\app.asar'
+    if (Test-Path -LiteralPath $asar -PathType Leaf) {
+        return Test-AsarHasLifecycleMember $asar
+    }
+    return $false
+}
+
+function Get-OwnedInstallProcesses([string[]]$ProcessNames) {
+    $found = @()
+    foreach ($process in Get-Process -Name $ProcessNames -ErrorAction SilentlyContinue) {
+        if (!(Test-OwnedTarget $process.Path)) { continue }
+        $found += $process
+    }
+    return $found
+}
+
+function Get-OwnedProcessRole($Process) {
+    $commandLine = Get-ProcessCommandLine $Process.Id
+    if (!$commandLine) { return 'unknown' }
+    if (Test-HelperProcess $commandLine) { return 'helper' }
+    if (Test-IsolatedInstance $commandLine) { return 'isolated' }
+    return 'primary'
+}
+
+function Stop-OwnedInstall {
     $processNames = @($currentName) + $legacyNames
     foreach ($exe in $ownedTargets) {
         $buffer = New-Object Text.StringBuilder 32768
@@ -60,20 +134,69 @@ if ($Mode -eq 'Stop') {
             $processNames += [IO.Path]::GetFileNameWithoutExtension($buffer.ToString())
         }
     }
-    # Match both name and full executable path; other installations can keep running.
-    foreach ($process in Get-Process -Name $processNames -ErrorAction SilentlyContinue) {
-        if (Test-OwnedTarget $process.Path) {
-            try {
-                [void]$process.CloseMainWindow()
-                if (!$process.WaitForExit(1500)) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
-            } catch {
-                if (!$process.HasExited) { throw }
-            }
+    $running = @(Get-OwnedInstallProcesses $processNames)
+    if ($running.Count -eq 0) { return }
+
+    $roles = @{}
+    foreach ($process in $running) { $roles[$process.Id] = Get-OwnedProcessRole $process }
+    $legacyRunning = @($running | Where-Object { $_.Path -and ((Get-LongPath $_.Path) -ne (Get-LongPath $target)) })
+    $blocked = @($running | Where-Object { $roles[$_.Id] -eq 'isolated' -or $roles[$_.Id] -eq 'unknown' })
+    $primaries = @($running | Where-Object { $roles[$_.Id] -eq 'primary' })
+
+    if ($legacyRunning.Count -or !(Test-Path -LiteralPath $target -PathType Leaf) -or !(Test-QuitApiSupport $InstallRoot)) {
+        throw 'This installation is running a version that cannot quit safely for update. Exit Spectretta and retry. The installer will not launch an older executable or force-stop the process.'
+    }
+    if ($blocked.Count -and $primaries.Count -eq 0) {
+        throw 'This installation still has an isolated or unidentified process. Exit every Spectretta process from this folder and retry. Isolated --data-dir instances are left running.'
+    }
+
+    $timeoutMs = 20000
+    if ($env:SPECTRETTA_STOP_TIMEOUT_MS) {
+        $parsed = 0
+        if ([int]::TryParse($env:SPECTRETTA_STOP_TIMEOUT_MS, [ref]$parsed) -and $parsed -gt 0) { $timeoutMs = $parsed }
+    }
+
+    if ($primaries.Count) {
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $target
+        $start.Arguments = '--quit-for-update'
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.WorkingDirectory = $InstallRoot
+        $helper = [Diagnostics.Process]::Start($start)
+        if (!$helper) { throw 'Could not request a normal quit from the running installation.' }
+        if (!$helper.WaitForExit($timeoutMs)) {
+            throw 'Timed out waiting for Spectretta to quit normally. Installation was left unchanged.'
+        }
+        if ($helper.ExitCode -ne 0) {
+            throw "Spectretta refused to quit for update (exit $($helper.ExitCode)). Installation was left unchanged."
+        }
+
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($deadline.ElapsedMilliseconds -lt $timeoutMs) {
+            $leftPrimary = @(Get-OwnedInstallProcesses $processNames | Where-Object {
+                $role = Get-OwnedProcessRole $_
+                $role -eq 'primary' -or $role -eq 'helper'
+            })
+            if ($leftPrimary.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 200
         }
     }
-    foreach ($process in Get-Process -Name $processNames -ErrorAction SilentlyContinue) {
-        if (Test-OwnedTarget $process.Path) { throw 'Exit the running application before continuing.' }
+
+    $left = @(Get-OwnedInstallProcesses $processNames)
+    if ($left.Count -eq 0) { return }
+    $leftBlocked = @($left | Where-Object {
+        $role = Get-OwnedProcessRole $_
+        $role -eq 'isolated' -or $role -eq 'unknown'
+    })
+    if ($leftBlocked.Count) {
+        throw 'This installation still has an isolated or unidentified process. Exit every Spectretta process from this folder and retry. Isolated --data-dir instances are left running.'
     }
+    throw 'Spectretta is still running after a normal quit request. Installation was left unchanged.'
+}
+
+if ($Mode -eq 'Stop') {
+    Stop-OwnedInstall
     exit 0
 }
 

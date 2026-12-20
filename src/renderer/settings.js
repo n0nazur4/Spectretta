@@ -27,8 +27,11 @@
     if (state === 'ok') saveMsgTimer = setTimeout(() => { saveMsgTimer = null; if (msg.dataset.state === 'ok') setSaveState('', ''); }, 2500);
   }
   // 每一个写 cfg 的入口都显式调这里，不再靠 main 上的 input 事件去推断。
-  function markDirty() { dirty = true; setSaveState('dirty', '有未保存的更改'); }
-  function markClean() { dirty = false; }
+  function reportDirty() {
+    if (window.updates && typeof window.updates.reportDirty === 'function') window.updates.reportDirty(!!dirty);
+  }
+  function markDirty() { dirty = true; setSaveState('dirty', '有未保存的更改'); reportDirty(); }
+  function markClean() { dirty = false; reportDirty(); }
   async function persistSettings() {
     const patch = configDiff(baseline, cfg);
     cfg = await window.pet.invoke('config:set', patch);
@@ -1328,7 +1331,7 @@
       case 'not-available': return (current ? '已是最新版本（' + current + '）' : '已是最新版本') + checked;
       case 'available': return '发现新版本 ' + (latest || '') + (current ? '（当前 ' + current + '）' : '') + checked;
       case 'downloading': return '正在下载 ' + (latest ? latest + '… ' : '') + Math.max(0, Math.min(100, Math.round(Number(st.percent) || 0))) + '%';
-      case 'downloaded': return (latest ? latest + ' ' : '') + '已下载，重启即可安装' + checked;
+      case 'downloaded': return (latest ? latest + ' ' : '') + (st.blocked === 'save' ? '已下载，配置未能保存，保存成功后可重试安装' : st.blocked ? '已下载，空闲后自动安装重启' : '已下载，正在自动安装重启') + checked;
       case 'error': return '检查失败：' + (st.error || '未知错误') + checked;
       default: return '尚未检查';
     }
@@ -1342,7 +1345,7 @@
     $('#update-versions').textContent = updateVersionsText(s);
     $('#update-status').textContent = updateStatusText(s);
     $('#update-download').classList.toggle('hidden', s.phase !== 'available');
-    $('#update-install').classList.toggle('hidden', s.phase !== 'downloaded');
+    $('#update-install').classList.toggle('hidden', s.phase !== 'downloaded' || !s.blocked);
     // 手动安装包入口始终可见；检查/安装出错时更显眼。
     $('#update-manual').classList.toggle('primary', s.phase === 'error');
     const busy = s.phase === 'checking' || s.phase === 'downloading';
@@ -1357,7 +1360,13 @@
     // 打开关于页立即回读主进程已有状态，不等下一轮自动检查或手动点「检查更新」。
     updates.state().then(renderUpdate).catch(fail);
     $('#update-check').addEventListener('click', () => { updates.check().then(renderUpdate).catch(fail); });
-    $('#update-download').addEventListener('click', () => { updates.download().then(renderUpdate).catch(fail); });
+    $('#update-download').addEventListener('click', async () => {
+      if (dirty) {
+        try { await persistSettings(); markClean(); setSaveState('ok', '✓ 已保存'); }
+        catch (error) { setSaveState('error', '保存失败：' + (error && error.message || '未知错误')); return; }
+      }
+      updates.download().then(renderUpdate).catch(fail);
+    });
     $('#update-install').addEventListener('click', () => { updates.install().then(renderUpdate).catch(fail); });
     $('#update-manual').addEventListener('click', () => window.pet.send('open-external', UPDATE_RELEASES_URL));
   }
@@ -1366,6 +1375,7 @@
     meta = await window.pet.invoke('meta');
     $('#guide-version').textContent = 'Spectretta ' + meta.version;
     cfg = await window.pet.invoke('config:get');
+    reportDirty();
     baseline = clone(cfg);
     applyTheme(data && data.colors ? data : { character: cfg.appearance.character === 'auto' ? (data && data.character) || cfg.appearance.favorite : cfg.appearance.character });
     $('#about-meta').textContent = `版本 ${meta.version} · Electron ${meta.electron} · 窗口吸附 ${meta.snapAvailable ? '可用' : '不可用（koffi 未加载）'} · 程序目录 ${meta.root}`;

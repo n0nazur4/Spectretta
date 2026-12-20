@@ -1,4 +1,9 @@
 'use strict';
+if (process.argv.includes('--quit-for-update')) {
+  require('./update-lifecycle').runQuitForUpdateProcess({ argv: process.argv, execPath: process.execPath })
+    .then((code) => process.exit(code), () => process.exit(1));
+  return;
+}
 const { app, BrowserWindow, ipcMain, screen, Tray, Menu, Notification, shell, nativeImage, powerMonitor, dialog, clipboard, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -44,6 +49,7 @@ const alertPolicy = require('./alert-policy');
 const EDITION = require('./edition');
 const components = require('./components');
 const { createUpdater, scheduleUpdateChecks } = require('./updater');
+const updateLifecycle = require('./update-lifecycle');
 const projectStatus = require('./project-status');
 const claudeSessions = require('./claude-sessions');
 const codexSessions = require('./codex-sessions');
@@ -55,11 +61,19 @@ launcher.setWindowLookup((pattern, processName) => windowScan.findWindow(pattern
 const ROOT = path.resolve(__dirname, '..', '..');
 const ASSETS = path.join(ROOT, 'assets');
 const IS_WIN = process.platform === 'win32';
-const dataDirArg = process.argv.find((arg) => arg.startsWith('--data-dir='));
-if (dataDirArg) app.setPath('userData', path.resolve(dataDirArg.slice('--data-dir='.length)));
+const parsedDataDir = updateLifecycle.parseDataDir(process.argv);
+if (!parsedDataDir.ok) process.exit(1);
+const dataDirArg = parsedDataDir.dataDir ? ('--data-dir=' + parsedDataDir.dataDir) : '';
+if (parsedDataDir.dataDir) app.setPath('userData', parsedDataDir.dataDir);
 else app.setPath('userData', path.join(app.getPath('appData'), EDITION.oldName));
 
-if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+const resolvedUserData = path.resolve(app.getPath('userData'));
+const startupLockData = updateLifecycle.buildLockData({
+  action: process.argv.includes('--restart') ? 'restart' : 'start',
+  execPath: process.execPath,
+  userData: resolvedUserData,
+});
+if (!app.requestSingleInstanceLock(startupLockData)) { app.quit(); process.exit(0); }
 // 全局 disable-renderer-backgrounding 已移除：设置页/架构页等普通窗口该被节流就节流；
 // 桌宠与值守条窗口各自带 backgroundThrottling:false，前台跟手不受影响。
 if (IS_WIN) app.setAppUserModelId(app.isPackaged ? EDITION.id : process.execPath);
@@ -857,7 +871,7 @@ function showUpdateReminder(update = updater?.state()) {
     lines = [{ t: '发现新版本 ' + update.latest, s: 'A' }, { t: update.summary || '关于页更新', s: 'C' }];
   } else if (update.phase === 'downloaded') {
     field = 'updateReadyNotified';
-    lines = [{ t: '新版本 ' + update.latest + ' 已下载', s: 'A' }, { t: '重启桌宠完成更新', s: 'C' }];
+    lines = [{ t: '新版本 ' + update.latest + ' 已下载', s: 'A' }, { t: update.blocked ? '空闲后自动安装重启' : '即将自动安装重启', s: 'C' }];
   } else {
     return;
   }
@@ -876,6 +890,89 @@ function showUpdateReminder(update = updater?.state()) {
   state.data[field] = [...seen, update.latest];
   state.save();
 }
+let persistDone = false;
+let pendingRestart = false;
+let settingsDirty = false;
+let controlBusy = false;
+let controlNonces = null;
+function controlNonceGate() {
+  if (!controlNonces) controlNonces = updateLifecycle.createControlNonceGate();
+  return controlNonces;
+}
+function persistAppState() {
+  return updateLifecycle.persistStores(config, state);
+}
+function persistOnce() {
+  if (persistDone) return true;
+  if (!persistAppState()) return false;
+  persistDone = true;
+  return true;
+}
+function releasePersistHold() {
+  if (!quitting) persistDone = false;
+}
+function updateWorkBusy() {
+  if (handoffJob || settingsDirty) return true;
+  try { return updater?.state()?.phase === 'downloading'; }
+  catch (_) { return false; }
+}
+function canInstallUpdate() {
+  if (updateWorkBusy()) return { ok: false, reason: 'busy' };
+  if (!persistAppState()) return { ok: false, reason: 'save' };
+  persistDone = true;
+  return { ok: true };
+}
+let restarting = false;
+function handleSecondInstance(commandLine, additionalData) {
+  const dataDir = dataDirArg ? path.resolve(String(dataDirArg).slice('--data-dir='.length)) : '';
+  const intent = updateLifecycle.parseLaunchIntent(Array.isArray(commandLine) ? commandLine : updateLifecycle.tokenizeCommandLine(commandLine));
+  if (intent.quitForUpdate || intent.restart) {
+    if (controlNonceGate().duplicate(additionalData && additionalData.nonce)) return;
+    if (controlBusy || quitting) {
+      log('lifecycle', intent.quitForUpdate ? 'quit-for-update' : 'restart', 'noop', quitting ? 'already-quitting' : 'busy-control');
+      return;
+    }
+  }
+  const decision = updateLifecycle.decidePrimaryRequest({
+    commandLine,
+    additionalData,
+    execPath: process.execPath,
+    userData: resolvedUserData,
+    dataDir,
+    quitting,
+    restarting,
+    busy: (intent.quitForUpdate || intent.restart) ? updateWorkBusy() : false,
+  });
+  if (decision.action === 'focus') {
+    setPetVisible(true);
+    sendPet('cmd', { name: 'bubble' });
+    return;
+  }
+  if (decision.action === 'ignore' || decision.action === 'noop' || decision.action === 'refuse') {
+    log('lifecycle', decision.intent?.quitForUpdate ? 'quit-for-update' : 'restart', decision.action, decision.reason || '');
+    return;
+  }
+  controlBusy = true;
+  if (!persistOnce()) {
+    controlBusy = false;
+    persistDone = false;
+    log('lifecycle', decision.action === 'quit' ? 'quit-for-update' : 'restart', 'refuse', 'save');
+    return;
+  }
+  if (decision.action === 'quit') {
+    log('lifecycle', 'quit-for-update', 'accepted');
+    quitting = true;
+    app.quit();
+    return;
+  }
+  if (decision.action === 'restart') {
+    log('lifecycle', 'restart', 'accepted');
+    restarting = true;
+    pendingRestart = true;
+    quitting = true;
+    app.quit();
+  }
+}
 function updaterController() {
   if (updater) return updater;
   let autoUpdater = null;
@@ -891,10 +988,11 @@ function updaterController() {
     autoUpdater.downloadUpdate = () => Promise.reject(new Error('更新组件不可用'));
     autoUpdater.quitAndInstall = () => {};
   }
-  updater = createUpdater({ autoUpdater, app, log });
+  updater = createUpdater({ autoUpdater, app, log, canInstall: () => canInstallUpdate() });
   updater.subscribe((update) => {
     sendSettings('update:state', update);
     showUpdateReminder(update);
+    if (!quitting && (update.phase === 'error' || update.blocked)) releasePersistHold();
   });
   return updater;
 }
@@ -1672,7 +1770,7 @@ function openSettings(tab) {
   });
   settingsWin.setMenu(null);
   settingsWin.loadFile(path.join(ROOT, 'src', 'renderer', 'settings.html'), { hash: tab || 'tools' });
-  settingsWin.on('closed', () => { settingsWin = null; });
+  settingsWin.on('closed', () => { settingsWin = null; settingsDirty = false; });
   // 关窗流程：拦下关闭请求，交给渲染进程按脏态决定（干净直接关 / 脏态三选一）。
   // 应用退出（quitting 已置位）和带放行标记的请求不拦，直接关；系统关机走退出路径同样放行。
   settingsWin.on('close', (e) => {
@@ -4516,11 +4614,21 @@ ipcMain.handle('update:check', async (e) => {
 });
 ipcMain.handle('update:download', async (e) => {
   if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可下载更新');
+  if (settingsDirty) throw new Error('设置页仍有未保存的更改');
+  if (!persistAppState()) throw new Error('配置保存失败，已取消下载');
   return updaterController().download();
 });
 ipcMain.handle('update:install', (e) => {
   if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可安装更新');
   return updaterController().install();
+});
+ipcMain.on('update:dirty', (e, dirty) => {
+  if (!fromSettingsWindow(e) || typeof dirty !== 'boolean') return;
+  settingsDirty = dirty;
+  if (dirty) return;
+  try {
+    if (updater && updater.state().phase === 'downloaded') updater.install();
+  } catch (_) { /* 更新器未就绪时忽略 */ }
 });
 ipcMain.on('launch', (e, id) => {
   const fromSettings = settingsWin && !settingsWin.isDestroyed() && e.sender === settingsWin.webContents;
@@ -4951,9 +5059,30 @@ function autoImportOnFirstRun(enabled) {
 }
 
 // ---------- 生命周期 ----------
-app.on('second-instance', () => { setPetVisible(true); sendPet('cmd', { name: 'bubble' }); });
+app.on('second-instance', (_event, commandLine, _cwd, additionalData) => { handleSecondInstance(commandLine, additionalData); });
 app.on('window-all-closed', (e) => { /* 托盘常驻 */ });
-app.on('before-quit', () => { quitting = true; stopUpdateChecks?.(); closePanel(); config.save(); state.save(); try { windowScan.close(); } catch (_) { /* 已退出 */ } try { sessionScan.close(); } catch (_) { /* 已退出 */ } });
+app.on('before-quit', (event) => {
+  if (!persistOnce()) {
+    event.preventDefault();
+    quitting = false;
+    restarting = false;
+    pendingRestart = false;
+    persistDone = false;
+    controlBusy = false;
+    log('lifecycle', 'quit', 'refused save');
+    return;
+  }
+  quitting = true;
+  stopUpdateChecks?.();
+  closePanel();
+  try { windowScan.close(); } catch (_) { /* 已退出 */ }
+  try { sessionScan.close(); } catch (_) { /* 已退出 */ }
+});
+app.on('will-quit', () => {
+  if (!pendingRestart) return;
+  pendingRestart = false;
+  app.relaunch({ execPath: process.execPath, args: updateLifecycle.relaunchArgs(process.argv) });
+});
 
 app.whenReady().then(() => {
   updateScreenAreas();

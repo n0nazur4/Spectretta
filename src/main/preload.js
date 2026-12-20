@@ -62,6 +62,10 @@ if (isAppPage('settings.html')) {
     check: () => ipcRenderer.invoke('update:check'),
     download: () => ipcRenderer.invoke('update:download'),
     install: () => ipcRenderer.invoke('update:install'),
+    reportDirty: (dirty) => {
+      if (typeof dirty !== 'boolean') throw new Error('脏态必须是布尔值');
+      ipcRenderer.send('update:dirty', dirty);
+    },
     onState: (fn) => {
       const handler = (_event, payload) => { if (typeof fn === 'function') fn(payload); };
       ipcRenderer.on('update:state', handler);

@@ -8,6 +8,7 @@ const ERROR_MAX = 200;
 const SUMMARY_WIDTH = 16;
 const STARTUP_CHECK_DELAY_MS = 15_000;
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60_000;
+const BUSY_RETRY_MS = 2_000;
 
 function truncate(value, max) {
   const text = value == null ? '' : String(value);
@@ -73,7 +74,19 @@ function scheduleUpdateChecks({ app, check, log = () => {} }) {
   return () => clearTimeout(timer);
 }
 
-function createUpdater({ autoUpdater, app, log = () => {} }) {
+function readInstallGate(canInstall) {
+  try {
+    const result = typeof canInstall === 'function' ? canInstall() : true;
+    if (result && typeof result === 'object') {
+      return { ok: result.ok !== false, reason: result.reason || (result.ok === false ? 'busy' : '') };
+    }
+    return { ok: result !== false, reason: result === false ? 'busy' : '' };
+  } catch (error) {
+    return { ok: false, reason: 'save', error };
+  }
+}
+
+function createUpdater({ autoUpdater, app, log = () => {}, canInstall = () => true } = {}) {
   if (!autoUpdater || typeof autoUpdater.on !== 'function') {
     throw new Error('autoUpdater with an EventEmitter API is required');
   }
@@ -89,8 +102,13 @@ function createUpdater({ autoUpdater, app, log = () => {} }) {
     notes: '',
     summary: '',
     checkedAt: 0, // 最近一次检查完成时间（epoch ms；0 = 尚未检查）
+    blocked: '',
   };
   let checkInFlight = null;
+  let downloadInFlight = null;
+  let userDownloadRequested = false;
+  let installStarted = false;
+  let autoInstallTimer = null;
   const subscribers = new Set();
   const snapshot = () => ({ ...status });
   const hasDownload = () => status.phase === 'downloading' || status.phase === 'downloaded';
@@ -104,9 +122,14 @@ function createUpdater({ autoUpdater, app, log = () => {} }) {
     return view;
   }
 
+  function clearDownloadIntent() {
+    userDownloadRequested = false;
+    clearAutoInstallTimer();
+  }
+
   // electron-updater 的日志接口是 { info/debug/warn/error }，统一转到应用日志。
   autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.logger = {
     info: (...args) => log('updater', ...args),
     debug: (...args) => log('updater', ...args),
@@ -124,27 +147,77 @@ function createUpdater({ autoUpdater, app, log = () => {} }) {
       summary: releaseSummary(info?.releaseNotes, latest),
       percent: 0,
       error: '',
+      blocked: '',
     });
   });
   autoUpdater.on('update-not-available', () => {
     if (hasDownload()) return;
-    publish({ phase: 'not-available', percent: 0, error: '' });
+    publish({ phase: 'not-available', percent: 0, error: '', blocked: '' });
   });
   autoUpdater.on('error', (error) => {
     // 更新失败只落到状态里，绝不向调用方抛：设置页只改状态文本，应用继续运行。
-    publish({ phase: 'error', error: errorText(error) });
+    clearDownloadIntent();
+    publish({ phase: 'error', error: errorText(error), blocked: '' });
   });
   autoUpdater.on('download-progress', (progress) => {
-    publish({ phase: 'downloading', percent: Math.round(Number(progress && progress.percent) || 0), error: '' });
+    publish({ phase: 'downloading', percent: Math.round(Number(progress && progress.percent) || 0), error: '', blocked: '' });
   });
   autoUpdater.on('update-downloaded', (info) => {
+    if (status.phase === 'error') return;
+    if (status.phase === 'downloaded') {
+      const next = info && info.version ? String(info.version) : status.latest;
+      if (!userDownloadRequested && next && next !== status.latest) {
+        publish({
+          phase: 'downloaded',
+          latest: next,
+          percent: 100,
+          error: '',
+          blocked: '',
+        });
+        return;
+      }
+      if (userDownloadRequested && !installStarted && !status.blocked) tryAutoInstall();
+      return;
+    }
+    if (!userDownloadRequested) {
+      publish({
+        phase: 'downloaded',
+        latest: info && info.version ? String(info.version) : status.latest,
+        percent: 100,
+        error: '',
+        blocked: '',
+      });
+      return;
+    }
     publish({
       phase: 'downloaded',
       latest: info && info.version ? String(info.version) : status.latest,
       percent: 100,
       error: '',
+      blocked: '',
     });
+    tryAutoInstall();
   });
+
+  function clearAutoInstallTimer() {
+    if (!autoInstallTimer) return;
+    clearTimeout(autoInstallTimer);
+    autoInstallTimer = null;
+  }
+
+  function scheduleBusyRetry() {
+    if (installStarted || autoInstallTimer) return;
+    autoInstallTimer = setTimeout(() => {
+      autoInstallTimer = null;
+      tryAutoInstall();
+    }, BUSY_RETRY_MS);
+  }
+
+  function tryAutoInstall() {
+    if (!userDownloadRequested || status.phase !== 'downloaded' || installStarted) return snapshot();
+    if (status.blocked === 'save') return snapshot();
+    return install();
+  }
 
   // 非打包环境（开发版）不联网：直接给出 dev 状态，调用方据此显示「开发版不检查更新」。
   function check() {
@@ -164,24 +237,46 @@ function createUpdater({ autoUpdater, app, log = () => {} }) {
     return checkInFlight;
   }
 
-  async function download() {
-    if (status.phase !== 'available') return snapshot();
-    publish({ phase: 'downloading', percent: 0, error: '' });
-    try {
-      await autoUpdater.downloadUpdate();
-    } catch (error) {
-      publish({ phase: 'error', error: errorText(error) });
-    }
-    return snapshot();
+  function download() {
+    if (downloadInFlight) return downloadInFlight;
+    if (status.phase !== 'available') return Promise.resolve(snapshot());
+    userDownloadRequested = true;
+    publish({ phase: 'downloading', percent: 0, error: '', blocked: '' });
+    downloadInFlight = Promise.resolve()
+      .then(() => autoUpdater.downloadUpdate())
+      .catch((error) => {
+        clearDownloadIntent();
+        publish({ phase: 'error', error: errorText(error), blocked: '' });
+      })
+      .then(() => snapshot())
+      .finally(() => { downloadInFlight = null; });
+    return downloadInFlight;
   }
 
   function install() {
     if (status.phase !== 'downloaded') return snapshot();
+    if (installStarted) return snapshot();
+    if (!userDownloadRequested) return snapshot();
+    const gate = readInstallGate(canInstall);
+    if (!gate.ok) {
+      if (gate.reason === 'save') {
+        if (status.blocked !== 'save') log('updater', 'install blocked save');
+        return publish({ blocked: 'save' });
+      }
+      if (status.blocked !== 'busy') log('updater', 'install blocked busy');
+      publish({ blocked: 'busy' });
+      scheduleBusyRetry();
+      return snapshot();
+    }
+    installStarted = true;
+    clearAutoInstallTimer();
     try {
       // 静默安装（与安装包 setup 的静默安装一致）：不弹 NSIS 向导，装完自动重启进新版。
       autoUpdater.quitAndInstall(true, true);
     } catch (error) {
-      publish({ phase: 'error', error: errorText(error) });
+      installStarted = false;
+      clearDownloadIntent();
+      publish({ phase: 'error', error: errorText(error), blocked: '' });
     }
     return snapshot();
   }
