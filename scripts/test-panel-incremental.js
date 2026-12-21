@@ -20,6 +20,12 @@ const vm = require('node:vm');
 const ROOT = path.resolve(__dirname, '..');
 const panelJs = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'panel.js'), 'utf8');
 const usage = require('../src/shared/usage');
+const FORMAT_JS = fs.readFileSync(path.join(ROOT, 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 function makeElement(tag, stats) {
   const kids = [];
@@ -143,7 +149,7 @@ function boot(options = {}) {
     getComputedStyle: () => ({ getPropertyValue: () => '#203170' }),
     window,
   };
-  vm.runInContext(panelJs, vm.createContext(context));
+  vm.runInContext(panelJs, preloadFormat(vm.createContext(context)));
   return {
     stats, document, window, sends, invokes, intervals,
     emit(channel, payload) { for (const callback of petListeners[channel] || []) callback(payload); },
@@ -741,4 +747,72 @@ test('providers with no available quota stay in settings, and future reset durat
   next.snapshots.codex.windows[0].resetsAt = Math.ceil(Date.now() / 1000) + 20;
   run.emit('data', next);
   assert.match(infoText(info), /不到1分钟后重置/);
+});
+
+test('quick quota panels hide exhausted windows and all ZCode MCP plans, then show recovered quota on refresh', () => {
+  const panels = [boot(), boot({ search: '?project=1' })];
+  const next = data();
+  next.config.providers.push(
+    { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true },
+    { id: 'zcode-plan', type: 'zcode-plan', name: 'ZCode', enabled: true },
+    { id: 'zai', type: 'zhipu', name: 'Z.ai', enabled: true },
+    { id: 'anti', type: 'antigravity', name: 'Antigravity', enabled: true },
+    { id: 'unknown', type: 'codex', name: '待核实来源', enabled: true },
+  );
+  next.snapshots.codex.windows.push({ key: 'secondary', label: '7天', usedPercent: 100 });
+  next.snapshots.qoder = {
+    ok: true, stale: true, at: Date.now() - 24 * 3600000,
+    windows: [{ key: 'primary', label: '套餐积分', usedPercent: 75, total: 1000, remaining: 250 }],
+    extra: {
+      isQuotaExceeded: true,
+      addOn: { available: true, remaining: 20 },
+      dedicated: [{ available: true, name: '耗尽专属包', remaining: 0 }],
+    },
+  };
+  next.snapshots['zcode-plan'] = {
+    ok: true, stale: true, plan: 'lite', extra: { billingEmpty: true },
+    windows: [{ key: 'mcp', label: '官方 MCP', total: 1000, remaining: 1000 }],
+  };
+  next.snapshots.zai = { ok: true, windows: [{ key: 'weekly', label: '每周 积分', usedPercent: 0 }] };
+  next.snapshots.anti = {
+    ok: true, windows: [
+      { key: 'weekly', pool: 'claude-gpt', label: 'Claude / GPT', total: 100, remaining: 100 },
+      { key: '5h', pool: 'gemini', label: 'Gemini', total: 100, remaining: 0 },
+    ],
+  };
+  next.snapshots.unknown = { ok: false, error: 'network error' };
+  const info = (panel) => infoText(panel.document.querySelector('#info'));
+  for (const panel of panels) {
+    panel.emit('data', next);
+    assert.doesNotMatch(info(panel), /套餐积分|耗尽专属包|MCP|7天|Gemini/);
+    assert.match(info(panel), /Qoder 加量包 剩 20/);
+    assert.match(info(panel), /ZCode 套餐余额 暂无条目/);
+    assert.match(info(panel), /Z\.ai 每周 积分 已用 0%/);
+    assert.match(info(panel), /Antigravity Claude \/ GPT 剩 100%/);
+    assert.match(info(panel), /待核实来源 网络失败/);
+    assert.match(info(panel), /5 小时 已用 42%/);
+  }
+
+  const refreshButton = { dataset: { act: 'refresh' }, closest: (selector) => selector === '[data-act]' ? refreshButton : null };
+  panels[0].document.dispatch('click', { target: refreshButton });
+  assert.ok(panels[0].sends.some(({ ch }) => ch === 'refresh'));
+
+  const updated = structuredClone(next);
+  updated.snapshots.qoder.stale = false;
+  updated.snapshots.qoder.extra.isQuotaExceeded = false;
+  updated.snapshots['zcode-plan'].plan = 'Pro';
+  updated.snapshots['zcode-plan'].stale = false;
+  updated.snapshots['zcode-plan'].windows[0].remaining = 300;
+  updated.snapshots.codex.windows[1].usedPercent = 65;
+  for (const panel of panels) {
+    panel.emit('data', updated);
+    assert.match(info(panel), /Qoder 套餐积分 已用 75%/);
+    assert.match(info(panel), /7天 已用 65%/);
+    assert.doesNotMatch(info(panel), /MCP|耗尽专属包/);
+  }
+
+  for (const panel of panels) {
+    panel.emit('data', next);
+    assert.doesNotMatch(info(panel), /套餐积分|MCP|7天/);
+  }
 });

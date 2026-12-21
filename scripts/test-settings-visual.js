@@ -24,6 +24,12 @@ const settingsCssRaw = read('settings.css');
 const settingsJs = read('settings.js');
 const tokensRaw = read('tokens.css');
 const portraitTier = require('../src/shared/portrait-tier.js');
+const FORMAT_JS = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 const strip = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '');
 const settingsCss = strip(settingsCssRaw);
@@ -260,7 +266,7 @@ function runPreview({ withObserver = true, customImages = {}, characters, dpr = 
     meta,
     $: (sel) => { assert.equal(sel, '#preview'); return box; },
   };
-  vm.createContext(sandbox);
+  preloadFormat(vm.createContext(sandbox));
   vm.runInContext(slice(IMGFOR_START, PREVIEW_START) + slice(PREVIEW_START, PREVIEW_END), sandbox, { filename: 'settings.js#preview' });
   sandbox.renderPreview();
   return { dom, box, observed, observer: instance, sandbox };
@@ -352,7 +358,7 @@ function runNotifications(initial) {
     esc: (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
     visibleMessage: (body) => String(body || '').trim(),
   };
-  vm.createContext(sandbox);
+  preloadFormat(vm.createContext(sandbox));
   vm.runInContext(slice(NOTIF_START, NOTIF_END), sandbox, { filename: 'settings.js#notifications' });
   return { dom, box, unread, sandbox, push: (d) => { sandbox.data = d; sandbox.renderNotifications(); } };
 }
@@ -576,7 +582,7 @@ function runSaveModel({ cfg, baseline, invoke } = {}) {
     setTimeout: (fn, ms) => { const t = { fn, ms, cancelled: false }; timers.push(t); return t; },
     clearTimeout: (t) => { if (t) t.cancelled = true; },
   };
-  vm.createContext(sandbox);
+  preloadFormat(vm.createContext(sandbox));
   vm.runInContext(slice(CONFIGDIFF_START, SAVE_START) + slice(SAVE_START, SAVE_END), sandbox, { filename: 'settings.js#save-model' });
   return { sandbox, saveMsg, beforeUnload, closeRequest, sent, calls, timers, renders };
 }
@@ -648,6 +654,7 @@ test('试启动和生成按当前草稿执行，保持其他设置为待保存',
     window: { pet: { invoke: async (ch, payload) => { calls.push([ch, payload]); return { ok: true, message: '完成' }; } } },
     $: selector => ({ addEventListener: (event, fn) => { listeners[selector] = fn; } }),
   };
+  preloadFormat(sandbox);
   vm.runInNewContext(slice("$('#quips-gen').addEventListener(", "window.pet.on('quips:progress'"), sandbox);
   const launch = slice("$('#launch-list').addEventListener('click'", '// ---------- Notifications ----------');
   vm.runInNewContext(launch.slice(0, launch.indexOf('    if (t.dataset.resetLaunch)')) + '});', sandbox);
@@ -815,7 +822,7 @@ test('五个危险操作都有二次确认，且文案写清丢了什么', () =>
     ['删除数据源', slice("if (act === 'del')", "if (act === 'test')")],
     ['删除 RSS 订阅', slice("$('#rss-list').addEventListener('click'", '// ---------- Appearance ----------')],
     ['恢复默认启动入口', slice('if (t.dataset.resetLaunch) {', 'if (t.dataset.find) {')],
-    ['移除接手技能', slice("$('#skill-tools').addEventListener('click'", "$('#skills-all').addEventListener(")],
+    ['移除接手技能', read('skill-manager.js')],
   ];
   assert.equal(cases.length, 5);
   for (const [label, block] of cases) {

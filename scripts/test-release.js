@@ -1,5 +1,5 @@
 'use strict';
-const { test } = require('node:test');
+const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -456,7 +456,8 @@ test('transfer component contains the shared scripts and styles referenced by it
 });
 
 
-test('installer stops only legacy processes under its installation directory', { skip: process.platform !== 'win32' }, async t => {
+describe('installer quit lifecycle', { concurrency: 1, skip: process.platform !== 'win32' }, () => {
+test('installer never force-stops processes and refuses unknown old executables', { skip: process.platform !== 'win32' }, async t => {
   const { spawn } = require('node:child_process');
   const { once } = require('node:events');
   const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-process-'));
@@ -470,6 +471,13 @@ test('installer stops only legacy processes under its installation directory', {
     }));
     fs.rmSync(fixture, { recursive: true, force: true });
   });
+  const helper = fs.readFileSync(path.join(__dirname, 'install-shortcuts.ps1'), 'utf8');
+  assert.doesNotMatch(helper, /\.Kill\(/, '安装退出路径禁止强杀');
+  assert.doesNotMatch(helper, /CloseMainWindow/, '不能靠关主窗口假装正常退出');
+  assert.match(helper, /--quit-for-update/);
+  const nsh = fs.readFileSync(path.join(__dirname, '../build/installer.nsh'), 'utf8');
+  assert.match(nsh, /不会强制结束进程/);
+
   const owned = path.join(fixture, '要升级的 app');
   const foreign = path.join(fixture, '另一个 app');
   const exeName = 'AI桌宠.exe';
@@ -484,8 +492,8 @@ test('installer stops only legacy processes under its installation directory', {
   if (process.env.SPECTRETTA_REQUIRE_SHORT_PATH) assert.notEqual(short.toLowerCase(), path.join(owned, exeName).toLowerCase());
   if (short.toLowerCase() !== path.join(owned, exeName).toLowerCase()) t.diagnostic('Verified short alias for process fixture');
 
-  async function startFixture(executable) {
-    const child = spawn(executable, ['-t', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
+  async function startFixture(executable, args = ['-t', '127.0.0.1']) {
+    const child = spawn(executable, args, { windowsHide: true, stdio: 'ignore' });
     children.push(child);
     await once(child, 'spawn');
     return child;
@@ -494,13 +502,163 @@ test('installer stops only legacy processes under its installation directory', {
   const unrelated = await startFixture(path.join(foreign, exeName));
   for (const [executable, installRoot] of [[short, owned], [path.join(owned, exeName), path.dirname(short)]]) {
     const matching = await startFixture(executable);
-    const stopDeadline = AbortSignal.timeout(30000);
-    const stopped = once(matching, 'exit', { signal: stopDeadline });
-    runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+    assert.throws(() => runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
       SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
       SPECTRETTA_INSTALL_ROOT: installRoot,
-    });
-    await stopped;
-    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+    }), /cannot quit safely|exit|Stop|Command failed/i);
+    assert.doesNotThrow(() => process.kill(matching.pid, 0), '旧版或不支持接口的进程必须继续运行');
+    assert.doesNotThrow(() => process.kill(unrelated.pid, 0), '其他安装目录的进程不能被处理');
+    matching.kill();
+    await once(matching, 'exit');
   }
+});
+
+test('installer Stop succeeds when idle and refuses overwrite while isolated --data-dir instances run', { skip: process.platform !== 'win32' }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-stop-iso-'));
+  const children = [];
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode) return;
+      const finished = once(child, 'exit');
+      child.kill();
+      await finished;
+    }));
+    fs.rmSync(fixture, { recursive: true, force: true });
+  });
+  const owned = path.join(fixture, 'Spectretta app');
+  const resources = path.join(owned, 'resources', 'app', 'src', 'main');
+  fs.mkdirSync(resources, { recursive: true });
+  fs.writeFileSync(path.join(resources, 'update-lifecycle.js'), 'module.exports = { marker: "src/main/update-lifecycle.js" };\n');
+  const exe = path.join(owned, 'Spectretta.exe');
+  runWindowsPowerShell([
+    '$src = @"',
+    'using System.Threading;',
+    'public static class SpectrettaIsoWaiter {',
+    '  public static void Main(string[] args) { Thread.Sleep(60000); }',
+    '}',
+    '"@',
+    'Add-Type -TypeDefinition $src -OutputAssembly $env:SPECTRETTA_WAITER_EXE',
+  ].join('\n'), { SPECTRETTA_WAITER_EXE: exe });
+  runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_INSTALL_ROOT: owned,
+  });
+
+  const isolated = spawn(exe, ['--data-dir=' + path.join(fixture, 'iso')], { windowsHide: true, stdio: 'ignore' });
+  children.push(isolated);
+  await once(isolated, 'spawn');
+  assert.throws(() => runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_INSTALL_ROOT: owned,
+  }), /isolated|unidentified|Stop|Command failed/i);
+  assert.doesNotThrow(() => process.kill(isolated.pid, 0), '覆盖安装不得关闭 --data-dir 隔离实例');
+});
+
+test('installer detects quit API from asar header member without scanning the archive body', { skip: process.platform !== 'win32' }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const asar = require('@electron/asar');
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-asar-api-'));
+  const children = [];
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode) return;
+      const finished = once(child, 'exit');
+      child.kill();
+      await finished;
+    }));
+    fs.rmSync(fixture, { recursive: true, force: true });
+  });
+  const helper = fs.readFileSync(path.join(__dirname, 'install-shortcuts.ps1'), 'utf8');
+  assert.match(helper, /Test-AsarHasLifecycleMember/);
+  assert.doesNotMatch(helper, /ReadAllBytes\(\$asar\)/);
+
+  async function pack(name, withMember) {
+    const src = path.join(fixture, name + '-src');
+    fs.mkdirSync(path.join(src, 'src', 'main'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'src', 'main', withMember ? 'update-lifecycle.js' : 'main.js'), 'module.exports = 1;\n');
+    const destRoot = path.join(fixture, name);
+    fs.mkdirSync(path.join(destRoot, 'resources'), { recursive: true });
+    await asar.createPackage(src, path.join(destRoot, 'resources', 'app.asar'));
+    const exe = path.join(destRoot, 'Spectretta.exe');
+    runWindowsPowerShell([
+      '$src = @"',
+      'using System.Threading;',
+      'public static class SpectrettaAsarWaiter {',
+      '  public static void Main(string[] args) {',
+      '    foreach (var arg in args) if (arg == "--quit-for-update") return;',
+      '    Thread.Sleep(60000);',
+      '  }',
+      '}',
+      '"@',
+      'Add-Type -TypeDefinition $src -OutputAssembly $env:SPECTRETTA_WAITER_EXE',
+    ].join('\n'), { SPECTRETTA_WAITER_EXE: exe });
+    return { destRoot, exe };
+  }
+
+  const missing = await pack('pack-no', false);
+  const present = await pack('pack-yes', true);
+  for (const item of [missing, present]) {
+    const child = spawn(item.exe, [], { windowsHide: true, stdio: 'ignore' });
+    children.push(child);
+    await once(child, 'spawn');
+    item.child = child;
+  }
+
+  assert.throws(() => runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_INSTALL_ROOT: missing.destRoot,
+  }), /cannot quit safely/i);
+  assert.throws(() => runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_INSTALL_ROOT: present.destRoot,
+    SPECTRETTA_STOP_TIMEOUT_MS: '1500',
+  }), /still running|refused|Timed out|Stop|Command failed/i);
+  assert.doesNotThrow(() => process.kill(missing.child.pid, 0));
+  assert.doesNotThrow(() => process.kill(present.child.pid, 0));
+});
+
+test('supported quit API still refuses to overwrite when the process stays alive', { skip: process.platform !== 'win32' }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'spectretta-stop-busy-'));
+  const children = [];
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode) return;
+      const finished = once(child, 'exit');
+      child.kill();
+      await finished;
+    }));
+    fs.rmSync(fixture, { recursive: true, force: true });
+  });
+  const owned = path.join(fixture, 'live app');
+  const resources = path.join(owned, 'resources', 'app', 'src', 'main');
+  fs.mkdirSync(resources, { recursive: true });
+  fs.writeFileSync(path.join(resources, 'update-lifecycle.js'), 'module.exports = { flag: "--quit-for-update" };\n');
+  const exe = path.join(owned, 'Spectretta.exe');
+  runWindowsPowerShell([
+    '$src = @"',
+    'using System.Threading;',
+    'public static class SpectrettaWaiter {',
+    '  public static void Main(string[] args) {',
+    '    foreach (var arg in args) if (arg == "--quit-for-update") return;',
+    '    Thread.Sleep(60000);',
+    '  }',
+    '}',
+    '"@',
+    'Add-Type -TypeDefinition $src -OutputAssembly $env:SPECTRETTA_WAITER_EXE',
+  ].join('\n'), { SPECTRETTA_WAITER_EXE: exe });
+  const child = spawn(exe, [], { windowsHide: true, stdio: 'ignore' });
+  children.push(child);
+  await once(child, 'spawn');
+  assert.throws(() => runWindowsPowerShell('& $env:SPECTRETTA_LINK_HELPER -Mode Stop -InstallRoot $env:SPECTRETTA_INSTALL_ROOT', {
+    SPECTRETTA_LINK_HELPER: path.resolve(__dirname, 'install-shortcuts.ps1'),
+    SPECTRETTA_INSTALL_ROOT: owned,
+    SPECTRETTA_STOP_TIMEOUT_MS: '1500',
+  }));
+  assert.doesNotThrow(() => process.kill(child.pid, 0), '超时后必须保留仍在运行的安装进程');
+});
 });

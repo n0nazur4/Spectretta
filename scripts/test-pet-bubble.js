@@ -22,6 +22,12 @@ const petSource = read('pet.js');
 const html = read('pet.html');
 const bubbleCss = read('pet-bubble.css').replace(/\/\*[\s\S]*?\*\//g, '');
 const petCss = read('pet.css').replace(/\/\*[\s\S]*?\*\//g, '');
+const FORMAT_JS = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 const KEBAB = { 'font-size': 'fontSize', 'white-space': 'whiteSpace', 'line-height': 'lineHeight' };
 const STYLE_KEYS = ['fontSize', 'whiteSpace', 'gap', 'lineHeight', 'left', 'top', 'width', 'height'];
@@ -237,6 +243,95 @@ function createHarness() {
   };
 }
 
+// 单句模式下 #l2 的 max-content 宽度随字号变化，#text 则受气泡宽度限制。
+function shortCopyHarness(wrap = false) {
+  const h = createHarness();
+  const { amount, text, bubble, label, hint } = h.nodes;
+  label._rects = hint._rects = [];
+  amount.classList.add(wrap ? 'label' : 'amount');
+  if (wrap) {
+    amount.classList.add('wrap');
+    Object.assign(amount._base, { fontSize: '58px', whiteSpace: 'normal' });
+  }
+  Object.defineProperty(text, 'clientWidth', { get: () => Math.round(bubble.clientWidth * 0.64) });
+  Object.defineProperty(amount, 'clientWidth', {
+    get: () => text.dataset.short === undefined ? amount._available : amount.scrollWidth,
+  });
+  h.show = (copy, em) => {
+    amount._natural = em * parseFloat(amount._base.fontSize);
+    h.setText(amount, copy);
+    h.flushFrames();
+    return parseFloat(amount.style.fontSize);
+  };
+  return h;
+}
+
+test('both quip styles use measured width, cap short text and refit on resize', () => {
+  assert.match(bubbleCss, /#text\[data-short\] > #l2\s*\{[^}]*width: max-content;[^}]*max-width: none;[^}]*white-space: nowrap;/);
+  for (const wrap of [true, false]) {
+    const h = shortCopyHarness(wrap);
+    const { amount, text, bubble } = h.nodes;
+    assert.equal(h.show('好模型', 3), 180);
+    const size = h.show('好模型... ↓', 5);
+    assert.ok(size > 124 && size < 180);
+    assert.ok(amount.clientWidth <= text.clientWidth);
+    assert.ok(h.show('一样长... ↓', 4.5) > size, 'narrower glyphs can grow at the same character count');
+    bubble._available /= 2;
+    h.notify('attributes');
+    h.flushFrames();
+    assert.ok(Math.abs(parseFloat(amount.style.fontSize) - size * 5 / 4.5 / 2) < 1);
+    assert.equal(h.show('早呀', 2), 90);
+  }
+});
+
+test('the enlarged line still respects the SVG outline', () => {
+  const h = shortCopyHarness();
+  const { amount } = h.nodes;
+  Object.defineProperty(amount, '_rects', { get() {
+    const width = 3 * parseFloat(amount.style.fontSize);
+    return [{ left: 454 - width / 2, right: 454 + width / 2, top: 160, bottom: 340, width, height: 180 }];
+  } });
+  h.world.fill = ({ x }) => Math.abs(x - 454) <= 260;
+  const size = h.show('好模型', 3);
+  assert.ok(size > 124 && size * 1.5 + 14 <= 260, 'the line and its margin must stay inside the cloud');
+});
+
+test('long copy, numbers, multi-line pages, GIFs and alternate bubbles leave short mode', () => {
+  const h = shortCopyHarness(true);
+  const { amount, text, label, hint, bubble } = h.nodes;
+  for (const [copy, em] of [['今天过得怎么样呢', 8], ['第一行\n第二行', 6], ['¥42.00', 4]]) {
+    assert.equal(h.show('好模型', 3), 180);
+    assert.equal(h.show(copy, em), 58);
+    assert.equal(text.dataset.short, undefined);
+  }
+  for (const mode of ['notice', 'compact', 'handoff']) {
+    assert.equal(h.show('好模型', 3), 180);
+    h.setClass(bubble, mode, true);
+    h.flushFrames();
+    assert.equal(text.dataset.short, undefined);
+    assert.equal(amount.style.fontSize, '58px');
+    h.setClass(bubble, mode, false);
+  }
+  for (const line of [label, hint]) {
+    assert.equal(h.show('好模型', 3), 180);
+    h.setText(line, '副标题');
+    h.flushFrames();
+    assert.equal(text.dataset.short, undefined);
+    h.setText(line, '');
+  }
+  assert.equal(h.show('好模型', 3), 180);
+  amount.style.display = 'none';
+  h.notify('attributes');
+  h.flushFrames();
+  assert.equal(text.dataset.short, undefined);
+  amount.style.display = '';
+  assert.equal(h.show('好模型', 3), 180);
+  h.window.PetBubbleFit.suspend();
+  h.setText(amount, '¥12.34');
+  assert.equal(text.dataset.short, undefined);
+  assert.equal(amount.style.fontSize, '58px');
+});
+
 // ---------------------------------------------------------------- C
 
 test('C: a numeric amount stops at the 0.6 floor and wraps instead of shrinking further', () => {
@@ -421,7 +516,7 @@ function loadPetHelpers() {
   const relayStart = petSource.indexOf('  function relayHint(metric, provider, staleText) {');
   const relayEnd = petSource.indexOf('  function currentHarness() {');
   assert.ok(relayStart > 0 && relayEnd > relayStart, 'relayHint missing');
-  const ctx = vm.createContext({ quotaHostname: (p) => 'host:' + p.id });
+  const ctx = preloadFormat(vm.createContext({ quotaHostname: (p) => 'host:' + p.id }));
   vm.runInContext(
     petSource.slice(start, end) + '\n' + petSource.slice(relayStart, relayEnd) +
     '\nglobalThis.api = { quotaResetText, quotaNoticeLines, relayHint };',
@@ -523,7 +618,7 @@ test('quota pages show verified metrics, keep source attribution, and preserve t
     quotaRoute: { mode: 'matched', tool: 'codex', id: 'wallet' },
     currentHarness: { kind: 'exclusive', host: 'codex', label: 'Codex' },
   };
-  const ctx = vm.createContext({ data, character: 'codex', pages: [], pageIdx: 0, renderPage() {}, window: { PetUsage: require('../src/shared/usage') } });
+  const ctx = preloadFormat(vm.createContext({ data, character: 'codex', pages: [], pageIdx: 0, renderPage() {}, window: { PetUsage: require('../src/shared/usage') } }));
   for (const [start, end] of [
     ['  function fmtMoney(', '  const fmtLeft'],
     ['  function quotaProviders(', '  function updatePortrait('],
@@ -606,6 +701,7 @@ test('T-286: a verified shared wallet uses its newest balance while keeping the 
   };
   const ctx = vm.createContext({ data, character: 'codex', pages: [], pageIdx: 0, renderPage() {}, fmtMoney: (value, currency) => `${currency} ${value.toFixed(2)}`,
     window: { PetUsage: require('../src/shared/usage') } });
+  preloadFormat(ctx);
   for (const [start, end] of [
     ['  function quotaProviders(', '  function updatePortrait('],
     ['  function amountStyle(', '  function randomLines('],
@@ -786,7 +882,7 @@ function loadQuips() {
   const start = petSource.indexOf('  const QUIPS = {');
   const end = petSource.indexOf('  const PEAK_TEXT');
   assert.ok(start > 0 && end > start, 'QUIPS block missing');
-  const ctx = vm.createContext({});
+  const ctx = preloadFormat(vm.createContext({}));
   vm.runInContext(petSource.slice(start, end) + '\nglobalThis.QUIPS = QUIPS;', ctx);
   return ctx.QUIPS;
 }
@@ -795,7 +891,7 @@ function loadQuipPool() {
   const start = petSource.indexOf('  function quipPool(');
   const end = petSource.indexOf('  function randomLines(');
   assert.ok(start > 0 && end > start, 'quipPool helper missing');
-  const ctx = vm.createContext({});
+  const ctx = preloadFormat(vm.createContext({}));
   vm.runInContext(petSource.slice(start, end) + '\nglobalThis.quipPool = quipPool;', ctx);
   return ctx.quipPool;
 }
@@ -887,7 +983,7 @@ test('T-158 B: the bubble stale note stays short and provider-independent, so it
   const start = petSource.indexOf('  function bubbleStaleNote(');
   const end = petSource.indexOf('  function buildPages() {');
   assert.ok(start > 0 && end > start, 'bubbleStaleNote helper missing');
-  const ctx = vm.createContext({ window: { PetUsage: require('../src/shared/usage') } });
+  const ctx = preloadFormat(vm.createContext({ window: { PetUsage: require('../src/shared/usage') } }));
   vm.runInContext(petSource.slice(start, end) + '\nglobalThis.bubbleStaleNote = bubbleStaleNote;', ctx);
   const bubbleStaleNote = ctx.bubbleStaleNote;
   const at = new Date(new Date().getFullYear() - 1, 11, 7, 13, 16).getTime();
@@ -948,6 +1044,7 @@ test('T-162 A: the bubble pages get their stale note from bubbleStaleNote, never
     character: 'claude', fmtMoney: (v) => '$' + v.toFixed(2), fmtLeft: () => '',
     window: { PetUsage: require('../src/shared/usage') },
   });
+  preloadFormat(ctx);
   vm.runInContext(petSource.slice(petSource.indexOf('  function quotaProviders('), petSource.indexOf('  function updatePortrait(')), ctx);
   vm.runInContext(petSource.slice(petSource.indexOf('  function amountStyle('), petSource.indexOf('  function randomLines(')), ctx);
   const pages = JSON.parse(vm.runInContext('JSON.stringify(buildPages())', ctx));

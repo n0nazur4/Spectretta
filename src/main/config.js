@@ -89,6 +89,7 @@ function defaultConfig() {
       toolNews: false, toolNewsIntervalMin: 10,
       giftRemindMin: 30,        // 送额度待领取的重复提醒间隔（分钟，0 = 只提醒一次）
       stuckTips: true,          // 额度用完时提示出路（ZCode 重置机会 / Codex credits / 等自动重置）
+      callQuality: false,       // 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡
       quietHours: '',            // 例如 "23:00-08:00"
       rssFeeds: [],              // { name, url, enabled }
     },
@@ -361,6 +362,7 @@ function defaultState() {
     maxBalanceSeen: {},   // providerId -> 观测过的最大余额（用于体型）
     lastUsedAt: {},       // providerId -> 最近一次「数据有变化」的时间戳（毫秒）
     toolLastActiveAt: {}, // 工具键 -> 最近一次工具活动时间戳（毫秒）
+    quotaPlenty: null,          // 每日订阅额度汇总的发送日期与轮换顺序
     alertPolicy: { version: 1, lastPopupAt: '', lastPopupByHost: {}, lastDigestAt: '' }, // 提醒冷却（全局/同宿主/每日汇总）
     quips: { updatedAt: 0, byCharacter: {}, lastError: null },
   };

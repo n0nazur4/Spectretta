@@ -305,3 +305,55 @@ test('large Codex rollout metadata selects the same relay account in the foregro
   fs.unlinkSync(invalid);
   assert.deepEqual(routes(scope).codex,{mode:'matched',id:'b'});
 });
+
+test('upcoming reset requires fresh headroom above half and less than two hours', t => {
+  const { diffSnapshots } = require('../src/main/notify');
+  const now = 1797500000;
+  t.mock.method(Date, 'now', () => now * 1000);
+  const provider = { id: 'plan', name: '套餐', type: 'zhipu' };
+  function events(usedPercent, seconds, extra = {}, config = {}) {
+    const next = { ok: true, windows: [{ key: 'week', label: '周', usedPercent, resetsAt: now + seconds }], ...extra };
+    return diffSnapshots(null, next, provider, { resets: true, ...config });
+  }
+  for (const pair of [[50, 60], [51, 60], [20, 7200], [20, 0], [20, -1]]) assert.equal(events(...pair).length, 0);
+  assert.equal(events(10, 100, { stale: true }).length, 0);
+  const hour = new Date().getHours();
+  const quiet = hour + ':00-' + ((hour + 1) % 24) + ':00';
+  assert.equal(events(10, 100, {}, { quietHours: quiet }).length, 0);
+  assert.equal(events(10, 100, {}, { resets: false }).length, 0);
+  const [first] = events(49, 7199);
+  assert.match(first.body, /51%/);
+  assert.equal(first.eventKey, events(0, 7199)[0].eventKey);
+});
+
+test('ZCode native MCP response retains its timestamp and empty billing state', () => {
+  const { parseLog } = require('../src/main/providers/zcode-plan');
+  const stamp = 1797500000;
+  const billing = '[usage-stats] billing/balance 请求完成 ' + JSON.stringify({ success: true, code: 0, planCount: 0, balanceCount: 0 });
+  const mcp = '[usage-stats] 官方 MCP 额度响应 ' + JSON.stringify({ status: 200, url: 'https://zcode.z.ai/api/v1/mcp/usage',
+    body: JSON.stringify({ code: 0, data: { server_time: stamp, next_refresh_at: stamp + 3600, total_usage: { limit: 1000, remaining: 0 } } }) });
+  const sample = parseLog(billing + '\n' + mcp, {}, stamp * 1000);
+  assert.equal(sample.windows[0].usedPercent, 100);
+  assert.equal(sample.extra.billingEmpty, true);
+  assert.equal(sample.at, stamp * 1000);
+  assert.equal(parseLog(mcp, {}, (stamp + 3700) * 1000).stale, true);
+  assert.equal(parseLog(billing, {}).ok, false);
+});
+
+test('historical default Kimi API hides while active zero, temporary failures and manual accounts survive', () => {
+  const p = { id: 'kimi-api', type: 'moonshot' };
+  const snap = { ok: true, balance: 0 };
+  const start = mainSource.indexOf('function toolBoundProviderAlive(');
+  const end = mainSource.indexOf('\n}', mainSource.indexOf('function idleProvider(')) + 2;
+  const ctx = { state: { data: { snapshots: {}, lastUsedAt: { 'kimi-api': Date.now() - 9 * 86400000 } } },
+    quotaRoutes: {}, ...require('../src/shared/usage') };
+  const idle = vm.runInNewContext(mainSource.slice(start, end) + '\nidleProvider', ctx);
+  assert.equal(idle(p, snap), true);
+  assert.equal(idle({ ...p, id: 'manual' }, snap), false);
+  assert.equal(idle(p, { ...snap, stale: true }), false);
+  ctx.quotaRoutes.zcode = { mode: 'matched', id: p.id };
+  assert.equal(idle(p, snap), false);
+  ctx.quotaRoutes = {};
+  ctx.state.data.lastUsedAt[p.id] = Date.now();
+  assert.equal(idle(p, snap), false);
+});

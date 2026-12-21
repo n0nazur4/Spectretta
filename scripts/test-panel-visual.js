@@ -493,7 +493,7 @@ test('rail drops live bubbles in quiet or when their anchor vanishes, without re
     providerId: 'relay-primary', providerLabel: '团队中转', dedupeKey: 'quota:exhausted' };
   const first = charrail.planBubbles({ events: [confirm], now: NOW });
   const upgraded = charrail.planBubbles({ events: [quota, blocked], active: first.active, now: NOW + 1 });
-  assert.deepEqual(upgraded.active.map((message) => message.host), ['zcode']);
+  assert.deepEqual(upgraded.active.map((message) => message.host), ['claude'], '内部阻塞不应盖住额度提醒');
   const expired = charrail.planBubbles({ active: upgraded.active, now: NOW + charrail.BUBBLE_MS + 1 });
   assert.equal(expired.active.length, 0);
   const hidden = charrail.planBubbles({ active: upgraded.active, visibleHosts: new Set(['codex']), now: NOW + 2 });
@@ -524,8 +524,8 @@ test('rail bubble names an acceptance gap and drops lease jargon', () => {
   const lease = charrail.planBubbles({
     events: [{ ...gapEvent, type: 'lease-expired', dedupeKey: 'lease' }], now: NOW,
   });
-  assert.equal(lease.active[0].label, '认领已过期');
-  assert.match(lease.active[0].hint, /点开项目进度/);
+  assert.equal(lease.active.length, 0, '认领过期不等于需要本人确认');
+  assert.equal(Object.keys(lease.ledger.seen).length, 1);
 });
 
 test('radar exposes hosts and only badges lease expiry on working or queued items', () => {
@@ -620,8 +620,8 @@ test('rail resolves same ticket numbers from different boards independently befo
   const events = charrail.collectEvents({ prev: before, next: after }).filter((event) => event.type === 'blocked');
   assert.deepEqual(events.map((event) => event.source), ['legacy', 'pm']);
   const result = charrail.planBubbles({ events, visibleHosts: new Set(['codex']), now: NOW });
-  assert.equal(result.active[0].source, 'pm');
-  assert.equal(result.active[0].itemId, 'T-701');
+  assert.equal(result.active.length, 0, '两个内部阻塞都不提醒');
+  assert.equal(Object.keys(result.ledger.seen).length, 2);
 });
 
 test('char rail writes its dedupe ledger under the app data directory', async () => {
@@ -636,7 +636,7 @@ test('char rail writes its dedupe ledger under the app data directory', async ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/* ---------- 七泳道驾驶舱（T-019 / T-298） ---------- */
+/* ---------- 六泳道驾驶舱（T-019 / T-298） ---------- */
 
 const CP_NOW = Date.parse('2026-12-02T09:00:00.000Z');
 
@@ -661,7 +661,6 @@ function cockpitFixture() {
     'T-202': { id: 'T-202', title: '等接口', status: '阻塞', blockedReason: '接口没回' },
     'T-203': { id: 'T-203', title: '排队中的票', status: '待认领' },
     'T-204': { id: 'T-204', title: '未合入待确认', status: '待验收', needsHuman: true, dispatch: { worktree: 'D:/ai-pet.wt/w-cdp', branch: 'team/w-cdp' }, evidence: [{ head: 'def5678', exit: 0, at: '2026-12-02T08:30:00Z', needsHuman: true }] },
-    'T-205': { id: 'T-205', title: '已结束', status: '关闭', dispatch: { worktree: 'D:/ai-pet.wt/w-closed' } },
   } };
   const worktrees = [
     { path: 'D:/ai-pet.wt/w-cdp', branch: 'team/w-cdp', head: 'aaa1111', dirty: 2 },
@@ -684,15 +683,14 @@ function cockpitFixture() {
   return teamRadar.buildRadar({ status, tickets, legacyBoard, worktrees, gitFacts, now: CP_NOW });
 }
 
-test('cockpit lists seven lanes in spec order with counts and the one-line headline', () => {
+test('cockpit lists six lanes in spec order with counts and the one-line headline', () => {
   const model = cockpit.buildCockpit(cockpitFixture(), { now: CP_NOW });
-  assert.deepEqual(model.lanes.map((lane) => lane.key), ['confirm', 'review', 'working', 'queued', 'landed', 'closed', 'blocked']);
-  assert.deepEqual(model.lanes.map((lane) => lane.label), ['等你确认', '待验收', '正在做', '排队', '已落地', '已结束', '卡住']);
-  assert.deepEqual(model.lanes.map((lane) => lane.count), [2, 1, 2, 1, 1, 1, 1]);
-  assert.deepEqual(model.counts, { confirm: 2, review: 1, working: 2, queued: 1, landed: 1, closed: 1, blocked: 1 });
+  assert.deepEqual(model.lanes.map((lane) => lane.key), ['confirm', 'review', 'working', 'queued', 'landed', 'blocked']);
+  assert.deepEqual(model.lanes.map((lane) => lane.label), ['等你确认', '待管理员验收', '正在做', '排队', '已落地', '卡住']);
+  assert.deepEqual(model.lanes.map((lane) => lane.count), [2, 1, 2, 1, 1, 1]);
+  assert.deepEqual(model.counts, { confirm: 2, review: 1, working: 2, queued: 1, landed: 1, blocked: 1 });
   assert.equal(model.summary.headline, '现在 2 个 Agent 在干 · 2 项等你确认');
   assert.equal(model.lanes.find((lane) => lane.key === 'landed').items[0].id, 'T-103');
-  assert.equal(model.lanes.find((lane) => lane.key === 'closed').items[0].id, 'T-205');
   const confirm = model.lanes[0].items;
   assert.deepEqual(confirm.map((card) => card.id), ['T-201', 'T-204']);
   assert.ok(confirm.every((card) => card.canAck), '等你确认的卡片必须能写台账');
@@ -706,7 +704,7 @@ test('cockpit lists seven lanes in spec order with counts and the one-line headl
   assert.ok(working.every((card) => !card.canAck), '进行中的卡片不该出现验收按钮');
 });
 
-test('cockpit renderer wires seven lanes, ack buttons, worktree groups and empty state', () => {
+test('cockpit renderer wires six lanes, ack buttons, worktree groups and empty state', () => {
   assert.match(panelJs, /let projectMode = 'cockpit'/);
   assert.match(panelJs, /make\('project-mode-cockpit', '驾驶舱', 'cockpit'\)/);
   assert.match(panelJs, /make\('project-mode-tree', '任务树', 'tree'\)/);
@@ -721,7 +719,7 @@ test('cockpit renderer wires seven lanes, ack buttons, worktree groups and empty
   assert.match(panelJs, /function cpWorktrees/);
   assert.match(panelJs, /只显示，不自动删除任何工作树。/);
   assert.match(panelJs, /cpEmpty\('当前项目暂无工单或执行会话'/);
-  for (const lane of ['confirm', 'review', 'working', 'queued', 'landed', 'closed', 'blocked']) {
+  for (const lane of ['confirm', 'review', 'working', 'queued', 'landed', 'blocked']) {
     assert.match(panelCss, new RegExp('\\.cp-lane-' + lane), 'lane style missing: ' + lane);
   }
   for (const group of ['active', 'landed', 'scratch', 'orphan']) {
@@ -730,7 +728,7 @@ test('cockpit renderer wires seven lanes, ack buttons, worktree groups and empty
   assert.match(panelCss, /\.cp-headline/);
   assert.match(panelCss, /\.cp-ack-ok/);
   assert.match(panelCss, /\.cp-ack-issue/);
-  assert.match(panelHtml, /七泳道驾驶舱/);
+  assert.match(panelHtml, /六泳道驾驶舱/);
 });
 
 test('cockpit keeps its lane body in a capped scroll area with fixed headline and counts', () => {
@@ -807,7 +805,7 @@ test('cockpit ack writes team-acks.json and moves the item across lanes', async 
 
   const okRadar = teamRadar.buildRadar(radarInput);
   assert.deepEqual(okRadar.lanes.find((lane) => lane.key === 'confirm').items, []);
-  assert.deepEqual(okRadar.lanes.find((lane) => lane.key === 'review').items.map((item) => item.id), ['T-901']);
+  assert.deepEqual(okRadar.lanes.find((lane) => lane.key === 'landed').items.map((item) => item.id), ['T-901']);
 
   await assert.rejects(() => cockpit.writeAck(dir, { projectRoot: dir, id: 'T-901', head, decision: 'issue', note: '   ' }), /有问题必须填一行原因/);
   await cockpit.writeAck(dir, { projectRoot: dir, id: 'T-901', head, decision: 'issue', note: '按钮错位' });
@@ -832,11 +830,11 @@ test('cockpit groups worktrees into active, landed, scratch and orphan', () => {
   assert.deepEqual(model.worktrees.groups.find((group) => group.key === 'orphan').items.map((tree) => tree.name), ['w-closed', 'orphan-tree']);
 });
 
-test('cockpit tray badge shows confirm plus blocked and the menu item opens the panel', () => {
+test('cockpit tray badge shows personal confirmations and the menu item opens the panel', () => {
   const pulse = cockpit.trayPulse({ counts: { confirm: 21, blocked: 2 } });
   assert.deepEqual(pulse, {
-    confirm: 21, blocked: 2, total: 23,
-    label: '21 项等你确认 · 2 项卡住', tooltip: 'Spectretta · 21 项等你确认 · 2 项卡住',
+    confirm: 21, blocked: 2, total: 21,
+    label: '21 项等你确认', tooltip: 'Spectretta · 21 项等你确认',
   });
   const clean = cockpit.trayPulse({ counts: { confirm: 0, blocked: 0 } });
   assert.equal(clean.total, 0);
@@ -856,12 +854,12 @@ test('cockpit tray badge shows confirm plus blocked and the menu item opens the 
   assert.match(mainSource, /ipcMain\.handle\('cockpit:open'/);
 });
 
-test('cockpit renders an empty seven-lane model without throwing', () => {
+test('cockpit renders an empty six-lane model without throwing', () => {
   const emptyRadar = teamRadar.buildRadar({ now: CP_NOW });
   const model = cockpit.buildCockpit(emptyRadar, { now: CP_NOW });
   assert.equal(model.empty, true);
   assert.equal(model.summary.headline, '现在 0 个 Agent 在干 · 0 项等你确认');
-  assert.deepEqual(model.lanes.map((lane) => lane.count), [0, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(model.lanes.map((lane) => lane.count), [0, 0, 0, 0, 0, 0]);
   assert.deepEqual(model.worktrees.groups.map((group) => group.count), [0, 0, 0, 0]);
   assert.equal(model.worktrees.summary.total, 0);
   assert.doesNotThrow(() => cockpit.buildCockpit(null, { now: CP_NOW }));
@@ -1211,6 +1209,8 @@ test('pushData removes disabled provider snapshots and notifications from all th
   require('node:vm').runInNewContext(push + '\npushData()', {
     state: { data }, config: { data: { refresh: { intervalSec: 60 } } },
     enabledProviders: () => [{ id: 'deepseek', type: 'deepseek' }],
+    characterSelection: () => ({ character: 'deepseek', portraitSkin: '' }),
+    updateTrayMenu: () => {},
     quotaView: (_sources, snapshots, usageRates) => {
       viewCalled = true;
       return { snapshots: { ...snapshots, deepseek: { balance: 32 } }, usageRates };

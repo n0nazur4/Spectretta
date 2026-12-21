@@ -160,6 +160,144 @@
       }
     }
   },
+  "gemini-argon-working.png": {
+    "srcBytes": 1890679,
+    "tiers": {
+      "128": {
+        "bytes": 11268,
+        "file": "gemini-argon-working@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 30002,
+        "file": "gemini-argon-working@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 75618,
+        "file": "gemini-argon-working@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
+  "gemini-argon.png": {
+    "srcBytes": 1619081,
+    "tiers": {
+      "128": {
+        "bytes": 10670,
+        "file": "gemini-argon@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 26744,
+        "file": "gemini-argon@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 64284,
+        "file": "gemini-argon@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
+  "gemini-carbon-working.png": {
+    "srcBytes": 1822256,
+    "tiers": {
+      "128": {
+        "bytes": 10460,
+        "file": "gemini-carbon-working@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 27804,
+        "file": "gemini-carbon-working@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 68070,
+        "file": "gemini-carbon-working@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
+  "gemini-carbon.png": {
+    "srcBytes": 1510619,
+    "tiers": {
+      "128": {
+        "bytes": 9392,
+        "file": "gemini-carbon@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 22324,
+        "file": "gemini-carbon@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 52354,
+        "file": "gemini-carbon@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
+  "gemini-hydrogen-working.png": {
+    "srcBytes": 2046534,
+    "tiers": {
+      "128": {
+        "bytes": 12052,
+        "file": "gemini-hydrogen-working@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 32444,
+        "file": "gemini-hydrogen-working@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 84240,
+        "file": "gemini-hydrogen-working@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
+  "gemini-hydrogen.png": {
+    "srcBytes": 1705050,
+    "tiers": {
+      "128": {
+        "bytes": 10592,
+        "file": "gemini-hydrogen@128.webp",
+        "h": 128,
+        "w": 128
+      },
+      "256": {
+        "bytes": 26842,
+        "file": "gemini-hydrogen@256.webp",
+        "h": 256,
+        "w": 256
+      },
+      "512": {
+        "bytes": 65722,
+        "file": "gemini-hydrogen@512.webp",
+        "h": 512,
+        "w": 512
+      }
+    }
+  },
   "gemini-working.png": {
     "srcBytes": 1673739,
     "tiers": {
@@ -184,22 +322,22 @@
     }
   },
   "gemini.png": {
-    "srcBytes": 1586671,
+    "srcBytes": 1617468,
     "tiers": {
       "128": {
-        "bytes": 10374,
+        "bytes": 10244,
         "file": "gemini@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 26086,
+        "bytes": 25522,
         "file": "gemini@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 63104,
+        "bytes": 60596,
         "file": "gemini@512.webp",
         "h": 512,
         "w": 512
@@ -230,22 +368,22 @@
     }
   },
   "grok.png": {
-    "srcBytes": 1596039,
+    "srcBytes": 1652191,
     "tiers": {
       "128": {
-        "bytes": 10486,
+        "bytes": 9584,
         "file": "grok@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 26706,
+        "bytes": 24230,
         "file": "grok@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 62662,
+        "bytes": 57730,
         "file": "grok@512.webp",
         "h": 512,
         "w": 512
@@ -253,22 +391,22 @@
     }
   },
   "hy-rest.png": {
-    "srcBytes": 1485563,
+    "srcBytes": 1789297,
     "tiers": {
       "128": {
-        "bytes": 8320,
+        "bytes": 9560,
         "file": "hy-rest@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 20362,
+        "bytes": 24310,
         "file": "hy-rest@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 45794,
+        "bytes": 58054,
         "file": "hy-rest@512.webp",
         "h": 512,
         "w": 512
@@ -276,22 +414,22 @@
     }
   },
   "hy.png": {
-    "srcBytes": 1813920,
+    "srcBytes": 1793105,
     "tiers": {
       "128": {
-        "bytes": 9274,
+        "bytes": 9340,
         "file": "hy@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 25530,
+        "bytes": 24280,
         "file": "hy@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 63712,
+        "bytes": 58246,
         "file": "hy@512.webp",
         "h": 512,
         "w": 512
@@ -322,22 +460,22 @@
     }
   },
   "kimi.png": {
-    "srcBytes": 1505518,
+    "srcBytes": 1632284,
     "tiers": {
       "128": {
-        "bytes": 9354,
+        "bytes": 9408,
         "file": "kimi@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 22840,
+        "bytes": 23102,
         "file": "kimi@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 54904,
+        "bytes": 55548,
         "file": "kimi@512.webp",
         "h": 512,
         "w": 512
@@ -345,22 +483,22 @@
     }
   },
   "llama.png": {
-    "srcBytes": 1706100,
+    "srcBytes": 1624707,
     "tiers": {
       "128": {
-        "bytes": 9394,
+        "bytes": 9902,
         "file": "llama@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 23786,
+        "bytes": 24740,
         "file": "llama@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 57936,
+        "bytes": 57956,
         "file": "llama@512.webp",
         "h": 512,
         "w": 512
@@ -368,22 +506,22 @@
     }
   },
   "mimo-rest.png": {
-    "srcBytes": 1574147,
+    "srcBytes": 2082433,
     "tiers": {
       "128": {
-        "bytes": 8800,
+        "bytes": 11632,
         "file": "mimo-rest@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 21344,
+        "bytes": 30590,
         "file": "mimo-rest@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 49642,
+        "bytes": 76608,
         "file": "mimo-rest@512.webp",
         "h": 512,
         "w": 512
@@ -391,22 +529,22 @@
     }
   },
   "mimo.png": {
-    "srcBytes": 1950305,
+    "srcBytes": 2135633,
     "tiers": {
       "128": {
-        "bytes": 12018,
+        "bytes": 11446,
         "file": "mimo@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 31804,
+        "bytes": 29948,
         "file": "mimo@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 81744,
+        "bytes": 77490,
         "file": "mimo@512.webp",
         "h": 512,
         "w": 512
@@ -414,22 +552,22 @@
     }
   },
   "minimax.png": {
-    "srcBytes": 1727207,
+    "srcBytes": 1623727,
     "tiers": {
       "128": {
-        "bytes": 10372,
+        "bytes": 10496,
         "file": "minimax@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 28820,
+        "bytes": 27578,
         "file": "minimax@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 74082,
+        "bytes": 67350,
         "file": "minimax@512.webp",
         "h": 512,
         "w": 512
@@ -437,22 +575,22 @@
     }
   },
   "mistral.png": {
-    "srcBytes": 1785013,
+    "srcBytes": 2030917,
     "tiers": {
       "128": {
-        "bytes": 11528,
+        "bytes": 11826,
         "file": "mistral@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 28340,
+        "bytes": 30830,
         "file": "mistral@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 71120,
+        "bytes": 79412,
         "file": "mistral@512.webp",
         "h": 512,
         "w": 512
@@ -552,22 +690,22 @@
     }
   },
   "seed.png": {
-    "srcBytes": 1218624,
+    "srcBytes": 1788674,
     "tiers": {
       "128": {
-        "bytes": 7090,
+        "bytes": 10496,
         "file": "seed@128.webp",
         "h": 128,
         "w": 128
       },
       "256": {
-        "bytes": 16084,
+        "bytes": 27658,
         "file": "seed@256.webp",
         "h": 256,
         "w": 256
       },
       "512": {
-        "bytes": 34560,
+        "bytes": 69048,
         "file": "seed@512.webp",
         "h": 512,
         "w": 512

@@ -300,7 +300,7 @@ test('radar puts the 21 legacy needsHuman items in confirm with landing badges',
   assert.equal(radar.counts.landed, 0);
 });
 
-test('radar keeps finished PM tickets without landing evidence separate from running work', () => {
+test('radar never shows a finished PM ticket as review or working', () => {
   const radar = buildRadar({
     projectRoot: 'D:/ai-pet',
     status: {
@@ -321,11 +321,11 @@ test('radar keeps finished PM tickets without landing evidence separate from run
   const lanes = radarLanes(radar);
   assert.ok(!lanes.review.items.some((item) => item.id === 'T-003'));
   assert.ok(!lanes.working.items.some((item) => item.id === 'T-003'));
-  assert.equal(lanes.landed.items.length, 0);
-  const done = lanes.closed.items.find((item) => item.id === 'T-003');
+  assert.ok(lanes.landed.items.some((item) => item.id === 'T-003'));
+  const done = lanes.landed.items.find((item) => item.id === 'T-003');
   assert.equal(done.source, 'pm');
   assert.equal(done.stageLabel, '完成');
-  assert.ok(lanes.working.items.some((item) => item.id === 'T-017'), 'working remains a declared workflow state');
+  assert.ok(lanes.working.items.some((item) => item.id === 'T-017'));
   assert.equal(radar.live.length, 0);
 });
 
@@ -439,8 +439,8 @@ test('radar shows Claude Code sessions as external work without inventing ticket
   assert.equal(item.tickets[0].status, 'assigned', '只透传真实工单状态');
   assert.equal(item.lane, undefined);
   assert.equal(item.status, undefined);
-  // 外部会话不能进入工单计数。
-  assert.deepEqual(radar.counts, { confirm: 0, review: 0, working: 0, queued: 0, landed: 0, closed: 0, blocked: 0 });
+  // 外部会话不能进入六泳道计数，否则会把「Claude 在某项目里打字」伪装成 PM 票。
+  assert.deepEqual(radar.counts, { confirm: 0, review: 0, working: 0, queued: 0, landed: 0, blocked: 0 });
   assert.ok(radar.lanes.every((lane) => lane.items.length === 0));
   const cockpit = buildCockpit(radar, { now: RADAR_NOW });
   assert.equal(cockpit.external.length, 1);
@@ -479,7 +479,7 @@ test('radar reads git cherry output as landed content only with zero pending pat
   assert.equal(cherryVerdict(''), false);
 });
 
-test('radar keeps closed tickets out of landed, confirm and blocked lanes', () => {
+test('radar lands archived tickets even when they need a human look or carry a blocked reason', () => {
   const radar = buildRadar({
     projectRoot: 'D:/ai-pet',
     legacyBoard: {
@@ -493,8 +493,7 @@ test('radar keeps closed tickets out of landed, confirm and blocked lanes', () =
     now: RADAR_NOW,
   });
   const lanes = radarLanes(radar);
-  assert.deepEqual(lanes.closed.items.map((item) => item.id), ['T-022', 'T-023']);
-  assert.equal(radar.counts.landed, 0);
+  assert.deepEqual(lanes.landed.items.map((item) => item.id), ['T-022', 'T-023']);
   assert.equal(radar.counts.confirm, 0);
   assert.equal(radar.counts.blocked, 0);
   // 归档票的历史 blockedReason 不再进「需要留意」。
@@ -646,8 +645,7 @@ test('radar scopes persisted acknowledgements to the project and task revision',
     projectRoot, legacyBoard, userDataDir: dir, gitFacts: { main: 'deadbea', branches: {}, merged: [] },
   }));
   assert.equal(lanes.confirm.items.length, 0);
-  assert.ok(lanes.review.items.find((item) => item.id === 'T-050').badges.includes('你已确认'));
-  assert.equal(lanes.landed.items.length, 0);
+  assert.ok(lanes.landed.items.some((item) => item.id === 'T-050'));
   const issue = lanes.blocked.items.find((item) => item.id === 'T-051');
   assert.equal(issue.ack.note, '气泡挡住按钮');
   assert.ok(issue.badges.includes('你说有问题'));
@@ -656,7 +654,7 @@ test('radar scopes persisted acknowledgements to the project and task revision',
     'const { buildRadar } = require(process.argv[1]); console.log(JSON.stringify(buildRadar(JSON.parse(process.argv[2])).counts));',
     require.resolve('../src/main/team-radar'), JSON.stringify({ projectRoot: alias, legacyBoard, userDataDir: dir }),
   ], { encoding: 'utf8', windowsHide: true });
-  assert.deepEqual(JSON.parse(restarted), { confirm: 0, review: 1, working: 0, queued: 0, landed: 0, closed: 0, blocked: 1 });
+  assert.deepEqual(JSON.parse(restarted), { confirm: 0, review: 0, working: 0, queued: 0, landed: 1, blocked: 1 });
 
   const changed = buildRadar({ projectRoot, legacyBoard: visualReviewBoard('abc1235'), userDataDir: dir });
   assert.equal(changed.counts.confirm, 2);
@@ -674,15 +672,14 @@ test('legacy acknowledgement with explicit matching project and task revision st
     acks: { 'T-050': { projectRoot: dir, decision: 'ok', head }, 'T-051': { projectRoot: dir, decision: 'ok' } },
   }));
   const radar = buildRadar({ projectRoot: dir, legacyBoard: visualReviewBoard(head), userDataDir: dir });
-  assert.equal(radar.counts.landed, 0);
-  assert.equal(radar.counts.review, 1);
+  assert.equal(radar.counts.landed, 1);
   assert.equal(radar.counts.confirm, 1);
 });
 
-test('tray distinguishes confirmation and blocked counts', () => {
+test('tray only flags pending personal confirmations', () => {
   assert.equal(trayPulse({ counts: { confirm: 0, blocked: 0 } }).tooltip, 'Spectretta');
-  assert.equal(trayPulse({ counts: { confirm: 0, blocked: 2 } }).tooltip, 'Spectretta · 2 项卡住');
-  assert.equal(trayPulse({ counts: { confirm: 2, blocked: 3 } }).label, '2 项等你确认 · 3 项卡住');
+  assert.equal(trayPulse({ counts: { confirm: 0, blocked: 2 } }).tooltip, 'Spectretta');
+  assert.equal(trayPulse({ counts: { confirm: 2, blocked: 3 } }).label, '2 项等你确认');
 });
 
 test('radar ranks a blocked ticket above confirm', () => {
@@ -1819,4 +1816,34 @@ test('看板按在执行的运行计数，缺少额度数据时不会生成百�
   assert.equal(board.hosts[0].state, 'exhausted');
   assert.equal(board.hosts[1].percent, null);
   assert.equal(board.hosts[2].percent, null);
+});
+
+test('only unresolved human reviews reach personal counts, popups and deferred delivery', async (t) => {
+  const rail = require('../src/main/charrail');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-confirm-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const shared = { id: 'T-1', needsHuman: true, head: 'abc123', assignment: { host: 'codex' } };
+  const input = {
+    projectRoot: root, userDataDir: root,
+    tickets: [{ ...shared, status: 'ready' }, { id: 'T-4', status: 'blocked' }, { id: 'T-5', status: 'ready' }],
+    legacyBoard: { tasks: {
+      'T-1': { status: '已集成', evidence: [shared], host: 'codex' },
+      'T-2': { status: '已完成', needsHuman: true },
+      'T-3': { status: '待验收', needsHuman: true, acceptedAt: '2026-12-14' },
+    } },
+  };
+  const radar = buildRadar(input);
+  assert.equal(trayPulse(radar).total, 2);
+  assert.equal(radar.counts.blocked, 1);
+  assert.equal(radar.counts.review, 2);
+  const events = rail.collectEvents({ prev: buildRadar({ projectRoot: root }), next: radar });
+  const target = events.find(e => e.type === 'submitted' && e.source === 'pm' && e.id === shared.id);
+  const { active } = rail.planBubbles({ events: [target], project: root });
+  assert.equal(rail.currentBubbles(active, radar, root).length, 1);
+  await writeAck(root, { projectRoot: root, source: 'pm', id: shared.id, head: shared.head, decision: 'ok' });
+  const after = buildRadar(input);
+  assert.equal(rail.currentBubbles(active, after, root).length, 0);
+  const returned = rail.collectEvents({ prev: radar, next: after });
+  assert.equal(rail.planBubbles({ events: returned, project: root }).active.length, 0, '已确认后转管理验收不再提醒');
+  assert.deepEqual(radarLanes(after).confirm.items.map(row => row.source), ['legacy']);
 });

@@ -24,6 +24,7 @@
   <a href="#notifications" data-tab="notifications" role="tab" aria-selected="false">消息中心 <span id="unread" class="pill hidden"></span></a>
   <div class="nav-label">扩展</div>
   <a href="#components" data-tab="components" role="tab" aria-selected="false">扩展组件</a>
+  <a href="#skills" data-tab="skills" role="tab" aria-selected="false">技能管理</a>
   <a href="#takeover" data-tab="takeover" data-capability="handoff" class="hidden" role="tab" aria-selected="false">接手与转接</a>
   <a href="#about" data-tab="about" role="tab" aria-selected="false">关于</a>
   </div>
@@ -43,7 +44,7 @@
     <details class="card" id="install-location"><summary>安装位置</summary>
       <p class="hint">工具装在了非常规位置时在这里指定。留空就自动查找。</p>
       <div id="activity-fields"></div>
-      <div class="toolbar"><button id="act-test">立即检测</button><span class="hint" style="margin:0">用已保存的规则检测；改了规则要先保存。</span></div>
+      <div class="toolbar"><button id="act-test">立即检测</button><span class="hint inline-hint">用已保存的规则检测；改了规则要先保存。</span></div>
       <pre id="act-result"></pre>
     </details>
     <details class="card" id="launch-way"><summary>启动方式</summary>
@@ -56,15 +57,15 @@
   <section id="tab-import" class="tab hidden">
     <div class="page-heading"><h1>快速设置</h1><span class="hint" id="guide-version"></span></div>
     <p>桌宠已就绪。点角色查看额度，悬停右上角的「⋯」打开快捷面板。</p>
-    <section class="card dot-guide" aria-labelledby="dot-title">
-      <div class="dot-heading"><h2 id="dot-title">用 Dot 接收任务</h2><span class="hint" id="dot-version"></span></div>
+    <section class="card dot-guide" aria-labelledby="dot-title" id="dot-guide">
+      <div class="dot-heading"><h2 id="dot-title" tabindex="-1">用 Dot 接收任务</h2><span class="hint" id="dot-version"></span></div>
       <div role="status" aria-live="polite">
         <strong id="dot-status">正在检测 Dot…</strong>
         <p class="hint" id="dot-message"></p>
       </div>
       <p class="hint" id="dot-consent" hidden>启用后会为当前用户安装 Codex 的 Dot 技能，并将本机 Schlenk 登记为受信任的任务来源。配对需另行确认。</p>
       <p id="dot-pair" hidden>在 Codex 中发送 <code>$dot 帮我配对并连接本机接单端</code>，确认后回到这里刷新状态。</p>
-      <div class="toolbar">
+      <div class="settings-actions">
         <button type="button" id="dot-enable" aria-describedby="dot-consent" hidden>启用 Dot</button>
         <button type="button" id="dot-refresh">刷新状态</button>
         <button type="button" id="dot-copy" hidden>复制增强版 PowerShell 命令</button>
@@ -100,9 +101,12 @@
       <label class="wide">自定义 Schlenk 路径<input id="pm-cli-path" type="text" placeholder="留空自动检测"></label>
       <p class="hint">自定义安装可选择 <code>bin/schlenk.mjs</code>。</p>
       <p class="hint">接入项目看板，显示任务进度和 Agent 架构图。</p>
-      <p><a href="#import">设置 Dot 接单与配对</a></p>
-      <button type="button" id="open-agent-map" data-capability="pm" class="hidden">打开 Agent 架构图</button>
-      <div class="toolbar"><button type="button" id="component-packs">下载扩展包</button><button type="button" id="component-pm">获取 Schlenk</button></div>
+      <div class="settings-actions component-actions">
+        <a href="#import?section=dot">设置 Dot 接单与配对</a>
+        <button type="button" id="open-agent-map" data-capability="pm" class="hidden">打开 Agent 架构图</button>
+        <button type="button" id="component-packs">下载扩展包</button>
+        <button type="button" id="component-pm">获取 Schlenk</button>
+      </div>
     </div>
     <div class="card hidden" data-capability="modelApi">
       <h3>台词生成</h3>
@@ -110,16 +114,28 @@
       <label><input type="checkbox" data-q="enabled"> 自动生成</label>
       <label>API Key <input type="password" data-q="apiKey" autocomplete="off"></label>
       <label>接口地址 <input type="text" data-q="baseUrl"></label>
-      <label>模型 <input type="text" data-q="model" style="width:160px"></label>
-      <label>生成节奏：每 <input type="number" min="1" data-q="intervalHours" style="width:60px"> 小时一次，每个角色 <input type="number" min="5" max="60" data-q="perCharacter" style="width:60px"> 句，最多保留 <input type="number" min="20" max="500" data-q="keep" style="width:60px"> 句</label>
+      <label>模型 <input type="text" data-q="model"></label>
+      <label>生成节奏：每 <input type="number" min="1" data-q="intervalHours"> 小时一次，每个角色 <input type="number" min="5" max="60" data-q="perCharacter"> 句，最多保留 <input type="number" min="20" max="500" data-q="keep"> 句</label>
       <label><input type="checkbox" data-q="reuseQuotaKey"> 用 DeepSeek 额度的 Key 来请求</label>
-      <div style="display:flex;gap:8px;align-items:center"><button id="quips-gen">现在生成</button><span id="quips-msg" class="hint" style="margin:0"></span></div>
+      <div class="quips-actions"><button id="quips-gen">现在生成</button><span id="quips-msg" class="hint inline-hint"></span></div>
     </div>
+  </section>
+  <section id="tab-skills" class="tab hidden">
+    <div class="page-heading skill-heading">
+      <h1>技能管理</h1>
+      <div class="settings-actions">
+        <button type="button" id="skills-refresh">刷新状态</button>
+        <button type="button" id="skills-paths" aria-pressed="false">显示路径</button>
+        <button type="button" id="skills-all" hidden disabled>部署接手与转接技能</button>
+      </div>
+    </div>
+    <p id="skill-msg" class="hint" role="status"></p>
+    <div id="skill-tools" aria-busy="false"></div>
   </section>
   <section id="tab-takeover" class="tab hidden">
     <h1>接手与转接</h1>
     <div class="card"><h3>可转接的来源</h3><div id="takeover-capabilities" role="status">正在检测…</div></div>
-    <details class="card"><summary>部署接手技能</summary><div id="skill-tools"><p class="hint">正在读取本机工具…</p></div><div class="toolbar"><button id="skills-all">全部部署到已检测到的工具</button><span id="skill-msg" class="hint"></span></div></details>
+    <div class="settings-actions"><a href="#skills">管理接手与转接技能</a></div>
     <details class="advanced"><summary>高级</summary>
       <div class="card"><h3>检查接手来源</h3><label class="reference-field">来源会话<input id="takeover-ref" type="text" placeholder="粘贴 zcode:、cursor: 引用或会话文件路径"></label><button id="takeover-check">只读检查</button><pre id="takeover-result" role="status">尚未检查。这里只显示会话信息，不显示聊天内容。</pre></div>
     </details>
@@ -143,7 +159,7 @@
       <label><input type="checkbox" data-n="toast"> Windows 系统通知</label>
       <label><input type="checkbox" data-n="bubble"> 桌宠气泡</label>
       <label><input type="checkbox" data-n="sound"> 通知带声音</label>
-      <label>免打扰时段 <input type="text" data-n="quietHours" placeholder="23:00-08:00" style="width:120px"></label>
+      <label>免打扰时段 <input type="text" data-n="quietHours" placeholder="23:00-08:00"></label>
     </div>
     <div class="card">
       <h3>提醒哪些</h3>
@@ -157,6 +173,8 @@
       <label title="模型 / 工具更新及额度预告"><input type="checkbox" data-n="toolNews"> 工具更新与额度预告</label>
       <div id="news-presets" class="hidden" style="margin-left:1.6em" aria-label="工具更新预设源"></div>
       <label>赠送额度隔多久再提醒 <input type="number" data-n="giftRemindMin" min="0" max="1440" step="5" style="width:64px"> 分钟（0 = 只提醒一次）</label>
+      <label title="读 CC Switch 的请求日志（只读）"><input type="checkbox" data-n="callQuality"> 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡</label>
+      <p id="call-quality-status" class="hint" aria-live="polite">数据来源：CC Switch（打开上面的开关后显示）</p>
     </div>
     <div class="card">
       <h3>消息来源</h3>
@@ -278,7 +296,7 @@
       <div class="toolbar">
         <button type="button" id="update-check">检查更新</button>
         <button type="button" id="update-download" class="hidden">下载更新</button>
-        <button type="button" id="update-install" class="hidden">重启并安装</button>
+        <button type="button" id="update-install" class="hidden">重试安装</button>
         <button type="button" id="update-manual">打开发布页（手动安装包）</button>
       </div>
     </div>
@@ -297,10 +315,12 @@
   </section>
 </main>
 <script src="tooltip.js"></script>
+<script src="../shared/format.js"></script>
 <script src="../shared/usage.js"></script>
 <script src="../shared/launch.js"></script>
 <script src="onboarding.js"></script>
 <script src="../shared/portrait-tier.js"></script>
+<script src="skill-manager.js"></script>
 <script src="settings.js"></script>
 </body>
 </html>

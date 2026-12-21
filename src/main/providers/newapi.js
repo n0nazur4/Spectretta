@@ -1,15 +1,11 @@
 'use strict';
 // new-api / one-api 类中转站：支持 API Key（billing 接口）或 系统访问令牌 + 用户ID（/api/user/self）
 const { requestRetry, request } = require('../http');
-const { base, num, fmtMoney } = require('./util');
+const { base, num, fmtMoney, normBase: normalizeBase } = require('./util');
 
 const QUOTA_PER_UNIT = 500000; // new-api 默认 500000 quota = $1
 
-function normBase(u) {
-  let b = String(u || '').trim().replace(/\/+$/, '');
-  b = b.replace(/\/v1$/, '');
-  return b;
-}
+function normBase(u) { return normalizeBase(u, { suffixes: [/\/v1$/] }); }
 function ymd(d) { return d.toISOString().slice(0, 10); }
 
 function stripHtml(s) { return String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim(); }

@@ -19,19 +19,13 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { characterForModel, prettyModel } = require('./cursor-model');
+const { oneLine, asObject, withReadonlyDb, harnessBase, observedFields } = require('./host-common');
 
 const CACHE_MS = 30 * 1000;
 const SESSION_LIMIT = 8;
 const DEFAULT_DB = path.join(process.env.USERPROFILE || os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite');
 
 const latestCache = new Map();
-
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const chars = Array.from(text);
-  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
-}
 
 /**
  * providerId → 第一方厂商。只认能确认的 providerId：中转站（superahhilai、new-provider、UUID…）
@@ -116,28 +110,23 @@ function mapModel(modelId, providerId) {
   };
 }
 
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
-
 /** ZCode 的模型记录能确认角色，无法证明该轮与 PM 预算使用同一账户。 */
 function applyHosts(hosts, mapping) {
   const list = (Array.isArray(hosts) ? hosts : []).filter((host) => asObject(host));
   const map = asObject(mapping);
   if (!map || !map.modelId) return list;
   return list.map((host) => host.host !== 'zcode' ? host : {
-    ...host,
+    ...harnessBase(host),
+    ...observedFields({
+      model: map.modelId,
+      // 悬停卡里的「模型」只放模型名，不能把「ZCode · …」这种 Harness 前缀混进去。
+      label: prettyModel(map.modelId).replace(/^Deepseek\b/, 'DeepSeek'),
+      source: map.source || 'zcode-db',
+      character: map.character || '',
+      at: map.at || '',
+    }),
     // label 保留旧的「Harness · 模型」复合值给现有消费者；harnessLabel 单独保存 Harness 身份。
     label: map.label,
-    harness: host.host,
-    harnessLabel: host.harnessLabel || host.label || host.host,
-    harnessModel: host.harnessModel || host.model || '',
-    observedModel: map.modelId,
-    // 悬停卡里的「模型」只放模型名，不能把「ZCode · …」这种 Harness 前缀混进去。
-    observedModelLabel: prettyModel(map.modelId).replace(/^Deepseek\b/, 'DeepSeek'),
-    observedModelSource: map.source || 'zcode-db',
-    observedAt: map.at || '',
-    observedCharacter: map.character || '',
     character: map.character || '',
     provider: '',
     model: map.modelId,
@@ -329,15 +318,12 @@ function ownerAlive(pid) {
 }
 
 /** 同步只读探测。对未记录开始/结束事件的宿主不猜测，对关闭的会话不缓存阳性结果。 */
-function runningHosts({ home = os.homedir(), zcodeDir, projectRoot, now = Date.now() } = {}) {
-  const mod = sqlite();
+function runningSessions({ home = os.homedir(), zcodeDir, projectRoot, now = Date.now() } = {}, stopAfterFirst = false) {
   const dbPath = path.join(zcodeDir || path.join(home, '.zcode'), 'cli', 'db', 'db.sqlite');
-  if (!mod || !fs.existsSync(dbPath)) return [];
   const root = projectRoot ? path.resolve(projectRoot) : '';
-  let db;
-  try {
-    db = new mod.DatabaseSync(dbPath, { readOnly: true });
-    db.exec('pragma busy_timeout=25; begin');
+  const running = [];
+  // 数据库忙、schema 不支持或记录不完整时，值守不补头像（已收集到的保持原样）。
+  withReadonlyDb(dbPath, (db) => {
     // 先取有界 presence，再按 session 主键取目录。排最近会话只排序这些小行，永不排序 message/part 的 JSON。
     const candidates = db.prepare(`
       with owners as materialized (
@@ -361,6 +347,8 @@ function runningHosts({ home = os.homedir(), zcodeDir, projectRoot, now = Date.n
     // 避免在轮询中扫描整张 message/part；仅解析有界大小的一条 JSON。
     const message = db.prepare(`
       select id, case when octet_length(data) <= 262144 and json_valid(data) then
+        json_extract(data,'$.modelId') end as modelId,
+        case when octet_length(data) <= 262144 and json_valid(data) then
         json_extract(data,'$.role') = 'assistant' and json_type(data,'$.time.created') = 'integer'
         and json_extract(data,'$.time.created') between 1 and ?
         and json_extract(data,'$.time.completed') is null and json_extract(data,'$.finish') is null
@@ -379,14 +367,21 @@ function runningHosts({ home = os.homedir(), zcodeDir, projectRoot, now = Date.n
         json_extract(d,'$.time.end') as end from latest`);
     for (const [id, pids] of sessions) {
       const latest = message.get(now, id);
-      if (latest?.open && currentPart(latestPart.get(latest.id), now) && pids.some(ownerAlive)) return ['zcode'];
+      if (!latest?.open || !currentPart(latestPart.get(latest.id), now) || !pids.some(ownerAlive)) continue;
+      running.push(latest);
+      if (stopAfterFirst) break;
     }
-  } catch (_) {
-    // 数据库忙、schema 不支持或记录不完整时，值守不补头像。
-  } finally {
-    if (db) { try { db.close(); } catch (_) { /* 只读连接 */ } }
-  }
-  return [];
+    return true;
+  }, { begin: true, fallback: false });
+  return running;
 }
 
-module.exports = { DEFAULT_DB, CACHE_MS, SESSION_LIMIT, MODEL_QUERY, LATEST_QUERY, mapModel, applyHosts, read, latest, runningHosts, clearCache };
+function runningHosts(options) {
+  return runningSessions(options, true).length ? ['zcode'] : [];
+}
+
+function runningModels(options) {
+  return runningSessions(options).map(({ modelId }) => modelId);
+}
+
+module.exports = { DEFAULT_DB, CACHE_MS, SESSION_LIMIT, MODEL_QUERY, LATEST_QUERY, mapModel, applyHosts, read, latest, runningHosts, runningModels, clearCache };

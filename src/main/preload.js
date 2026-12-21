@@ -2,13 +2,46 @@
 const { clipboard, contextBridge, ipcRenderer } = require('electron');
 const path = require('path');
 const { pathToFileURL } = require('node:url');
+// 通道白名单：只放行 src/renderer 下实际使用到的通道（scripts/test-renderer-boundary.js 会逐条核对）。
+const PET_SEND_CHANNELS = new Set([
+  'appearance:set', 'charrail:leave', 'charrail:summon', 'context-menu',
+  'drag:end', 'drag:move', 'drag:start', 'gift:claim', 'handoff:action', 'launch',
+  'menu:prepare', 'mouse:ignore', 'notification:read', 'notifications:clear', 'notifications:read',
+  'open-agent-map', 'open-external', 'open-settings', 'panel:close', 'panel:project', 'panel:ready',
+  'panel:size', 'panel:toggle', 'pet:box', 'pet:bubble', 'pet:frame-pending', 'pet:frame-ready',
+  'pet:ready', 'pet:recover', 'quit', 'refresh', 'settings:close-confirm', 'transfer:close',
+  'transfer:open', 'transfer:size',
+]);
+const PET_INVOKE_CHANNELS = new Set([
+  'activity:now', 'agents:presets', 'config:get', 'config:set', 'dot:enable', 'dot:status',
+  'environment:scan', 'import:run',
+  'import:summary', 'launch:defaults', 'launch:find', 'launch:test', 'meta', 'module-tree:open',
+  'module-tree:read', 'news:check', 'news:presets', 'notifications:list', 'pick-directory', 'pick-file',
+  'pm:open-acceptance', 'power:state', 'project:lock', 'project:workspace', 'provider:test',
+  'providers:auto-restore', 'providers:toggle', 'quips:generate', 'quips:state', 'skills:list',
+  'skills:set', 'state:get', 'takeover:inspect', 'transfer:data', 'transfer:source', 'transfer:start',
+  'transfer:workspace', 'wsl:distros',
+]);
+const PET_EVENTS = new Set([
+  'char-preview', 'charrail-overlay', 'cmd', 'config:changed', 'data', 'goto', 'handoff',
+  'mouse:sample', 'notification', 'notify', 'pet:probe-frame', 'project:open', 'quips:progress',
+  'settings:close-request', 'snap',
+]);
+function assertPetChannel(allowed, kind, channel) {
+  if (typeof channel !== 'string' || !allowed.has(channel)) throw new Error(`pet.${kind} 未放行的通道: ${String(channel)}`);
+}
 contextBridge.exposeInMainWorld('pet', {
   assetsDir: path.resolve(__dirname, '..', '..', 'assets').replace(/\\/g, '/'),
-  send: (ch, payload) => ipcRenderer.send(ch, payload),
-  invoke: (ch, payload) => ipcRenderer.invoke(ch, payload),
-  dotStatus: () => ipcRenderer.invoke('dot:status'),
-  dotEnable: () => ipcRenderer.invoke('dot:enable'),
-  on: (ch, fn) => { const h = (e, p) => fn(p); ipcRenderer.on(ch, h); return () => ipcRenderer.removeListener(ch, h); },
+  send: (ch, payload) => { assertPetChannel(PET_SEND_CHANNELS, 'send', ch); ipcRenderer.send(ch, payload); },
+  invoke: (ch, payload) => { assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', ch); return ipcRenderer.invoke(ch, payload); },
+  dotStatus: () => { assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', 'dot:status'); return ipcRenderer.invoke('dot:status'); },
+  dotEnable: () => { assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', 'dot:enable'); return ipcRenderer.invoke('dot:enable'); },
+  on: (ch, fn) => {
+    assertPetChannel(PET_EVENTS, 'on', ch);
+    const h = (e, p) => fn(p);
+    ipcRenderer.on(ch, h);
+    return () => ipcRenderer.removeListener(ch, h);
+  },
 });
 
 // 面板与 Agent 架构窗口共用同一套只读项目状态读取器；其他窗口不暴露。
@@ -62,6 +95,10 @@ if (isAppPage('settings.html')) {
     check: () => ipcRenderer.invoke('update:check'),
     download: () => ipcRenderer.invoke('update:download'),
     install: () => ipcRenderer.invoke('update:install'),
+    reportDirty: (dirty) => {
+      if (typeof dirty !== 'boolean') throw new Error('脏态必须是布尔值');
+      ipcRenderer.send('update:dirty', dirty);
+    },
     onState: (fn) => {
       const handler = (_event, payload) => { if (typeof fn === 'function') fn(payload); };
       ipcRenderer.on('update:state', handler);

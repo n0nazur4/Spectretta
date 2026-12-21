@@ -2,6 +2,7 @@
 // 检测“当前在用哪个 agent”：看各家本地会话目录最近写入时间
 const fs = require('fs');
 const path = require('path');
+const { qoderHumanUser } = require('./host-common');
 
 function statMtime(p) { try { return fs.statSync(p).mtimeMs; } catch (_) { return 0; } }
 
@@ -85,14 +86,6 @@ function antigravityActivity(dbPath) {
 // 大文件只读尾部（最近的用户消息必然在写入端）；mtime 早于判定窗口的文件直接跳过。
 const QODER_TAIL = 512 * 1024;
 const QODER_FULL_MAX = 2 * 1024 * 1024;
-function qoderHumanUser(o) {
-  if (!o || o.type !== 'user' || o.isSidechain || Object.prototype.hasOwnProperty.call(o, 'toolUseResult')) return false;
-  const c = o.message && o.message.content;
-  if (c === undefined || c === null) return true;
-  if (typeof c === 'string') return !!c.trim();
-  if (!Array.isArray(c) || !c.length) return true;
-  return c.some((x) => x && /^(text|input_text)$/.test(String(x.type || '')) && String(x.text || '').trim());
-}
 function qoderNewestUser(file) {
   let fd;
   try {
@@ -328,16 +321,19 @@ function isBrowserWindow(win) {
 }
 function selectCharacter({ appearance, foreground = {}, recent = {}, activity = {}, now = Date.now(), charOf = (k) => k }) {
   if (appearance.character && appearance.character !== 'auto') return { character: appearance.character, why: '手动指定' };
-  if (foreground.character && now - foreground.at < 3000) return { character: foreground.character, why: `前台是 ${foreground.label || foreground.character}` };
+  const focused = (source, why) => ({
+    character: source.character, why, ...(source.portraitSkin && { portraitSkin: source.portraitSkin }),
+  });
+  if (foreground.character && now - foreground.at < 3000) return focused(foreground, `前台是 ${foreground.label || foreground.character}`);
   // 前台是浏览器但页面名对不上任何工具：不要让 ~/.codex 的后台写入把角色抢走。
   if (foreground.browsing && !foreground.character) {
-    if (recent.character && now - recent.at < 2 * 60000) return { character: recent.character, why: '这个网页还没认出，先沿用刚才的角色' };
+    if (recent.character && now - recent.at < 2 * 60000) return focused(recent, '这个网页还没认出，先沿用刚才的角色');
     return { character: appearance.favorite || 'deepseek', why: '网页认不出，不跟后台日志' };
   }
-  if (recent.character && now - recent.at < 10000) return { character: recent.character, why: `最近${recent.reason === 'launch' ? '打开' : '用过'} ${recent.label || recent.character}` };
+  if (recent.character && now - recent.at < 10000) return focused(recent, `最近${recent.reason === 'launch' ? '打开' : '用过'} ${recent.label || recent.character}`);
   const recentWrites = Object.entries(activity.details || {}).filter(([, t]) => now - t >= 0 && now - t < 90000).sort((a, b) => b[1] - a[1]);
   for (const [key] of recentWrites) { const character = charOf(key); if (character) return { character, why: `${key} 最近有更新` }; }
-  if (recent.character && now - recent.at < 10 * 60000) return { character: recent.character, why: `最近用过 ${recent.character}` };
+  if (recent.character && now - recent.at < 10 * 60000) return focused(recent, `最近用过 ${recent.character}`);
   if (activity.active) { const character = charOf(activity.active); if (character) return { character, why: `最近活跃 ${activity.active}` }; }
   return { character: appearance.favorite || 'deepseek', why: '空闲，回落角色' };
 }

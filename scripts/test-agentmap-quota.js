@@ -29,6 +29,12 @@ const repoRoot = path.join(__dirname, '..');
 const statusSource = fs.readFileSync(path.join(repoRoot, 'src', 'main', 'project-status.js'), 'utf8');
 const agentJs = fs.readFileSync(path.join(repoRoot, 'src', 'renderer', 'agentmap.js'), 'utf8');
 const agentHtml = fs.readFileSync(path.join(repoRoot, 'src', 'renderer', 'agentmap.html'), 'utf8');
+const FORMAT_JS = fs.readFileSync(path.join(repoRoot, 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 // 一个最小的 legacy 控制面：只有 .team/local/board.json，走 readLegacyProject 分支。
 function fixture(t, files) {
@@ -191,25 +197,25 @@ test('reception exposes needsHuman, human acceptance, evidence, integration, blo
 });
 
 test('reception puts tasks that need a human first and the rest in task-id order', () => {
-  assert.ok(HUMAN_STATUSES.has('待验收') && HUMAN_STATUSES.has('阻塞') && HUMAN_STATUSES.has('待仲裁'));
+  assert.ok(HUMAN_STATUSES.has('待验收') && !HUMAN_STATUSES.has('阻塞') && !HUMAN_STATUSES.has('待仲裁'));
   const rows = buildReception({ tasks: {
     'T-10': { title: '做完了', status: '已完成' },
-    'T-2': { title: '待验收', status: '待验收' },
+    'T-2': { title: '待验收', status: '待验收', needsHuman: true },
     'T-30': { title: '也做完了', status: '已完成' },
     'T-3': { title: '待仲裁', status: '待仲裁' },
     'T-1': { title: '不用人管', status: '进行中' },
     'T-4': { title: '卡住', status: '阻塞' },
   } });
-  assert.deepEqual(rows.map((row) => row.id), ['T-2', 'T-3', 'T-4', 'T-1', 'T-10', 'T-30']);
-  assert.ok(rows.slice(0, 3).every((row) => row.attention));
-  assert.ok(rows.slice(3).every((row) => !row.attention));
+  assert.deepEqual(rows.map((row) => row.id), ['T-2', 'T-1', 'T-3', 'T-4', 'T-10', 'T-30']);
+  assert.ok(rows[0].attention);
+  assert.ok(rows.slice(1).every((row) => !row.attention));
   // sortReception 是纯函数，不改入参顺序。
   const input = [{ id: 'T-9', attention: false }, { id: 'T-8', attention: true }];
   assert.deepEqual(sortReception(input).map((row) => row.id), ['T-8', 'T-9']);
   assert.deepEqual(input.map((row) => row.id), ['T-9', 'T-8']);
   // 关闭的任务即使 needsHuman 没被确认，也不再算「需要人处理」。
   const closed = buildReception({ tasks: { 'T-5': { title: '关了', status: '关闭', needsHuman: true } } });
-  assert.equal(closed[0].waiting, true, '数据仍然如实反映没被人工确认');
+  assert.equal(closed[0].waiting, false, '关闭任务不再等待人工');
   assert.equal(closed[0].attention, false, '但关闭的任务不再排到最前');
 });
 
@@ -390,6 +396,7 @@ test('agent map page renders both new sections without polling', async () => {
         projectPanel: { read: async () => holder.view },
       },
     });
+    preloadFormat(ctx);
     vm.runInContext(agentJs, ctx);
     holder.view = view;
     query('#map-root').value = 'D:/fixture';

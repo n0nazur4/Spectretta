@@ -28,6 +28,12 @@ const {
 const repoRoot = path.join(__dirname, '..');
 const panelJs = fs.readFileSync(path.join(repoRoot, 'src', 'renderer', 'panel.js'), 'utf8');
 const agentJs = fs.readFileSync(path.join(repoRoot, 'src', 'renderer', 'agentmap.js'), 'utf8');
+const FORMAT_JS = fs.readFileSync(path.join(repoRoot, 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 const commit = (hash, parents, extra) => ({
   hash, parents, subject: 'subject ' + hash, date: '2026-12-04T10:00:00+08:00',
@@ -392,6 +398,7 @@ test('panel big-map button exists, is labelled and sends open-agent-map', async 
       },
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(panelJs, ctx);
   const view = query('#project-view');
   view.open = true;
@@ -490,6 +497,7 @@ async function runAgentMap(view, options = {}) {
       projectPanel: { read: options.read || (async () => view) },
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(agentJs, ctx);
   const walk = (node, out = []) => { out.push(node); for (const child of node.children || []) walk(child, out); return out; };
   return { nodes, walk, counts, ensure: query };
@@ -785,6 +793,7 @@ async function runAgentMapConnected(view) {
       projectPanel: { read: async () => view },
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(agentJs, ctx);
   const walk = (node, out = []) => { out.push(node); for (const child of node.children || []) walk(child, out); return out; };
   return { nodes, walk, counts };

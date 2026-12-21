@@ -1,4 +1,5 @@
 'use strict';
+const { REVIEW: HUMAN_STATUSES, ENDED: CLOSED_STATUSES, legacyAttention, needsPerson, personalQueueItem } = require('./ticket-attention');
 const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -407,7 +408,7 @@ async function readLegacyProject(location) {
       summary: task.blockedReason || '',
       lease: task.claim ? { expiresAt: task.claim.expiresAt, active: Number(task.claim.expiresAt) > Date.now() } : null,
     })),
-    attention: tasks.filter((task) => ['阻塞', '等人', '待仲裁'].includes(task.status))
+    attention: tasks.filter(legacyAttention)
       .map((task) => ({ id: task.id, kind: 'legacy-attention', summary: task.blockedReason || task.title })),
     engagements: [],
   };
@@ -760,13 +761,6 @@ async function prepareControl(root, location) {
 const EXTRAS_CACHE_MS = 60 * 1000;
 const EXTRAS_FILE_CAP = 2 * 1024 * 1024;
 const QUOTA_EXHAUSTED_PERCENT = 99;
-// 需要人处理的状态：待验收 / 阻塞 / 待仲裁（+ 等人），排序时排在最前。
-const HUMAN_STATUSES = new Set([
-  '待验收', '阻塞', '待仲裁', '等人', 'ready', 'blocked', 'waiting', 'arbitrating',
-]);
-// 已收尾且不再等人：关闭类的任务即使 needsHuman 也不再算「需要人处理」。
-const CLOSED_STATUSES = new Set(['关闭', '已关闭', 'ended', 'cancelled', '已取消']);
-
 const controlExtrasCache = new Map();
 let extrasReadFile = (file) => fs.readFile(file, 'utf8');
 let extrasClock = () => Date.now();
@@ -939,7 +933,7 @@ function receptionIntegration(task) {
 }
 
 // 任务接收情况：任务号 / 标题 / 状态 / 是否要人验收 / 是否已人工确认 / 证据 / 集成 / 阻塞 / 仲裁。
-// 排序：需要人处理的（待验收 / 阻塞 / 待仲裁 / 仍在等人确认）排前面，其余按任务号。
+// 只把明确要求本人处理的未结事项排在前面。
 function buildReception(boardRaw) {
   const source = boardRaw?.tasks;
   const entries = Array.isArray(source)
@@ -962,8 +956,8 @@ function buildReception(boardRaw) {
       accepted,
       acceptedAt,
       acceptedBy: textOrEmpty(task.acceptedBy),
-      waiting: needsHuman && !accepted,
-      attention: HUMAN_STATUSES.has(status) || (needsHuman && !accepted && !CLOSED_STATUSES.has(status)),
+      waiting: needsPerson(task),
+      attention: legacyAttention(task),
       evidence: receptionEvidence(task),
       integration: receptionIntegration(task),
       blockedReason: textOrEmpty(task.blockedReason),
@@ -1077,7 +1071,7 @@ async function readProjectStatus(directory) {
     org: (status.org || []).map(({ id, title, role, parentId, state, blocker, sessionLabel }) => ({ id, title, role, parentId, state, blocker: blocker || null, sessionLabel: sessionLabel || '' })),
     tickets: await projectTickets(root, list.tickets, status, location.worktrees),
     moduleTree: Array.isArray(status.modules) ? require('./module-tree').buildModuleTree(status).root : null,
-    attention: status.personQueue.map(({ id, kind, summary, waitingOn }) => ({ id, kind, summary, waitingOn })),
+    attention: status.personQueue.filter(personalQueueItem).map(({ id, kind, summary, waitingOn }) => ({ id, kind, summary, waitingOn })),
     engagements: status.engagements
       .filter(({ state }) => ['out', 'in_progress', 'delivered'].includes(state))
       .map(({ id, title, host, state, returnedAt }) => ({ id, title, host, state, returnedAt })),

@@ -5,7 +5,9 @@
 // state.vscdb 的 model_list_map 只有模型目录、无选中标记）都无法可靠读到当前模型——不编造，回落 look。
 const fs = require('fs');
 const path = require('path');
+const { ACTIVE_MS, SESSION_LIMIT } = require('./portrait-sessions');
 const { characterForModel, prettyModel } = require('./cursor-model');
+const { qoderHumanUser, withReadonlyDb } = require('./host-common');
 
 const WORKBUDDY_DB = path.join(process.env.USERPROFILE || '', '.workbuddy', 'workbuddy.db');
 const MINIMAX_DB = path.join(process.env.USERPROFILE || '', '.minimax', 'v2', 'sqlite', 'runtime-state.sqlite');
@@ -80,14 +82,6 @@ function readMinimax(dbPath = MINIMAX_DB) {
 // Qoder：~/.qoder-cn/projects/<路径编码>/<uuid>.jsonl，Claude Code 同构。
 // 本机 message.model 常是 "gfmodel"/runtime-config 的 "auto"，都不是真实模型名：这些值返回
 // ok:false，让调用方回落 look（qwen），不要编造模型。只有能映射到角色的真实模型名才 ok:true。
-function qoderHumanUser(o) {
-  if (!o || o.type !== 'user' || o.isSidechain || Object.prototype.hasOwnProperty.call(o, 'toolUseResult')) return false;
-  const c = o.message && o.message.content;
-  if (c === undefined || c === null) return true;
-  if (typeof c === 'string') return !!c.trim();
-  if (!Array.isArray(c) || !c.length) return true;
-  return c.some((x) => x && /^(text|input_text)$/.test(String(x.type || '')) && String(x.text || '').trim());
-}
 function qoderFiles(root) {
   const out = [];
   try {
@@ -206,6 +200,28 @@ function info(agentId, { dbPath, sessionDb, modelFile, modelPath, dir } = {}) {
   cache.set(cacheKey, { at: Date.now(), info: next });
   return next;
 }
+function runningModels(agentId, { dbPath, sessionDb, modelFile } = {}, now = Date.now()) {
+  // Single-state model files are useful for the foreground portrait but cannot prove concurrency.
+  if (modelFile || (agentId !== 'minimax-code' && agentId !== 'workbuddy')) return [];
+  const db = dbPath || sessionDb || (agentId === 'workbuddy' ? WORKBUDDY_DB : MINIMAX_DB);
+  return withReadonlyDb(db, (q) => {
+    if (agentId === 'workbuddy') {
+      // Old schemas without per-session execution state provide no concurrency evidence.
+      return q.prepare(`
+        select model from sessions where deleted_at is null and status in ('running','generating')
+          and updated_at between ? and ? order by updated_at desc limit ?`)
+        .all((now - ACTIVE_MS) * 1000, (now + 5000) * 1000, SESSION_LIMIT).map(row => row.model);
+    }
+    return q.prepare(`
+      select case when json_valid(extra_data_json) then json_extract(extra_data_json, '$.effectiveModel') end as model
+      from local_runtime_sessions where coalesce(archived, 0) = 0
+        and coalesce(visibility, 'visible') <> 'hidden' and parent_session_id is null
+        and status in ('running','generating') and updated_at_ms between ? and ?
+      order by updated_at_ms desc limit ?`)
+      .all(now - ACTIVE_MS, now + 5000, SESSION_LIMIT).map(row => row.model);
+  }) || [];
+}
+
 function resetCache() { cache.clear(); lastGood.clear(); qoderUserCache.clear(); }
 
-module.exports = { info, resetCache, readWorkbuddy, readMinimax, readQoder, readModelFile, WORKBUDDY_DB, MINIMAX_DB, QODER_ROOT };
+module.exports = { info, runningModels, resetCache, readWorkbuddy, readMinimax, readQoder, readModelFile, WORKBUDDY_DB, MINIMAX_DB, QODER_ROOT };

@@ -23,13 +23,20 @@ const host = { id: 'local-account', type: 'antigravity', name: 'Antigravity', en
 const cli = { id: 'cli-account', type: 'gemini', name: 'Gemini CLI', enabled: true, auth: 'oauth' };
 const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
 const pet = fs.readFileSync(path.join(__dirname, '../src/renderer/pet.js'), 'utf8');
+const FORMAT_JS = fs.readFileSync(path.join(__dirname, '../src/shared/format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 function functionSource(text, name) {
   const match = new RegExp('^( *)function ' + name + '\\(', 'm').exec(text);
   assert.ok(match, name);
   return text.slice(match.index, text.indexOf('\n' + match[1] + '}', match.index) + match[1].length + 2);
 }
 function evaluate(text, name, env, args) {
-  return vm.runInNewContext('(' + functionSource(text, name) + ')(...args)', { ...env, args });
+  const sandbox = preloadFormat({ ...env, args });
+  return vm.runInNewContext('(' + functionSource(text, name) + ')(...args)', sandbox);
 }
 function quotaRows(gemini, claude) {
   return [gemini, claude].flatMap((values, i) => values.map((left, j) => ({
@@ -118,7 +125,10 @@ test('remaining 1% blocks only its pool; unknown or historical readings cannot d
   assert.deepEqual([...pages].map(page => page.lines[1].t), ['不可用', '剩 55%', '剩 84%']);
   const panel = fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8');
   const windowScope = (p, w) => evaluate(panel, 'windowScope', {}, [p, w]);
-  const groups = evaluate(panel, 'quotaWindowGroups', { windowScope, window: { PetUsage: usage } }, [host, snapshot.windows]);
+  const window = { PetUsage: usage };
+  const quotaWindowExhausted = (w) => evaluate(panel, 'quotaWindowExhausted', { window }, [w]);
+  const showQuotaWindow = (p, w) => evaluate(panel, 'showQuotaWindow', { quotaWindowExhausted }, [p, w]);
+  const groups = evaluate(panel, 'quotaWindowGroups', { window, windowScope, showQuotaWindow }, [host, snapshot.windows]);
   assert.deepEqual([...groups.keys()], ['gemini', 'claude-gpt']);
   assert.equal(groups.get('gemini')[0].w.period, 'weekly');
   assert.equal(groups.get('claude-gpt').length, 2);

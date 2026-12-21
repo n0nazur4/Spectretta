@@ -1,9 +1,9 @@
 'use strict';
 // 智谱 GLM Coding Plan / Z.ai：额度窗口查询
 const { request } = require('../http');
-const { base, num, pick, toEpochSec, fmtCountdown } = require('./util');
+const { base, num, pick, toEpochSec, fmtCountdown, normBase: normalizeBase } = require('./util');
 
-function normBase(u) { return String(u || 'https://api.z.ai').trim().replace(/\/+$/, '').replace(/\/api\/paas\/v4$/, ''); }
+function normBase(u) { return normalizeBase(u, { fallback: 'https://api.z.ai', suffixes: [/\/api\/paas\/v4$/] }); }
 
 // 与 ZCode 客户端一致：3=小时、5=月、6=周；不能从重置时间猜测免费体验。
 const UNIT_NAME = { 3: '小时', 5: '月', 6: '周' };

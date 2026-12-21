@@ -20,7 +20,7 @@
     FileOpen $R5 "$TEMP\Spectretta-install-error.log" w
     FileWrite $R5 "Mode=${MODE}$\r$\nExitCode=$R0$\r$\nError (first 768 chars)$\r$\n$R2$\r$\n"
     FileClose $R5
-    MessageBox MB_OK|MB_ICONEXCLAMATION "无法更新此安装目录的进程或快捷方式。请退出桌宠，检查权限后重试。诊断日志：$TEMP\Spectretta-install-error.log" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "无法正常退出此安装目录的桌宠，或无法更新快捷方式。请先退出桌宠后重试；安装器不会强制结束进程。诊断日志：$TEMP\Spectretta-install-error.log" /SD IDOK
     SetErrorLevel 2
     Abort
   ${EndIf}
@@ -42,7 +42,7 @@ FunctionEnd
 !endif
 
 !macro customCheckAppRunning
-  DetailPrint "正在检查此安装目录下运行的桌宠…"
+  DetailPrint "正在请求此安装目录下的桌宠正常退出…"
   !insertmacro runShortcutHelper Stop
 
   !ifndef BUILD_UNINSTALLER

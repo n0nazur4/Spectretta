@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { createUpdater, scheduleUpdateChecks } = require('../src/main/updater');
+const updateLifecycle = require('../src/main/update-lifecycle');
 const { installBundledPm } = require('../src/main/components');
 const { JsonStore, defaultState } = require('../src/main/config');
 
@@ -35,7 +36,7 @@ test('dev build reports dev without touching autoUpdater', async () => {
   assert.equal(state.current, '2.0.23');
   assert.deepEqual(autoUpdater.calls, [], '开发版不联网检查');
   assert.equal(autoUpdater.autoDownload, false, '下载必须由用户显式触发');
-  assert.equal(autoUpdater.autoInstallOnAppQuit, true, '退出时已下载的更新仍应安装');
+  assert.equal(autoUpdater.autoInstallOnAppQuit, false, '普通退出不得自动安装已下载更新');
 });
 
 test('packaged update-available records latest and truncates notes', async () => {
@@ -95,7 +96,7 @@ test('download progress then completion drive downloading/downloaded', async () 
   state = updater.state();
   assert.equal(state.phase, 'downloaded');
   assert.equal(state.percent, 100);
-  assert.deepEqual(autoUpdater.calls, ['check', 'download']);
+  assert.deepEqual(autoUpdater.calls, ['check', 'download', ['install', true, true]]);
 });
 
 test('install only runs after downloaded and silently installs (静默安装)', async () => {
@@ -109,7 +110,94 @@ test('install only runs after downloaded and silently installs (静默安装)', 
   autoUpdater.emit('update-downloaded', { version: '2.0.24' });
   await downloading;
   updater.install();
-  assert.deepEqual(autoUpdater.calls.find((call) => Array.isArray(call)), ['install', true, true], '静默安装：不弹 setup 向导，装完自动重启');
+  assert.deepEqual(autoUpdater.calls.filter((call) => Array.isArray(call)), [['install', true, true]], '静默安装：不弹 setup 向导，装完自动重启；重复安装请求不重入');
+});
+
+test('user download auto-installs once and a normal check never downloads', async () => {
+  const { autoUpdater, updater } = makeUpdater();
+  autoUpdater.checkForUpdates = async () => {
+    autoUpdater.calls.push('check');
+    autoUpdater.emit('update-available', { version: '2.0.24' });
+  };
+  await updater.check();
+  assert.deepEqual(autoUpdater.calls, ['check'], '普通检查不自动下载');
+  const downloading = updater.download();
+  autoUpdater.emit('update-downloaded', { version: '2.0.24' });
+  autoUpdater.emit('update-downloaded', { version: '2.0.24' });
+  await downloading;
+  assert.deepEqual(autoUpdater.calls.filter((call) => Array.isArray(call)), [['install', true, true]], '用户发起的下载完成后只自动安装一次');
+});
+
+test('blocked auto-install stays downloaded and retries after the busy state clears', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let allow = false;
+  const autoUpdater = fakeAutoUpdater();
+  const updater = createUpdater({
+    autoUpdater, app: { isPackaged: true, getVersion: () => '2.0.23' },
+    canInstall: () => allow,
+  });
+  autoUpdater.emit('update-available', { version: '2.0.24' });
+  const downloading = updater.download();
+  autoUpdater.emit('update-downloaded', { version: '2.0.24' });
+  await downloading;
+  assert.equal(updater.state().phase, 'downloaded');
+  assert.equal(updater.state().blocked, 'busy');
+  assert.equal(autoUpdater.calls.filter((call) => Array.isArray(call)).length, 0, '忙碌时不强装');
+  allow = true;
+  t.mock.timers.tick(2000);
+  assert.deepEqual(autoUpdater.calls.find((call) => Array.isArray(call)), ['install', true, true]);
+});
+
+test('save failure stays downloaded and does not retry every two seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let saves = 0;
+  const autoUpdater = fakeAutoUpdater();
+  const updater = createUpdater({
+    autoUpdater, app: { isPackaged: true, getVersion: () => '2.0.23' },
+    canInstall: () => { saves += 1; return { ok: false, reason: 'save' }; },
+  });
+  autoUpdater.emit('update-available', { version: '2.0.24' });
+  const downloading = updater.download();
+  autoUpdater.emit('update-downloaded', { version: '2.0.24' });
+  await downloading;
+  assert.equal(updater.state().phase, 'downloaded');
+  assert.equal(updater.state().blocked, 'save');
+  assert.equal(saves, 1, '一次安装尝试只保存一次');
+  t.mock.timers.tick(10_000);
+  assert.equal(saves, 1, '保存失败不得每两秒再写盘');
+  assert.equal(autoUpdater.calls.filter((call) => Array.isArray(call)).length, 0);
+});
+
+test('download error clears intent so a late downloaded event cannot install', async () => {
+  const { autoUpdater, updater } = makeUpdater();
+  autoUpdater.emit('update-available', { version: '2.0.24' });
+  autoUpdater.downloadUpdate = () => {
+    autoUpdater.calls.push('download');
+    return Promise.reject(new Error('offline'));
+  };
+  await updater.download();
+  assert.equal(updater.state().phase, 'error');
+  autoUpdater.emit('update-downloaded', { version: '2.0.24' });
+  assert.equal(updater.state().phase, 'error', '失败后的迟到完成事件不得改写成已下载');
+  assert.equal(autoUpdater.calls.filter((call) => Array.isArray(call)).length, 0, '失败后的迟到完成事件不能安装');
+  updater.install();
+  assert.equal(autoUpdater.calls.filter((call) => Array.isArray(call)).length, 0);
+});
+
+test('duplicate download requests share one in-flight fetch', async () => {
+  const { autoUpdater, updater } = makeUpdater();
+  autoUpdater.emit('update-available', { version: '2.0.24' });
+  let downloads = 0;
+  autoUpdater.downloadUpdate = () => { downloads += 1; autoUpdater.calls.push('download'); return Promise.resolve(); };
+  await Promise.all([updater.download(), updater.download()]);
+  assert.equal(downloads, 1);
+});
+
+test('downloaded event without a user download does not auto-install', () => {
+  const { autoUpdater, updater } = makeUpdater();
+  autoUpdater.emit('update-downloaded', { version: '2.0.24' });
+  assert.equal(updater.state().phase, 'downloaded');
+  assert.equal(autoUpdater.calls.filter((call) => Array.isArray(call)).length, 0);
 });
 
 test('error event becomes a truncated error state and never throws', () => {
@@ -170,7 +258,7 @@ test('checking does not discard download progress or a staged install', async ()
   autoUpdater.emit('update-downloaded', { version: '2.0.24' });
   autoUpdater.emit('update-not-available');
   assert.equal((await updater.check()).phase, 'downloaded');
-  assert.deepEqual(autoUpdater.calls, ['check', 'download']);
+  assert.deepEqual(autoUpdater.calls, ['check', 'download', ['install', true, true]]);
 });
 
 test('scheduled checks start after 15 seconds and recur every 30 minutes until stopped', async (t) => {
@@ -290,7 +378,7 @@ test('downloaded version bubbles once, survives restart, and re-arms for a new v
   const first = mainUpdateFixture(state);
   first.autoUpdater.emit('update-downloaded', { version: '2.0.29' });
   assert.equal(first.bubbles().length, 1);
-  assert.deepEqual(Array.from(first.bubbles()[0].lines, (line) => line.t), ['新版本 2.0.29 已下载', '重启桌宠完成更新']);
+  assert.deepEqual(Array.from(first.bubbles()[0].lines, (line) => line.t), ['新版本 2.0.29 已下载', '即将自动安装重启']);
   first.autoUpdater.emit('update-downloaded', { version: '2.0.29' });
   assert.equal(first.bubbles().length, 1, '同版本只弹一次');
   assert.equal(state.data.updateRemindedVersions, undefined, '已下载去重与发现新版本去重分离');
@@ -380,7 +468,9 @@ test('about page shows current/latest versions and a manual release entry', () =
   assert.match(js, /已是最新版本（/, 'not-available 文案带当前版本');
   assert.match(js, /发现新版本 ' \+ \(latest \|\| ''\) \+ \(current \? '（当前 '/, 'available 文案带最新与当前版本');
   assert.match(js, /正在下载 ' \+ \(latest \? latest \+ '… ' : ''\)/, 'downloading 文案带最新版本');
-  assert.match(js, /已下载，重启即可安装/, 'downloaded 文案带最新版本');
+  assert.match(js, /已下载，正在自动安装重启/, 'downloaded 文案带最新版本');
+  assert.match(js, /已下载，空闲后自动安装重启/, '忙碌时保持自动安装语义');
+  assert.match(html, /重试安装/, '仅自动安装受阻时保留重试入口');
   assert.match(html, /id="update-manual"/, '手动安装包入口存在');
   assert.match(html, /打开发布页（手动安装包）/, '入口文案');
   assert.match(js, /https:\/\/github\.com\/n0nazur4\/Spectretta\/releases\/latest/, '入口指向发布页');
@@ -415,4 +505,168 @@ test('failed check still stamps checkedAt', async () => {
   const state = await updater.check();
   assert.equal(state.phase, 'error');
   assert.ok(Number.isFinite(state.checkedAt) && state.checkedAt > 0, '失败检查也记录 checkedAt');
+});
+
+test('quit-for-update and restart intents stay bound to the same install and data dir', () => {
+  const exe = path.join('C:\\Program Files\\Spectretta', 'Spectretta.exe');
+  const dataA = path.join('D:\\tmp', 'pet-a');
+  const dataB = path.join('D:\\tmp', 'pet-b');
+  const userData = path.join('D:\\tmp', 'default-profile');
+  const isolated = updateLifecycle.parseLaunchIntent([exe, '--quit-for-update', '--data-dir=' + dataA]);
+  assert.equal(isolated.quitForUpdate, true);
+  assert.equal(updateLifecycle.sameInstanceConfig(isolated.dataDir, dataA), true);
+  const isolatedLock = updateLifecycle.buildLockData({ action: 'quit-for-update', execPath: exe, userData: dataA, nonce: 'iso' });
+  assert.equal(updateLifecycle.requestMatchesInstance({
+    commandLine: [exe, '--quit-for-update', '--data-dir=' + dataA],
+    additionalData: isolatedLock,
+    execPath: exe,
+    userData: dataB,
+    dataDir: dataB,
+  }), false, '隔离配置不能误伤另一实例');
+  const defaultLock = updateLifecycle.buildLockData({ action: 'quit-for-update', execPath: exe, userData, nonce: 'def' });
+  assert.equal(updateLifecycle.requestMatchesInstance({
+    commandLine: [exe, '--quit-for-update'],
+    additionalData: defaultLock,
+    execPath: exe,
+    userData,
+    dataDir: '',
+  }), true);
+  assert.equal(updateLifecycle.requestMatchesInstance({
+    commandLine: [exe, '--quit-for-update'],
+    execPath: exe,
+    userData,
+    dataDir: '',
+  }), false, '控制请求必须带单实例身份');
+  assert.equal(updateLifecycle.requestMatchesInstance({
+    commandLine: [path.join('D:\\Other', 'Spectretta.exe'), '--quit-for-update'],
+    additionalData: updateLifecycle.buildLockData({
+      action: 'quit-for-update', execPath: path.join('D:\\Other', 'Spectretta.exe'), userData, nonce: 'other',
+    }),
+    execPath: exe,
+    userData,
+    dataDir: '',
+  }), false, '必须校验当前程序路径');
+  assert.equal(updateLifecycle.validateControlArgv([exe, '--quit-for-update', '--restart']).reason, 'dual-control');
+  assert.equal(updateLifecycle.validateControlArgv([exe, '--quit-for-update', '--data-dir']).ok, false);
+  assert.deepEqual(updateLifecycle.relaunchArgs([exe, '--data-dir=' + dataA, '--restart', '--quit-for-update']), ['--data-dir=' + dataA]);
+});
+
+test('primary quit/restart decisions refuse busy identities and do not loop', () => {
+  const exe = process.execPath;
+  const userData = path.join(os.tmpdir(), 'spectretta-lock-user');
+  const lock = updateLifecycle.buildLockData({ action: 'quit-for-update', execPath: exe, userData, nonce: 'q' });
+  const base = { commandLine: [exe, '--quit-for-update'], additionalData: lock, execPath: exe, userData, dataDir: '' };
+  assert.equal(updateLifecycle.decidePrimaryRequest({ ...base, busy: true }).action, 'refuse');
+  assert.equal(updateLifecycle.decidePrimaryRequest({ ...base, quitting: true }).action, 'noop');
+  assert.equal(updateLifecycle.decidePrimaryRequest({ ...base }).action, 'quit');
+  assert.equal(updateLifecycle.decidePrimaryRequest({
+    commandLine: [exe, '--restart'],
+    additionalData: updateLifecycle.buildLockData({ action: 'restart', execPath: exe, userData, nonce: 'r' }),
+    execPath: exe, userData, restarting: true,
+  }).action, 'noop');
+  assert.equal(updateLifecycle.decidePrimaryRequest({
+    commandLine: [exe], execPath: exe,
+  }).action, 'focus', '普通二次启动保持原行为');
+});
+
+test('quit helper waits for the primary lock instead of scanning process command lines', async () => {
+  let held = true;
+  let attempts = 0;
+  const pending = updateLifecycle.waitForPrimaryLockRelease({
+    tryAcquire: () => { attempts += 1; return !held; },
+    timeoutMs: 400,
+    pollMs: 20,
+  });
+  held = false;
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.ok(attempts >= 1);
+  const timedOut = await updateLifecycle.waitForPrimaryLockRelease({
+    tryAcquire: () => false,
+    timeoutMs: 60,
+    pollMs: 20,
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.reason, 'timeout');
+});
+
+test('main startup short-circuits idle quit-for-update before config load', () => {
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const lifecycle = fs.readFileSync(path.join(__dirname, '../src/main/update-lifecycle.js'), 'utf8');
+  const updater = fs.readFileSync(path.join(__dirname, '../src/main/updater.js'), 'utf8');
+  assert.match(main, /if \(process\.argv\.includes\('--quit-for-update'\)\) \{[\s\S]*?return;/);
+  assert.ok(main.indexOf("includes('--quit-for-update')") < main.indexOf('config.load()'), '无实例退出不得读配置');
+  assert.match(main, /decidePrimaryRequest/);
+  assert.match(main, /requestSingleInstanceLock\(startupLockData\)/);
+  assert.match(main, /persistOnce\(\)/);
+  const handle = main.slice(main.indexOf('function handleSecondInstance'), main.indexOf('function updaterController'));
+  assert.ok(handle.indexOf('decidePrimaryRequest') < handle.indexOf('persistOnce()'), '先校验再保存');
+  assert.match(main, /app\.on\('will-quit'/);
+  assert.match(main, /relaunchArgs\(process\.argv\)/);
+  assert.match(updater, /autoInstallOnAppQuit = false/);
+  assert.match(lifecycle, /log\('quit-for-update', 'idle'\)/);
+  assert.doesNotMatch(lifecycle, /listWindowsProcesses|Get-CimInstance|Win32_Process/);
+  assert.doesNotMatch(lifecycle, /config\.json|state\.json/);
+  assert.doesNotMatch(main, /源码扫描锚点/);
+  assert.match(fs.readFileSync(path.join(__dirname, '../src/main/preload.js'), 'utf8'), /reportDirty/);
+  assert.match(fs.readFileSync(path.join(__dirname, '../src/renderer/settings.js'), 'utf8'), /window\.updates\.reportDirty/);
+});
+
+test('control nonce gate ignores retries of the same request and allows a new one', () => {
+  let now = 1_000;
+  const gate = updateLifecycle.createControlNonceGate({ ttlMs: 50, now: () => now });
+  assert.equal(gate.duplicate('n1'), false);
+  assert.equal(gate.duplicate('n1'), true);
+  assert.equal(gate.duplicate('n2'), false);
+  now = 1_060;
+  assert.equal(gate.duplicate('n1'), false, '超时后的新请求可以重新评估');
+});
+
+test('settings dirty reports use a dedicated boolean channel and do not close the window', () => {
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = main.indexOf("ipcMain.on('update:dirty'");
+  const end = main.indexOf("ipcMain.on('launch'", start);
+  assert.ok(start >= 0 && end > start, '找不到 update:dirty 处理');
+  let settingsDirty = false;
+  let installed = 0;
+  const settingsWin = { isDestroyed: () => false, webContents: { id: 'settings' } };
+  let handler = null;
+  const ctx = vm.createContext({
+    settingsWin,
+    settingsDirty,
+    updater: { state: () => ({ phase: 'downloaded' }), install: () => { installed += 1; } },
+    fromSettingsWindow: (e) => e && e.sender === settingsWin.webContents,
+    ipcMain: { on: (ch, fn) => { if (ch === 'update:dirty') handler = fn; } },
+  });
+  vm.runInContext(main.slice(start, end), ctx);
+  handler({ sender: settingsWin.webContents }, true);
+  assert.equal(ctx.settingsDirty, true);
+  handler({ sender: { id: 'other' } }, false);
+  assert.equal(ctx.settingsDirty, true, '非设置窗口不得改脏态');
+  handler({ sender: settingsWin.webContents }, 'nope');
+  assert.equal(ctx.settingsDirty, true, '非布尔值忽略');
+  handler({ sender: settingsWin.webContents }, false);
+  assert.equal(ctx.settingsDirty, false);
+  assert.equal(installed, 1, '清除脏态后应继续受阻安装');
+});
+
+test('close-confirm stays a single sender-checked close handler', () => {
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const start = main.indexOf("ipcMain.on('settings:close-confirm', (e) => {");
+  const end = main.indexOf("ipcMain.on('open-agent-map'", start);
+  const closed = [];
+  const settingsWin = {
+    __closeAllowed: false,
+    isDestroyed: () => false,
+    webContents: { id: 'settings' },
+    close: () => closed.push('close'),
+  };
+  let handler = null;
+  vm.runInContext(main.slice(start, end), vm.createContext({
+    settingsWin,
+    ipcMain: { on: (ch, fn) => { if (ch === 'settings:close-confirm') handler = fn; } },
+  }));
+  handler({ sender: settingsWin.webContents }, { dirty: true });
+  assert.equal(settingsWin.__closeAllowed, true, '关窗确认不承担脏态上报');
+  assert.deepEqual(closed, ['close']);
 });

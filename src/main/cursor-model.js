@@ -5,6 +5,8 @@
 // 注意：模型选 Auto 时 Cursor 在服务端路由，本机不写真实模型，只能显示「Auto」。
 const fs = require('fs');
 const path = require('path');
+const { ACTIVE_MS, SESSION_LIMIT, isFresh } = require('./portrait-sessions');
+const { openReadonlyDb, withReadonlyDb, harnessBase, observedFields } = require('./host-common');
 
 const DEFAULT_DB = path.join(process.env.APPDATA || '', 'Cursor', 'User', 'globalStorage', 'state.vscdb');
 const APP_USER_KEY = 'src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser';
@@ -85,27 +87,22 @@ function hostFields(info) {
 // label 继续是 Harness 身份（Cursor），实际模型放 observedModel/observedModelLabel。
 function applyHostFields(hosts, info) {
   const fields = hostFields(info);
+  const known = fields.known;
   return (Array.isArray(hosts) ? hosts : []).map((host) => {
     if (!host || typeof host !== 'object' || String(host.host || '').toLowerCase() !== 'cursor') return host;
     return {
-      ...host,
-      harness: host.host,
-      harnessLabel: host.harnessLabel || host.label || host.host,
-      harnessModel: host.harnessModel || host.model || '',
-      observedModel: fields.known ? fields.model : '',
-      observedModelLabel: fields.known ? fields.label : '未知',
-      observedModelSource: fields.known ? 'cursor-db' : '',
-      observedAt: fields.known && info && info.at ? new Date(info.at).toISOString() : '',
-      observedCharacter: fields.character || '',
+      ...harnessBase(host),
+      ...observedFields({
+        model: known ? fields.model : '',
+        label: known ? fields.label : '未知',
+        source: known ? 'cursor-db' : '',
+        character: fields.character,
+        at: known && info && info.at ? new Date(info.at).toISOString() : '',
+      }),
       character: fields.character,
       model: fields.model,
     };
   });
-}
-
-function openDb(dbPath) {
-  const { DatabaseSync } = require('node:sqlite');
-  return new DatabaseSync(dbPath, { readOnly: true });
 }
 
 function appUser(q) {
@@ -119,7 +116,7 @@ function catalogOf(dbPath, q) {
   const map = new Map();
   let own = null;
   try {
-    if (!q) { own = q = openDb(dbPath); }
+    if (!q) { own = q = openReadonlyDb(dbPath); }
     const list = (appUser(q) || {}).availableDefaultModels2;
     for (const m of Array.isArray(list) ? list : []) {
       for (const key of [m && m.name, m && m.serverModelName, m && m.inputboxShortModelName]) {
@@ -175,17 +172,39 @@ function recency(q, id) {
   try { const row = q.prepare('select recency from composerHeaders where composerId = ?').get(id); return Number(row && row.recency) || 0; } catch (_) { return 0; }
 }
 
+function runningModels({ dbPath = DEFAULT_DB, now = Date.now() } = {}) {
+  return withReadonlyDb(dbPath, (q) => {
+    const rows = q.prepare(`
+      select composerId, lastUpdatedAt from composerHeaders
+      where isArchived = 0 and isSubagent = 0 and composerId <> 'empty-state-draft'
+        and lastUpdatedAt between ? and ?
+      order by lastUpdatedAt desc limit ?`).all(now - ACTIVE_MS, now + 5000, SESSION_LIMIT);
+    return rows.flatMap(({ composerId, lastUpdatedAt }) => {
+      const data = composerData(q, composerId);
+      const active = data?.status === 'generating' || data?.status === 'running'
+        || (data?.status === 'none' && data.isContinuationInProgress === true);
+      const at = Number(data?.lastUpdatedAt) || lastUpdatedAt;
+      if (!active || !isFresh(at, now)) return [];
+      // modelName is the chosen route. Auto must not count an older selectedModels entry.
+      const name = data.modelConfig?.modelName;
+      const model = name ? name : pickModel(data);
+      return !isAuto(model) ? [model] : [];
+    });
+  }, { begin: true }) || [];
+}
+
 function failed(error) { return { ok: false, model: '', label: '', vendor: '', character: null, auto: true, at: 0, error }; }
 
 function read(dbPath = DEFAULT_DB) {
   if (!dbPath || !fs.existsSync(dbPath)) return failed('没找到 Cursor 本机数据');
   let q = null;
   try {
-    q = openDb(dbPath);
+    q = openReadonlyDb(dbPath);
     const catalog = catalogOf(dbPath, q);
     const id = selectedComposer(q);
     const data = composerData(q, id) || newestComposerData(q);
     let model = pickModel(data);
+    const modelFromComposer = !!model;
     if (!model) {
       // 当前 composer 还没写过模型时，看全局 aiSettings 的 composer 配置
       const ai = (appUser(q) || {}).aiSettings || {};
@@ -198,6 +217,7 @@ function read(dbPath = DEFAULT_DB) {
     return {
       ok: true,
       model,
+      modelFromComposer,
       label: auto ? 'Auto' : ((meta && meta.label) || prettyModel(bare)),
       vendor: (meta && meta.vendor) || '',
       character: characterForModel(bare, meta && meta.vendor),
@@ -234,6 +254,6 @@ function resetCache() { cache.clear(); lastGood.clear(); catalogCache.clear(); }
 function displayLabel(info) { return hostFields(info).label; }
 
 module.exports = {
-  DEFAULT_DB, read, info, character, characterForModel, prettyModel, displayLabel,
+  DEFAULT_DB, read, info, runningModels, character, characterForModel, prettyModel, displayLabel,
   isPinnedHost, hostFields, applyHostFields, resetCache,
 };

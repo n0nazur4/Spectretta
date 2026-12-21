@@ -18,6 +18,8 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 
 const { diffRadar } = require('./team-radar');
+const { itemKey } = require('./pm-common');
+const { oneLine, asObject } = require('./host-common');
 const harnessRegistry = require('../shared/harness-kind');
 const { antigravityQuotaSummary, quotaWindows, remainingPercent, windowUnavailable } = require('../shared/usage');
 const { fmtMoney } = require('./providers/util');
@@ -40,20 +42,9 @@ const EVENT_PRIORITY = {
 };
 const QUOTA_RANK = { ok: 0, low: 1, exhausted: 2, unknown: 3 };
 
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const chars = Array.from(text);
-  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
-}
-
 /** 气泡一行不超过 24 个字符（汉字按 1 个算，emoji 也不会被劈开）。 */
 function bubbleLine(value) {
   return oneLine(value, TEXT_MAX);
-}
-
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
 /** providerId → TYPE_META.family（harness/api/relay）→ 徽标种类（official/api/relay）。 */
@@ -111,10 +102,6 @@ function liveQuota(live) {
 
 function iso(now) {
   return new Date(now).toISOString();
-}
-
-function itemKey(item) {
-  return `${item.source}:${item.id}`;
 }
 
 function worktreeLabel(worktree) {
@@ -580,7 +567,7 @@ function collectEvents({ prev, next } = {}) {
     events.push(event);
   };
   for (const event of diffRadar(prev, next, { scopeBySource: true })) {
-    const item = items.get(`${event.source}:${event.id}`);
+    const item = items.get(itemKey(event));
     push({
       ...event,
       host: hostOf(item),
@@ -612,6 +599,7 @@ function collectEvents({ prev, next } = {}) {
       needsHuman: true,
       fromLane: '',
       toLane: 'confirm',
+      head: item.head,
       at: next && next.generatedAt || '',
       dedupeKey: `${item.id}:->confirm:${item.head || ''}:${oneLine(item.gap, 120)}`,
     });
@@ -691,6 +679,9 @@ function pruneLedger(ledger, now = Date.now(), keepMs = LEDGER_KEEP_MS) {
 }
 
 function bubblePriority(event) {
+  // Keep internal transitions in the event ledger, outside popup delivery and cooldowns.
+  if ((event.source === 'pm' || event.source === 'legacy')
+    && (event.type !== 'submitted' || (event.toLane && event.toLane !== 'confirm'))) return Infinity;
   if (event.type === 'submitted' && !event.needsHuman) return Infinity;
   if (event.type === 'quota' && event.quotaState !== 'exhausted') return Infinity;
   return EVENT_PRIORITY[event.type] ?? Infinity;
@@ -737,6 +728,7 @@ function planBubbles(options = {}) {
       projectName: oneLine(options.projectName, 80),
       character: event.character || '',
       kind: event.type,
+      head: event.head,
       priority,
       // 点气泡打开驾驶舱时直接落到对应泳道（确认类落在「等你确认」）。
       lane: event.type === 'submitted' ? 'confirm' : oneLine(event.toLane, 20),
@@ -757,6 +749,18 @@ function planBubbles(options = {}) {
     return { added: [bubble], active: [bubble], ledger };
   }
   return { added: [], active, ledger };
+}
+
+/** 卡片收起后，仅补显当前项目仍待确认的对应版本。 */
+function currentBubbles(list, radar, root) {
+  if (!list.length) return list;
+  const items = itemMap(radar);
+  return list.filter(bubble => {
+    if (bubble.source !== 'pm' && bubble.source !== 'legacy') return true;
+    const ticket = items.get(bubble.source + ':' + bubble.itemId);
+    return bubble.project === root && bubble.kind === 'submitted' && ticket?.lane === 'confirm'
+      && ticket.needsHuman && ticket.head === bubble.head;
+  });
 }
 
 /** 把已经过期的气泡过滤掉（渲染端也做，但主进程要能算出活跃数量）。 */
@@ -826,6 +830,7 @@ module.exports = {
   bubbleLine,
   planBubbles,
   activeBubbles,
+  currentBubbles,
   pruneLedger,
   emptyLedger,
   normalizeLedger,

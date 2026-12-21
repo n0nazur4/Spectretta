@@ -50,7 +50,7 @@
       <section id="wizard-components" hidden>
         <p class="hint">勾选要启用的扩展。之后可以在设置里更改。</p>
         <div id="wizard-component-list"></div>
-        <label id="guide-skills-option" hidden><input type="checkbox" id="guide-skills"> 完成后选择要部署的接手技能</label>
+        <label id="guide-skills-option" hidden><input type="checkbox" id="guide-skills"> 完成后打开技能管理</label>
       </section>
       <section id="wizard-provider" hidden></section>
       <p id="wizard-msg" class="hint" role="status"></p>

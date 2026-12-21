@@ -8,7 +8,7 @@
  *     工作树短名、徽标、血统轨、工作树四组计数、顶部一句概括）。
  *   - 写本地验收台账 `%APPDATA%/AI 桌宠/team-acks.json`（通过/有问题）。
  *     只写这一份本地台账：不改旧板状态、不写 .team/**、不删除工作树。
- *   - 折出托盘角标要用的 confirm + blocked 总数。
+ *   - 只给待本人确认的事项显示托盘角标。
  *
  * 不读 Electron、不联网、不调用任何 team 写状态命令；窗口与 IPC 在 main.js。
  */
@@ -16,20 +16,21 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { isoOf } = require('./pm-common');
+const { oneLine, asObject } = require('./host-common');
 
 const ACK_FILE = 'team-acks.json';
 const ACK_MAX_BYTES = 2 * 1024 * 1024;
 const NOTE_MAX = 160;
 const ID_MAX = 64;
 
-/** 顺序即界面顺序，key 与雷达一致。 */
+/** 面板里的六泳道：顺序即界面顺序，key 与雷达一致。 */
 const COCKPIT_LANES = Object.freeze([
   { key: 'confirm', label: '等你确认' },
-  { key: 'review', label: '待验收' },
+  { key: 'review', label: '待管理员验收' },
   { key: 'working', label: '正在做' },
   { key: 'queued', label: '排队' },
   { key: 'landed', label: '已落地' },
-  { key: 'closed', label: '已结束' },
   { key: 'blocked', label: '卡住' },
 ]);
 
@@ -40,23 +41,6 @@ const WORKTREE_GROUPS = Object.freeze([
   { key: 'scratch', label: '构建临时' },
   { key: 'orphan', label: '无主' },
 ]);
-
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
-
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const chars = Array.from(text);
-  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
-}
-
-function isoOf(value) {
-  if (value === null || value === undefined || value === '') return '';
-  const ms = typeof value === 'number' ? value : Date.parse(value);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
-}
 
 function countOf(value) {
   const number = Number(value);
@@ -301,13 +285,13 @@ function buildCockpit(radar, options = {}) {
   };
 }
 
-/** 托盘角标：confirm + blocked 的总数，以及菜单项文案。 */
+/** 内部阻塞留在项目看板，托盘仅计本人待确认项。 */
 function trayPulse(radar) {
   const counts = radar && asObject(radar.counts) ? radar.counts : {};
   const confirm = countOf(counts.confirm);
   const blocked = countOf(counts.blocked);
-  const total = confirm + blocked;
-  const label = [confirm ? confirm + ' 项等你确认' : '', blocked ? blocked + ' 项卡住' : ''].filter(Boolean).join(' · ');
+  const total = confirm;
+  const label = confirm ? confirm + ' 项等你确认' : '';
   return {
     confirm,
     blocked,
@@ -332,8 +316,11 @@ function ackProjectKey(root) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-function ackKey(projectKey, id, head) {
-  return JSON.stringify([projectKey, id, head.toLowerCase()]);
+function ackKey(projectKey, id, head, source) {
+  // Before PM supported human acknowledgement, every saved key belonged to legacy.
+  const key = [projectKey, id, head.toLowerCase()];
+  if (source === 'pm') key.push('pm');
+  return JSON.stringify(key);
 }
 
 function normalizeAck(record) {
@@ -363,11 +350,12 @@ function readAckLedger(dir) {
   return { version: 2, acks: {}, scopedAcks: {} };
 }
 
-function ackForTicket(ledger, projectKey, { id, head }) {
+function ackForTicket(ledger, projectKey, { id, head, source }) {
   if (!projectKey || !head) return null;
   const scoped = asObject(ledger.scopedAcks);
-  const exact = scoped && scoped[ackKey(projectKey, id, head)];
+  const exact = scoped && scoped[ackKey(projectKey, id, head, source)];
   if (exact) return normalizeAck(exact);
+  if (source === 'pm') return null;
 
   // 原版仅存 ID 和提交号，跨项目复用同一提交时也不能推断归属。
   const legacy = asObject(ledger.acks);
@@ -402,7 +390,7 @@ async function writeAck(dir, input) {
   const preceding = ackWrites.get(file) || Promise.resolve();
   const pending = preceding.catch(() => {}).then(async () => {
     const ledger = readAckLedger(dir);
-    const scopedAcks = { ...asObject(ledger.scopedAcks), [ackKey(projectKey, id, head)]: record };
+    const scopedAcks = { ...asObject(ledger.scopedAcks), [ackKey(projectKey, id, head, source.source)]: record };
     await fsp.mkdir(path.dirname(file), { recursive: true });
     const tmp = file + '.tmp';
     await fsp.writeFile(tmp, JSON.stringify({ ...ledger, version: 2, scopedAcks }, null, 2), 'utf8');

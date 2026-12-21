@@ -1,5 +1,7 @@
 'use strict';
 
+const { oneLineUtf16: oneLine } = require('./pm-common');
+
 const STATUSES = Object.freeze(['pending', 'doing', 'review', 'gap', 'done']);
 const LABELS = Object.freeze({
   pending: '未开始',
@@ -9,12 +11,6 @@ const LABELS = Object.freeze({
   done: '完成',
   unknown: '状态未知',
 });
-
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  return text.length > max ? text.slice(0, max - 1) + '…' : text;
-}
 
 // team status --json 用 queued|in-progress|for-review|done|canceled。
 // 树上只显示 pending|doing|review|gap|done。in-progress 再带一行缺口，就是有缺口。

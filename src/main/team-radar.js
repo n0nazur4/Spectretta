@@ -15,7 +15,10 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 
+const { needsPerson } = require('./ticket-attention');
 const { cliPath } = require('./project-status');
+const { asObject } = require('./host-common');
+const { oneLineUtf16: oneLine, isoOf, itemKey, hostCharacter } = require('./pm-common');
 const { readAckLedger, ackProjectKey, ackForTicket } = require('./cockpit');
 const cursorModel = require('./cursor-model');
 const claudeSessions = require('./claude-sessions');
@@ -24,22 +27,20 @@ const exec = promisify(execFile);
 
 const GIT = ['--no-optional-locks', '--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath='];
 
-/** 顺序即界面顺序。 */
+/** 六泳道，顺序即界面顺序。 */
 const LANES = Object.freeze([
   { key: 'confirm', label: '等你确认' },
   { key: 'review', label: '待管理员验收' },
   { key: 'working', label: '进行中' },
   { key: 'queued', label: '排队中' },
   { key: 'landed', label: '已落地' },
-  { key: 'closed', label: '已结束' },
   { key: 'blocked', label: '卡住' },
 ]);
 
 const PM_ARCHIVED = new Set(['done', 'ended', 'canceled', 'cancelled']);
 const LEGACY_ARCHIVED = new Set(['已完成', '关闭']);
-const PM_SUBMITTED = new Set(['ready']);
+const PM_SUBMITTED = new Set(['ready', 'for-review']);
 const LEGACY_SUBMITTED = new Set(['待验收', '已集成']);
-const PM_CLOSED = new Set(['ended', 'canceled', 'cancelled']);
 const LEGACY_WORKING = new Set(['进行中']);
 const BLOCKED_STATUS = new Set(['blocked', 'failed', '待仲裁', '阻塞']);
 const STUCK_IDLE_MINUTES = 180;
@@ -67,11 +68,6 @@ const STAGE_LABELS = Object.freeze({
   等人: '等人',
   待仲裁: '待仲裁',
   驳回: '驳回',
-});
-
-const HOST_CHARACTER = Object.freeze({
-  codex: 'codex', zcode: 'zcode', dsh: 'deepseek', deepseek: 'deepseek',
-  claude: 'claude', gemini: 'gemini', antigravity: 'gemini', kimi: 'kimi',
 });
 
 const HOST_LABELS = Object.freeze({
@@ -120,30 +116,10 @@ function cacheWrite(map, key, value, max, now = Date.now()) {
   while (max > 0 && map.size > max) map.delete(map.keys().next().value);
 }
 
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  return text.length > max ? text.slice(0, max - 1) + '…' : text;
-}
-
-function isoOf(value) {
-  if (value === null || value === undefined || value === '') return '';
-  const ms = typeof value === 'number' ? value : Date.parse(value);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
-}
-
 function minutesBetween(at, now) {
   const ms = Date.parse(at);
   if (!Number.isFinite(ms)) return null;
   return Math.max(0, Math.round((now - ms) / 60000));
-}
-
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
-
-function hostCharacter(host) {
-  return HOST_CHARACTER[host] || '';
 }
 
 function hostLabelOf(host) {
@@ -330,7 +306,8 @@ function pmItem(ticket, context) {
   const worktree = oneLine(assignment.worktree || ticket.worktree || headless?.cwd || ticket.launch?.cwd || manual?.path, 400);
   const mod = asObject(modules['t:' + ticket.id]) || asObject(modules['w:' + workerId]);
   const branch = oneLine(assignment.branch || ticket.branch || headless?.branch || mod?.branch || manual?.branch, 200);
-  const host = oneLine(workerStatus.host || assignment.host, 24);
+  const needsHuman = needsPerson(ticket);
+  const host = oneLine(workerStatus.host || (needsHuman ? assignment.host : ''), 24);
   const run = sanitizeRun(workerStatus.run);
   const runLog = workerId ? runLogs.get(workerId) || null : null;
   const tree = treeFor(worktrees, treeIndex, worktree);
@@ -355,11 +332,11 @@ function pmItem(ticket, context) {
     worktree,
     worktreeRegistered: !!tree,
     branch,
-    head: tree ? tree.head || '' : '',
+    head: oneLine(last?.head || ticket.head, 64) || (tree ? tree.head || '' : ''),
     lastActivityAt: activity.at,
     activitySource: activity.source,
     idleMinutes: activity.at ? minutesBetween(activity.at, now) : null,
-    needsHuman: false,
+    needsHuman,
     landed: landedOf(branchFact(gitFacts, branch), '', gitFacts),
     changedFiles: branchFact(gitFacts, branch) ? branchFact(gitFacts, branch).changedFiles : null,
     blockedReason: '',
@@ -384,7 +361,7 @@ function legacyItem(id, task, context) {
   const worktree = oneLine(dispatch.worktree, 400);
   const branch = oneLine(dispatch.branch, 200);
   const mergeSha = oneLine(asObject(task.integration) && task.integration.mergeSha, 64);
-  const needsHuman = !!task.needsHuman || !!(last && last.needsHuman);
+  const needsHuman = needsPerson(task);
   const tree = treeFor(worktrees, treeIndex, worktree);
   const runLog = runLogs.get(key) || null;
   const activity = activityOf({ run: null, runLog, tree, now });
@@ -450,19 +427,18 @@ function laneOf(item) {
   const ack = item.ack;
   const ackedIssue = !!item.needsHuman && !!ack && ack.decision === 'issue';
   const ackedOk = !!item.needsHuman && !!ack && ack.decision === 'ok';
-  if (flags.archived) {
-    const closed = item.source === 'pm' ? PM_CLOSED.has(item.status) : item.status === '关闭';
-    if (closed) return 'closed';
-    if (item.needsHuman && !ackedOk) return ackedIssue ? 'blocked' : 'confirm';
-    return flags.landed ? 'landed' : 'closed';
-  }
+  // 1 归档优先：已完成/关闭的票一律算落地，needsHuman 与 blockedReason 都不能再翻案。
+  if (flags.archived) return 'landed';
   // 2 卡住：你说有问题 > 状态卡住 > 租约/心跳异常。
   if (ackedIssue) return 'blocked';
   if (flags.blocked) return 'blocked';
   // 3 进行中优先于落地与待确认：人明确在做的事不能因为分支状态显示成「已落地」。
   if (flags.working) return 'working';
   // 4 需要人看的项先进「等你确认」，是否已合入只做徽标，不能把它藏进「已落地」。
-  if (item.needsHuman && flags.submitted && !ackedOk) return 'confirm';
+  if (item.needsHuman) {
+    if (ackedOk) return 'landed';
+    if (flags.submitted) return 'confirm';
+  }
   // 5 其余按 git 事实与板面阶段归位。
   if (flags.landed && flags.submitted) return 'landed';
   if (flags.submitted) return 'review';
@@ -481,7 +457,7 @@ function badgesOf(item, lane) {
   if (lane === 'blocked' && item.ack && item.ack.decision === 'issue') push('你说有问题');
   // 租约过期只对「真在跑」的进行中/排队项有意义；21 条待确认都挂这个徽标纯粹是噪音。
   if (item.leaseExpired && (lane === 'working' || lane === 'queued')) push('租约过期');
-  if (lane !== 'landed' && lane !== 'closed' && item.idleMinutes !== null && item.idleMinutes > STUCK_IDLE_MINUTES) {
+  if (lane !== 'landed' && item.idleMinutes !== null && item.idleMinutes > STUCK_IDLE_MINUTES) {
     const hours = Math.max(1, Math.round(item.idleMinutes / 60));
     push(`${hours} 小时没动静`);
   }
@@ -590,7 +566,7 @@ function classifyWorktrees(trees, items) {
     else if (!referenced.has(key) && scratchName(base.name)) group = 'scratch';
     else group = 'orphan';
     base.cleanable = group === 'landed' && !leased && !tree.locked
-      && owners.every((item) => item.lane === 'landed' || item.lane === 'closed');
+      && owners.every((item) => item.lane === 'landed');
     if (base.cleanable) cleanable += 1;
     groups[group].push(base);
   }
@@ -749,7 +725,7 @@ function buildRadar(input = {}) {
   const uniqueLanes = lanes.map((lane) => ({
     ...lane,
     items: lane.items.filter((item) => {
-      const key = `${item.source}:${item.id}`;
+      const key = itemKey(item);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -789,10 +765,6 @@ function buildRadar(input = {}) {
       claude: external.length ? 'ok' : 'missing',
     },
   };
-}
-
-function itemKey(item) {
-  return `${item.source}:${item.id}`;
 }
 
 function eventTypeOf(fromLane, toLane) {

@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   const menu = document.getElementById('menu');
-  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = (s) => window.PetFormat.esc(s); // 共享格式化在 ../shared/format.js（petmenu.html 先于本脚本加载）
   let items = []; // 全部 menuitem 按钮（按 DOM 顺序；折叠子菜单里的行不算可聚焦）
   // tokens.css 的默认色（与 pet.js applyColors 的兜底同源）：--line/--text/--hint 缺省值。
   const TOKEN_DEFAULTS = ['#203170', '#536ba9', '#9fb0d9'];

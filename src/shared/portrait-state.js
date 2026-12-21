@@ -38,6 +38,9 @@
     'deepseek-classic': ['rest'], zcode: ['rest', 'retry'],
     mimo: ['rest'], hy: ['rest'], qwen: ['rest'], kimi: ['rest'], grok: ['rest'], qoder: ['rest'],
     codex: ['complete'], claude: ['signin'], gemini: ['working'],
+    'gemini-hydrogen': ['working'],
+    'gemini-carbon': ['working'],
+    'gemini-argon': ['working'],
   };
   function defaultSkin(character) { return character === 'deepseek' ? 'deepseek-classic' : character; }
   function supportsVariant(skin, variant) {
@@ -45,21 +48,32 @@
   }
   function supportsQuotaRest(character) { return supportsVariant(defaultSkin(character), 'rest'); }
 
-  function selectImage({ character, appearance, images, portrait, now }) {
-    const skin = character === 'deepseek' && appearance.deepseekSkin === 'chibi' && images['deepseek-chibi']
-      ? 'deepseek-chibi' : defaultSkin(character);
+  function geminiSkin(model) {
+    if (typeof model !== 'string') return '';
+    const id = model.replace(/\s*\[[^\]]*\]\s*$/, '').trim().split('/').pop();
+    const match = /^gemini-(?:\d+(?:[.-]\d+)*-)?(hydrogen|carbon|argon)(?:-\d{3,}|-preview)?$/i.exec(id);
+    return match ? 'gemini-' + match[1].toLowerCase() : '';
+  }
+
+  function selectImage({ character, appearance, images, portrait, now, portraitSkin }) {
+    let skin = defaultSkin(character);
+    if (character === 'deepseek' && appearance.deepseekSkin === 'chibi' && images['deepseek-chibi']) {
+      skin = 'deepseek-chibi';
+    } else if (character === 'gemini' && geminiSkin(portraitSkin) === portraitSkin && images[portraitSkin]) {
+      skin = portraitSkin;
+    }
     const customPath = (id) => {
       const configured = appearance.customImages?.[id];
       return configured && String(configured).replace(/\\/g, '/') === images[id] ? images[id] : null;
     };
     const custom = customPath(character) || customPath(skin);
     const base = custom || images[skin] || images[character] || images['deepseek-classic'];
-    const hasState = !custom && portrait?.expiresAt > now && supportsVariant(skin, portrait.variant);
+    const hasState = !custom && portrait?.expiresAt > now && supportsVariant(skin === 'antigravity' ? 'gemini' : skin, portrait.variant);
     const variant = hasState && images[skin + '-' + portrait.variant];
     return { src: variant || base, base };
   }
 
-  const api = { sourceFor, quotaVariant, supportsQuotaRest, selectImage };
+  const api = { sourceFor, quotaVariant, supportsQuotaRest, geminiSkin, selectImage };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.PetPortrait = api;
 })(typeof globalThis === 'object' ? globalThis : this);

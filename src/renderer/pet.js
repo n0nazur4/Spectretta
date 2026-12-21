@@ -46,15 +46,9 @@
   };
   const PEAK_TEXT = { default: ['高峰时段', '空闲时段'], liang: ['梁文峰', '梁文谷'], strong: ['!?峰峰?!', '!?谷谷?!'] };
 
-  function fmtMoney(value, unit) {
-    if (!Number.isFinite(value)) return '—';
-    const amount = Math.abs(value) >= 1000 ? value.toFixed(0) : value.toFixed(2);
-    if (unit === 'USD') return '$' + amount;
-    if (unit === 'CNY') return '¥' + amount;
-    if (/^[A-Z]{3}$/.test(unit)) return unit + ' ' + amount;
-    return unit ? amount + ' ' + unit : amount;
-  }
-  const fmtLeft = (sec) => { if (!Number.isFinite(sec)) return ''; const s = Math.max(0, sec); const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}天${h}h` : h ? `${h}h${m}m` : `${m}m`; };
+  // 共享格式化在 ../shared/format.js（pet.html 先于本脚本加载）；气泡沿用紧凑剩余时间口径。
+  function fmtMoney(value, unit) { return window.PetFormat.fmtMoney(value, unit); }
+  const fmtLeft = (sec) => window.PetFormat.fmtLeftCompact(sec);
   const pick = (a) => a[Math.floor(Math.random() * a.length)];
 
   function peakPage() {
@@ -170,7 +164,8 @@
     const { src, base } = window.PetPortrait.selectImage({
       character: ch, appearance: data.config.appearance, images,
       // 预览是临时角色，不能借用前台角色的休息/重试变体。
-      portrait: previewCharacter ? null : data.portrait, now: Date.now(),
+      portrait: previewCharacter ? null : data.portrait,
+      portraitSkin: previewCharacter ? null : data.portraitSkin, now: Date.now(),
     });
     if (ch === character && src === imgSrc) return;
     const characterChanged = ch !== character;
@@ -433,6 +428,76 @@
     return time ? '陈旧 ' + time : '记录时间未知';
   }
 
+  // T-347：调用质量信息页与当前中转标注（数据只在 callQuality 打开时下发）。
+  const QUALITY_APP_LABEL = { codex: 'Codex', zcode: 'ZCode', mcode: 'MiniMax Code', dsh: 'DSH', agy: 'Antigravity', antigravity: 'Antigravity', claude: 'Claude', gemini: 'Gemini', cursor: 'Cursor', kimi: 'Kimi', qoder: 'Qoder', deepseek: 'DeepSeek' };
+  const QUALITY_TOOL_APP = { codex: 'codex', zcode: 'zcode', claude: 'claude', gemini: 'gemini', antigravity: 'agy', deepseek: 'dsh', dsh: 'dsh', 'minimax-code': 'mcode', mcode: 'mcode' };
+  function qualityLabel(appType) {
+    const key = String(appType || '').toLowerCase();
+    return QUALITY_APP_LABEL[key] || String(appType || '');
+  }
+  function qualityWidth(text) {
+    let width = 0;
+    for (const ch of String(text)) width += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.5;
+    return width;
+  }
+  function fitQualityLine(text, max = 24) {
+    const value = String(text == null ? '' : text).trim();
+    if (qualityWidth(value) <= max) return value;
+    let out = '', width = 0;
+    for (const ch of value) {
+      const w = ch.codePointAt(0) >= 0x2e80 ? 1 : 0.5;
+      if (width + w > max - 0.5) break;
+      out += ch; width += w;
+    }
+    return out + '…';
+  }
+  // 当前工具在 CC Switch 里生效的是第三方中转时返回主机名；只用确定的信息：
+  // 路由明确匹配到该源时的 route.tool、provider.quotaTool，以及一一对应的三个类型。
+  function relayHostFor(provider, route) {
+    const relays = data.activeRelays;
+    if (!relays || typeof relays !== 'object') return '';
+    const candidates = [];
+    const mapTool = (tool) => tool && (QUALITY_TOOL_APP[tool] || tool);
+    if (route && route.mode === 'matched' && route.id === provider.id && route.tool) candidates.push(mapTool(route.tool));
+    if (provider.quotaTool) candidates.push(mapTool(provider.quotaTool));
+    const byType = { zhipu: 'zcode', 'zcode-plan': 'zcode', 'claude-oauth': 'claude', antigravity: 'agy' };
+    if (byType[provider.type]) candidates.push(byType[provider.type]);
+    for (const appType of candidates) {
+      if (!appType) continue;
+      const entry = relays[appType];
+      if (entry && typeof entry === 'object' && entry.isOfficial === false && typeof entry.host === 'string' && entry.host.trim()) return entry.host.trim();
+    }
+    return '';
+  }
+  // 标题行追加「 · 中转 host」后不得超过 24 个汉字宽度；超了先去掉主机名开头的 api./www.，还超就不追加。
+  function relayTitleSuffix(title, host) {
+    const base = String(title == null ? '' : title);
+    const full = ' · 中转 ' + host;
+    if (qualityWidth(base + full) <= 24) return base + full;
+    const shortHost = String(host || '').replace(/^(?:api|www)\./i, '');
+    if (shortHost && shortHost !== host) {
+      const short = ' · 中转 ' + shortHost;
+      if (qualityWidth(base + short) <= 24) return base + short;
+    }
+    return base;
+  }
+  function callQualityPage() {
+    const map = data.callQuality && typeof data.callQuality === 'object' ? data.callQuality : null;
+    if (!map) return null;
+    const keys = Object.keys(map).filter((key) => map[key] && typeof map[key] === 'object');
+    if (!keys.length) return null;
+    const activeTool = data.activity && data.activity.active;
+    const alias = activeTool ? (QUALITY_TOOL_APP[activeTool] || activeTool) : '';
+    const key = keys.find((k) => k === activeTool || k === alias) || keys[0];
+    const item = map[key];
+    const source = Array.isArray(item.lines)
+      ? item.lines.filter((line) => line && typeof line.t === 'string' && line.t.length > 0).slice(0, 3)
+      : [];
+    if (!source.length) return null;
+    const lines = source.map((line) => ({ ...line, t: fitQualityLine(line.t, 24) }));
+    return { pid: 'call-quality', lines };
+  }
+
   // 只有已确认的同一钱包可以共享余额。比较成功观测时间，失败重试时间不代表余额更新。
   function walletSnapshotOrder(candidate, previous, now) {
     const { observedAt } = window.PetUsage;
@@ -482,9 +547,15 @@
       }
     }
     const seenWallets = new Set();
+    const pageRanges = [];
+    let pendingRange = null;
     for (const p of ordered) {
+      if (pendingRange) { pageRanges.push({ id: pendingRange.id, start: pendingRange.start, end: out.length }); pendingRange = null; }
       const s = snapshots.get(p.id);
       if (!s) continue;
+      const pageStart = out.length;
+      pendingRange = { id: p.id, start: pageStart };
+      const relayHost = typeof relayHostFor === 'function' ? relayHostFor(p, route) : '';
       const current = toolTitle && p.id === currentId;
       const local = ['session-log', 'cli', 'local'].includes(s.source) && window.PetUsage.quotaSource(p, s);
       const name = [sourceName(p, current ? toolTitle : shortName(p)), local].filter(Boolean).join(' · ');
@@ -575,6 +646,26 @@
 
       // DeepSeek（DSH 模式）：额度后面紧跟峰谷时段页
       if (p.type === 'deepseek' && character === 'deepseek' && out.at(-1)?.pid === p.id) { const pk = peakPage(); if (pk) out.push(pk); }
+      if (relayHost) {
+        for (let i = pageStart; i < out.length; i++) {
+          const first = out[i] && out[i].lines && out[i].lines[0];
+          if (first && typeof first.t === 'string' && typeof relayTitleSuffix === 'function') {
+            first.t = relayTitleSuffix(first.t, relayHost);
+          }
+        }
+      }
+    }
+    if (pendingRange) pageRanges.push({ id: pendingRange.id, start: pendingRange.start, end: out.length });
+    const qualityPage = typeof callQualityPage === 'function' ? callQualityPage() : null;
+    if (qualityPage) {
+      // 调用数据页紧跟在当前工具那组额度页之后；没有当前工具时跟在第一个出了页的账号之后；都没有时排第一。
+      const withPages = pageRanges.filter((range) => range.end > range.start);
+      let insertAt = 0;
+      if (withPages.length) {
+        const currentRange = currentId ? withPages.find((range) => range.id === currentId) : null;
+        insertAt = (currentRange || withPages[0]).end;
+      }
+      out.splice(insertAt, 0, qualityPage);
     }
     if (!out.length) {
       const failedOfficial = host?.kind === 'exclusive' && (!route || route.mode === 'official')
@@ -1116,6 +1207,20 @@
     if (bubbleMode === 'info') refreshInfoPages(true);
   });
   // ---------- 数据 ----------
+  // 睡眠期间定时器可能暂停，先按当前时间清理过期速率，再确认合成帧确实继续推进。
+  let probeFrame;
+  window.pet.on('pet:probe-frame', (id) => {
+    if (probeFrame != null) cancelAnimationFrame(probeFrame);
+    if (document.hidden) return;
+    syncUsageBubble();
+    window.pet.send('pet:frame-pending', id);
+    probeFrame = requestAnimationFrame(() => {
+      probeFrame = requestAnimationFrame(() => {
+        probeFrame = null;
+        if (!document.hidden) window.pet.send('pet:frame-ready', id);
+      });
+    });
+  });
   window.pet.on('data', (d) => {
     const prevCharacter = character; data = d;
     const ap = d.config.appearance;

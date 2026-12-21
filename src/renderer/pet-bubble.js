@@ -45,6 +45,35 @@
     if (element.scrollWidth > available && allowWrap) element.style.whiteSpace = 'normal';
   }
 
+  // 随机台词都放在中间一栏，可能是可换行的 label，也可能是 amount。
+  // 用 max-content 实测整句（含标点和箭头），避免居中溢出时 scrollWidth 漏算左半边。
+  function fitShortCopy(unit) {
+    const copy = amount.textContent;
+    if (label.textContent || hint.textContent || amount.style.display === 'none' ||
+        !copy.trim() || copy.length > 12 || /[\r\n]/.test(copy) ||
+        amount.classList.contains('mid') || amount.classList.contains('small') || amount.classList.contains('hint') ||
+        bubble.classList.contains('notice') || bubble.classList.contains('compact')) return false;
+    const maxSize = 180 * unit;
+    text.dataset.short = '';
+    amount.style.removeProperty('white-space');
+    amount.style.fontSize = maxSize + 'px';
+    const available = text.clientWidth - 1;
+    const natural = amount.clientWidth;
+    // 达不到半档就让原有的多行排版接管，避免把长句挤成一行。
+    if (!natural || natural > available * 2) {
+      delete text.dataset.short;
+      return false;
+    }
+    if (natural > available) amount.style.fontSize = maxSize * available / natural + 'px';
+    return true;
+  }
+
+  function clearShortCopy() {
+    if (text.dataset.short === undefined) return;
+    delete text.dataset.short;
+    amount.style.removeProperty('font-size');
+  }
+
   function safeHeight(content, shape, unit) {
     const style = getComputedStyle(content);
     const centerX = parseFloat(style.left) / unit;
@@ -147,6 +176,7 @@
 
   function fitBubble() {
     markActions();
+    clearShortCopy();
     if (!bubble.classList.contains('open')) return;
     const isHandoff = bubble.classList.contains('handoff');
     const unit = bubble.clientWidth / 1026;
@@ -157,6 +187,7 @@
     const numeric = /^[\d.,+\-−¥$€£%eE\s]+$/u.test(amount.textContent);
     for (const element of priority) {
       element.style.removeProperty('--bubble-lines');
+      if (element === amount && !numeric && fitShortCopy(unit)) continue;
       const minimum = element === label || element === hint ? 0.66 : 0.76;
       // T-073：数值文本同样受可读下限约束（原为 0，长数字会被缩到接近 0px）。
       fitSingleLine(element, element === amount && numeric ? MIN_SCALE : minimum);
@@ -183,6 +214,8 @@
   let rollGuard = 0;
   function scheduleFit() {
     if (rolling) {
+      // 切到额度页时先撤掉短句样式，金额滚动期间无需重新测量。
+      clearShortCopy();
       clearTimeout(rollGuard);
       rollGuard = setTimeout(() => window.PetBubbleFit.resume(), 2000);
     }

@@ -106,7 +106,7 @@ test('only the settings document in the settings window main frame can invoke Do
     ROOT, path, pathToFileURL, ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
     settingsWin: { webContents: sender, isDestroyed: () => false }, homeDir: () => '',
     app: { isPackaged: false }, projectStatus: { cliPath: () => '', globalSchlenkCli: () => '' },
-    dotSetup: (_, enable) => enable,
+    dotSetup: (_, enable) => enable, bundledSkillManager: () => ({ isDisabled: () => false, isShared: () => false }),
   });
   for (const name of ['dot:enable', 'dot:status']) {
     const invoke = handlers.get(name);
@@ -178,4 +178,38 @@ test('already trusted enhanced Schlenk works before enable, with a read-only que
   queue.exec('DROP TABLE listeners');
   assert.equal(dotSetup(local).state, 'error');
   assert.equal(fs.existsSync(path.join(skill, 'spectretta.json')), false);
+});
+test('individual Dot switch survives restart and guards legacy enable without dropping trust', t => {
+  const { tmp, bundle, codex, skill, trust, options } = fixture(t);
+  const { createSkillManager } = require('../src/main/skill-manager');
+  const start = () => createSkillManager({
+    home: tmp, env: options.env, dotRoot: bundle, stateFile: path.join(tmp, 'bundled-skills.json'),
+  });
+  // Start with the pre-existing installation flow, including generated metadata and trust.
+  assert.equal(dotSetup(options, true).enabled, true);
+  assert.equal(fs.existsSync(codex), true);
+  const savedTrust = fs.readFileSync(trust, 'utf8');
+  const selection = { tool: 'codex', skill: 'dot' };
+  assert.equal(start().set({ ...selection, enabled: false }).ok, true);
+  assert.equal(fs.existsSync(skill), false);
+  const restarted = start();
+  assert.equal(restarted.isDisabled('codex', 'dot'), true);
+  assert.equal(dotSetup({ ...options, skillDisabled: restarted.isDisabled('codex', 'dot') }, true).state, 'disabled');
+  assert.equal(fs.existsSync(skill), false);
+  assert.equal(fs.readFileSync(trust, 'utf8'), savedTrust);
+  assert.equal(restarted.set({ ...selection, enabled: true }).ok, true);
+  assert.equal(dotSetup(options).enabled, true);
+  assert.equal(fs.readFileSync(trust, 'utf8'), savedTrust);
+});
+
+test('Dot trust failure rolls back skill deployment and keeps prior settings', t => {
+  const { tmp, bundle, skill, trust, options } = fixture(t);
+  write(trust, 'malformed');
+  const { createSkillManager } = require('../src/main/skill-manager');
+  const stateFile = path.join(tmp, 'bundled-skills.json');
+  const manager = createSkillManager({ home: tmp, env: options.env, dotRoot: bundle, stateFile });
+  assert.equal(manager.set({ tool: 'codex', skill: 'dot', enabled: true }).ok, false);
+  assert.equal(fs.existsSync(skill), false);
+  assert.equal(manager.isDisabled('codex', 'dot'), false);
+  assert.equal(fs.readFileSync(trust, 'utf8'), 'malformed');
 });

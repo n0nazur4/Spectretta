@@ -1,8 +1,6 @@
 'use strict';
 // 自定义 JSON 接口：给没有内置支持的工具用，按点路径（如 data.quota.used）取数
-const { base, num, fmtMoney } = require('./util');
-
-function pickPath(obj, p) { return String(p || '').split('.').filter(Boolean).reduce((o, k) => (o == null ? undefined : o[k]), obj); }
+const { base, num, fmtMoney, pickPath } = require('./util');
 
 function parse(p, d) {
   const balance = p.balancePath ? num(pickPath(d, p.balancePath), null) : null;

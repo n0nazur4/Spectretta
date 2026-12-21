@@ -5,23 +5,17 @@
 //   api : GET {base}/account/query_balance  base 默认 https://api.minimax.cn
 // 响应即使在 HTTP 200 里也可能带 base_resp.status_code（2049 无效 Key / 2062 无套餐 / 1004 未授权），
 // 必须检查。M Plan 积分（积分包/已到期订阅）没有 API-Key 查询接口，只能由用户手填 manualCredits 兜底。
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { requestRetry } = require('../http');
-const { base, num, fmtMoney, fmtCountdown } = require('./util');
+const { base, num, fmtMoney, fmtCountdown, normBase: normalizeBase } = require('./util');
+const discovery = require('../provider-discovery');
 
 const PLAN_BASE_CN = 'https://www.minimax.cn';
 const PLAN_BASE_INTL = 'https://www.minimax.io';
 const WALLET_BASE_CN = 'https://api.minimax.cn';
 
-// 用户从模板抄来的地址可能带 /v1、/anthropic 之类后缀；两个端点都只认站点根。
+// 用户从模板抄来的地址可能带 /v1 后缀；两个端点都只认站点根。
 function normBase(value, fallback) {
-  let text = String(value || '').trim();
-  if (!text) return fallback;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'https://' + text.replace(/^\/+/, '');
-  text = text.replace(/\/+$/, '').replace(/\/v1$/i, '').replace(/\/+$/, '');
-  return text || fallback;
+  return normalizeBase(value, { fallback, addScheme: true, suffixes: [/\/v1$/i] });
 }
 
 // 2062 不是“没额度”，而是“没有生效中的订阅窗口”；积分只能去控制台看。
@@ -253,32 +247,19 @@ async function fetchSnapshot(p, ctx) {
   return fetchPlan(s, p, manual);
 }
 
-function ruleApiKey(rule) {
-  const key = rule?.config?.access?.apiKey || rule?.config?.apiKey || rule?.apiKey;
-  return typeof key === 'string' && key.trim() ? key.trim() : '';
-}
-
 /**
  * 从 ZCode 的 providerRules 里找所有 MiniMax Key（只读，不打印 Key）。
  * m-plan 订阅按 CN/国际选不同端点；普通 minimax 规则按量钱包。同一 auth+Key 去重。
  * 没有可用规则返回空数组。
  */
 function detectFromZcode({ home } = {}) {
-  const root = typeof home === 'string' && home ? home : (process.env.USERPROFILE || os.homedir());
-  const file = path.join(root, '.zcode', 'v2', 'provider_config.json');
-  let config = null;
-  try { config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch (_) { return []; }
-  const rules = config?.config?.providerConfigRules?.providerRules;
-  if (!Array.isArray(rules)) return [];
   const found = [];
   const seen = new Set();
-  for (const rule of rules) {
+  for (const rule of discovery.readZcodeRules({ home })) {
     if (!rule || typeof rule !== 'object') continue;
-    const ids = [rule.providerId, rule.templateId]
-      .filter((value) => typeof value === 'string' && value.trim())
-      .map((value) => value.toLowerCase());
+    const ids = discovery.ruleIds(rule);
     if (!ids.some((value) => value.includes('minimax'))) continue;
-    const apiKey = ruleApiKey(rule);
+    const apiKey = discovery.ruleApiKey(rule);
     if (!apiKey) continue;
     const idText = ids.join(' ');
     const templateId = rule.templateId || rule.providerId || '';
@@ -310,11 +291,8 @@ function providerAuth(provider) {
   return resolveAuth(provider);
 }
 
-// 用户显式停用的源（墓碑 id）：主进程在补种前告知，命中的源只补 Key、不启用。
-let offIdsDefault = new Set();
-function setOffIds(ids) {
-  offIdsDefault = ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []);
-}
+const offIdsStore = discovery.createOffIdsHolder();
+function setOffIds(ids) { offIdsStore.set(ids); }
 
 /**
  * 幂等补种（支持 plan+api 多条）：
@@ -326,44 +304,26 @@ function setOffIds(ids) {
  */
 function seedProvider(providers, detected, offIds) {
   if (!Array.isArray(providers) || !detected) return false;
-  const off = offIds === undefined ? offIdsDefault : (offIds instanceof Set ? offIds : new Set(Array.isArray(offIds) ? offIds : []));
   const list = Array.isArray(detected) ? detected : [detected];
-  let changed = false;
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
-    const apiKey = typeof item.apiKey === 'string' ? item.apiKey.trim() : '';
-    if (!apiKey) continue;
-    const auth = item.auth === 'api' ? 'api' : 'plan';
-    const existing = providers.find((provider) => provider && provider.type === 'minimax' && providerAuth(provider) === auth);
-    if (existing) {
-      if (typeof existing.apiKey === 'string' && existing.apiKey.trim()) continue;
-      existing.apiKey = apiKey;
-      // 没有 Key 的默认模板不算用户主动停用；补 Key 与 Kimi API 一样同时启用。
-      // 墓碑里的源是用户显式停用过的：补 Key 也不启用。
-      if (!off.has(existing.id)) existing.enabled = true;
-      changed = true;
-      continue;
-    }
-    const baseUrl = item.baseUrl || (auth === 'plan' ? PLAN_BASE_CN : WALLET_BASE_CN);
-    const stem = auth === 'plan' ? 'minimax-plan' : 'minimax-api';
-    let id = stem;
-    let index = 2;
-    while (providers.some((provider) => provider && provider.id === id)) id = stem + '-' + index++;
-    providers.push({
-      id,
-      type: 'minimax',
-      name: auth === 'plan' ? 'MiniMax M Plan' : 'MiniMax API',
-      enabled: true,
-      character: 'minimax',
-      auth,
-      baseUrl,
-      apiKey,
-      warnPercent: 90,
-      lowBalance: auth === 'api' ? 5 : undefined,
-    });
-    changed = true;
-  }
-  return changed;
+  return discovery.seedDetected(providers, list, offIds === undefined ? offIdsStore.get() : offIds, {
+    matches: (existing, item) => existing.type === 'minimax' && providerAuth(existing) === (item.auth === 'api' ? 'api' : 'plan'),
+    fill: null,
+    create: (item, existingProviders) => {
+      const auth = item.auth === 'api' ? 'api' : 'plan';
+      return {
+        id: discovery.uniqueId(existingProviders, auth === 'plan' ? 'minimax-plan' : 'minimax-api'),
+        type: 'minimax',
+        name: auth === 'plan' ? 'MiniMax M Plan' : 'MiniMax API',
+        enabled: true,
+        character: 'minimax',
+        auth,
+        baseUrl: item.baseUrl || (auth === 'plan' ? PLAN_BASE_CN : WALLET_BASE_CN),
+        apiKey: typeof item.apiKey === 'string' ? item.apiKey.trim() : '',
+        warnPercent: 90,
+        lowBalance: auth === 'api' ? 5 : undefined,
+      };
+    },
+  });
 }
 
 module.exports = {

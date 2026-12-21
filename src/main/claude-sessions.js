@@ -19,6 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { normalizeWorkspace } = require('./session-reader');
+const { oneLine, asObject, readSlice } = require('./host-common');
 
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ACTIVE_MS = 30 * 60 * 1000;
@@ -40,17 +41,6 @@ const LEGACY_ACTIVE = new Set(['待认领', '进行中', '待验收', '已集成
 const readCache = new Map();
 const ticketCache = new Map();
 
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const chars = Array.from(text);
-  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
-}
-
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
-
 function numberOr(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : fallback;
@@ -62,21 +52,6 @@ function statOf(file) {
     return stat.isFile() ? stat : null;
   } catch (_) {
     return null;
-  }
-}
-
-function readSlice(file, start, length) {
-  if (length <= 0) return '';
-  let fd;
-  try {
-    fd = fs.openSync(file, 'r');
-    const buffer = Buffer.alloc(length);
-    const read = fs.readSync(fd, buffer, 0, length, Math.max(0, start));
-    return buffer.toString('utf8', 0, read);
-  } catch (_) {
-    return '';
-  } finally {
-    if (fd !== undefined) { try { fs.closeSync(fd); } catch (_) { /* 只读句柄 */ } }
   }
 }
 

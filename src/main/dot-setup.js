@@ -79,6 +79,36 @@ function register(file, previous, root) {
   }
 }
 
+function dotSkillSource(bundle) {
+  try {
+    if (!fs.lstatSync(bundle).isDirectory() || !verifyBundle(bundle)) throw new Error('invalid');
+    return path.join(fs.realpathSync(bundle), 'dot-skill');
+  } catch {
+    throw new Error('Dot 增强包校验失败，请检查安装文件。');
+  }
+}
+
+function writeDotMetadata(root, skill) {
+  fs.writeFileSync(path.join(skill, 'spectretta.json'), JSON.stringify({
+    execPath: process.execPath, cli: path.join(root, 'bin', 'team.mjs'),
+  }, null, 2), { flag: 'wx' });
+}
+
+function registerDotRoot(bundle, codex) {
+  const root = path.dirname(dotSkillSource(bundle));
+  checkSkillDirectory(path.join(codex, 'skills'));
+  const trust = path.join(codex, 'dot-pm-roots.json');
+  register(trust, readRoots(trust), root);
+}
+
+function checkSkillDirectory(directory) {
+  for (let dir = directory; ; dir = path.dirname(dir)) {
+    const entry = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) throw new Error('link');
+    if (path.dirname(dir) === dir) return;
+  }
+}
+
 function installSkill(root, skill) {
   const dir = path.dirname(skill);
   fs.mkdirSync(dir, { recursive: true });
@@ -87,9 +117,7 @@ function installSkill(root, skill) {
   try {
     fs.mkdirSync(path.join(stage, 'scripts'));
     for (const name of skillFiles) fs.copyFileSync(path.join(root, 'dot-skill', name), path.join(stage, name));
-    fs.writeFileSync(path.join(stage, 'spectretta.json'), JSON.stringify({
-      execPath: process.execPath, cli: path.join(root, 'bin', 'team.mjs'),
-    }, null, 2));
+    writeDotMetadata(root, stage);
     fs.renameSync(stage, skill);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
@@ -125,13 +153,18 @@ const messages = {
   error: '无法读取本机接单状态，请检查 Dot 队列和权限。',
 };
 
-function dotSetup({ bundle, activeCli, globalCli, home = os.homedir(), env = process.env }, enable = false) {
+function dotSetup({
+  bundle, activeCli, globalCli, home = os.homedir(), env = process.env, skillDisabled = false, skillReadOnly = false,
+}, enable = false) {
   const codex = env.CODEX_HOME || path.join(home, '.codex');
   const skill = path.join(codex, 'skills', 'dot');
   const trust = path.join(codex, 'dot-pm-roots.json');
   const queue = path.join(env.DOT_QUEUE_DIR || path.join(env.LOCALAPPDATA || home, 'CodexDotQueue'), 'tasks.sqlite');
   let enabled = false, schlenkVersion = '', cli = '';
   const result = (state, message = messages[state]) => ({ schlenkVersion, enhanced: !!schlenkVersion, enabled, state, message, cli });
+  if (!path.isAbsolute(codex)) return result('error', 'Codex 用户目录必须是绝对路径。');
+  if (skillDisabled && enable) return result('disabled', '已在随附技能中关闭 Dot，请在那里重新启用。');
+  if (skillReadOnly && enable) return result('error', 'Codex 技能目录为共享位置或由外部管理。');
   let previous;
   try { previous = readRoots(trust); }
   catch (e) { return result('error', e.message); }
@@ -154,18 +187,22 @@ function dotSetup({ bundle, activeCli, globalCli, home = os.homedir(), env = pro
       }
     }
     if (!fs.existsSync(bundle)) return result('missing');
-    try {
-      if (!fs.lstatSync(bundle).isDirectory() || !verifyBundle(bundle)) throw new Error('invalid');
-    } catch { return result('error', 'Dot 增强包校验失败，请检查安装文件。'); }
-    const root = fs.realpathSync(bundle);
+    let root;
+    try { root = path.dirname(dotSkillSource(bundle)); }
+    catch (error) { return result('error', error.message); }
     schlenkVersion = enhancedVersion(root);
     if (installed && (!hasSkill || !skillFiles.slice(1).every(name =>
       digest(path.join(skill, name)) === digest(path.join(root, 'dot-skill', name))))) {
       return result('error', '已有不同版本的 Dot 技能，已保留原文件。请先核对 Codex 的 skills/dot 目录。');
     }
     if (enable) {
+      checkSkillDirectory(path.dirname(skill));
       if (!installed) installSkill(root, skill);
-      register(trust, previous, root);
+      try { register(trust, previous, root); }
+      catch (error) {
+        if (!installed) fs.rmSync(skill, { recursive: true, force: true });
+        throw error;
+      }
     } else if (!installed || !previous.roots.some(item => same(item, root))) return result('disabled');
     enabled = true;
     cli = command(root);
@@ -175,4 +212,4 @@ function dotSetup({ bundle, activeCli, globalCli, home = os.homedir(), env = pro
   }
 }
 
-module.exports = { dotSetup };
+module.exports = { dotSetup, dotSkillSource, registerDotRoot, writeDotMetadata };

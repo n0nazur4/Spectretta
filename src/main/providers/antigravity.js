@@ -106,7 +106,7 @@ function runAgy(exe, args, timeoutMs = CLI_TIMEOUT_MS) {
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
-      env: process.env,
+      env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
     }, (error, stdout, stderr) => {
       if (error) {
         error.stdout = stdout;

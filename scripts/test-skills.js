@@ -290,3 +290,253 @@ test('a failed replacement restores the original and can be retried', (t) => {
   assert.deepEqual(treeFiles(retry.results[0].backups[0].path), { notes: 'preserve me' });
   assert.equal(fs.existsSync(path.join(path.dirname(dest), 'takeover')), false);
 });
+const { createSkillManager } = require('../src/main/skill-manager');
+
+function pmFixture(root) {
+  fs.mkdirSync(path.join(root, 'skill', 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.mkdirSync(path.join(root, 'bin'));
+  fs.writeFileSync(path.join(root, 'package.json'), '{"name":"schlenk"}');
+  fs.writeFileSync(path.join(root, 'bin', 'schlenk.mjs'), '');
+  fs.writeFileSync(path.join(root, 'skill', 'SKILL.md'), '# PM');
+  fs.writeFileSync(path.join(root, 'skill', 'scripts', 'team.mjs'), 'import "../../src/board.mjs";');
+  fs.writeFileSync(path.join(root, 'src', 'board.mjs'), 'console.log("fixture package");');
+}
+
+function managerFixture(t) {
+  const { home, source, dir } = fixture(t);
+  const globalPmRoot = path.join(dir, 'npm', 'node_modules', 'schlenk');
+  const pmRoot = path.join(dir, 'app', 'pm-cli');
+  const stateFile = path.join(dir, 'app', 'bundled-skills.json');
+  pmFixture(globalPmRoot);
+  pmFixture(pmRoot);
+  fs.mkdirSync(path.join(home, '.codex', 'skills'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.cursor', 'skills'), { recursive: true });
+  const options = { home, relayRoot: source, pmRoot, globalPmRoot, stateFile, env: {} };
+  return { options, home, source, globalPmRoot, pmRoot, stateFile,
+    start: () => createSkillManager(options) };
+}
+
+function skillRow(manager, tool, name) {
+  return manager.list().find(x => x.id === tool).skills.find(s => s.name === name);
+}
+
+function junction(from, to) {
+  fs.symlinkSync(from, to, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+test('switches are independent across tools and skills and survive recreation', t => {
+  const { start, home } = managerFixture(t);
+  const manager = start();
+  const handoff = { tool: 'codex', skill: 'handoff' };
+  assert.equal(fs.existsSync(path.join(home, '.codex', 'skills', 'handoff')), false);
+  assert.equal(manager.set({ ...handoff, enabled: true }).ok, true);
+  assert.equal(manager.set({ tool: 'cursor', skill: 'handoff', enabled: true }).ok, true);
+  assert.equal(manager.set({ tool: 'codex', skill: 'takeover', enabled: true }).ok, true);
+  assert.equal(start().set({ ...handoff, enabled: false }).ok, true);
+  const restarted = start();
+  assert.equal(restarted.isDisabled('codex', 'handoff'), true);
+  assert.equal(skillRow(restarted, 'codex', 'handoff').enabled, false);
+  assert.equal(skillRow(restarted, 'cursor', 'handoff').enabled, true);
+  assert.equal(skillRow(restarted, 'codex', 'takeover').enabled, true);
+  assert.equal(restarted.set({ ...handoff, enabled: true }).ok, true);
+  assert.equal(restarted.isDisabled('codex', 'handoff'), false);
+});
+
+test('app PM runs with its package dependencies and disabling leaves the package in place', t => {
+  const { pmRoot, start } = managerFixture(t);
+  const manager = start();
+  const selection = { tool: 'codex', skill: 'pm' };
+  assert.equal(manager.set({ ...selection, enabled: true }).ok, true);
+  const { execFileSync } = require('node:child_process');
+  const row = skillRow(manager, 'codex', 'pm');
+  assert.equal(row.enabled, true);
+  assert.equal(execFileSync(process.execPath, [path.join(row.path, 'scripts', 'team.mjs')], {
+    encoding: 'utf8',
+  }).trim(), 'fixture package');
+  assert.equal(start().set({ ...selection, enabled: false }).ok, true);
+  assert.equal(fs.existsSync(row.path), false);
+  assert.equal(fs.existsSync(path.join(pmRoot, 'skill', 'scripts', 'team.mjs')), true);
+});
+
+test('official Schlenk links pause and resume per tool without changing target or siblings', t => {
+  const { home, globalPmRoot, start, stateFile } = managerFixture(t);
+  const manager = start();
+  const original = path.join(globalPmRoot, 'skill');
+  const codex = path.join(home, '.codex', 'skills', 'pm');
+  const cursor = path.join(home, '.cursor', 'skills', 'pm');
+  junction(original, codex);
+  junction(original, cursor);
+  const alias = path.join(path.dirname(codex), 'schlenk');
+  const dangling = path.join(path.dirname(codex), 'project-team');
+  junction(original, alias);
+  junction(path.join(home, 'unknown'), dangling);
+  const aliasRaw = fs.readlinkSync(alias);
+  const raw = fs.readlinkSync(codex);
+  assert.equal(skillRow(manager, 'codex', 'pm').origin, 'schlenk');
+  assert.equal(skillRow(manager, 'codex', 'pm').canToggle, true);
+  const selection = { tool: 'codex', skill: 'pm' };
+  assert.equal(manager.set({ ...selection, enabled: false }).ok, true);
+  assert.equal(fs.existsSync(codex), false);
+  assert.equal(fs.existsSync(alias), false);
+  assert.equal(fs.lstatSync(dangling).isSymbolicLink(), true);
+  assert.equal(fs.realpathSync(cursor), original);
+  const restarted = start();
+  assert.equal(skillRow(restarted, 'codex', 'pm').origin, 'schlenk');
+  assert.equal(skillRow(restarted, 'codex', 'pm').enabled, false);
+  assert.equal(restarted.set({ ...selection, enabled: false }).ok, true);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, 'utf8'))['codex/pm'].restoreLink, raw);
+  fs.mkdirSync(codex);
+  fs.writeFileSync(path.join(codex, 'SKILL.md'), '# external');
+  assert.equal(restarted.set({ ...selection, enabled: true }).ok, false);
+  assert.equal(fs.readFileSync(path.join(codex, 'SKILL.md'), 'utf8'), '# external');
+  fs.rmSync(codex, { recursive: true });
+  assert.equal(restarted.set({ ...selection, enabled: true }).ok, true);
+  assert.equal(fs.readlinkSync(codex), raw);
+  assert.equal(fs.readlinkSync(alias), aliasRaw);
+  assert.equal(fs.readFileSync(path.join(original, 'SKILL.md'), 'utf8'), '# PM');
+});
+
+test('external same-name skill, modified copy, PM aliases and shared dirs remain untouched', t => {
+  const { home, options, globalPmRoot, pmRoot, start } = managerFixture(t);
+  const manager = start();
+  const selected = { tool: 'codex', skill: 'handoff' };
+  assert.equal(manager.set({ ...selected, enabled: true }).ok, true);
+  const manifest = path.join(skillRow(manager, 'codex', 'handoff').path, 'SKILL.md');
+  fs.writeFileSync(manifest, 'locally modified');
+  assert.equal(manager.set({ ...selected, enabled: true }).ok, false);
+  assert.equal(manager.set({ ...selected, enabled: false }).ok, false);
+  assert.equal(fs.readFileSync(manifest, 'utf8'), 'locally modified');
+  const skillsDir = path.join(home, '.codex', 'skills');
+  const pm = path.join(skillsDir, 'pm');
+  junction(path.join(pmRoot, 'skill'), pm);
+  assert.equal(skillRow(manager, 'codex', 'pm').canToggle, false, 'app only controls a link it installed');
+  assert.equal(manager.set({ tool: 'codex', skill: 'pm', enabled: false }).ok, false);
+  const cursor = path.join(home, '.cursor', 'skills');
+  junction(path.join(globalPmRoot, 'skill'), path.join(cursor, 'pm'));
+  junction(path.join(pmRoot, 'skill'), path.join(cursor, 'slk'));
+  assert.equal(skillRow(manager, 'cursor', 'pm').canToggle, false, 'an unrelated alias still exposes PM');
+  const shared = createSkillManager({ ...options, env: { CODEX_HOME: path.join(home, '.cursor') } });
+  assert.equal(skillRow(shared, 'codex', 'takeover').canToggle, false);
+  assert.equal(skillRow(shared, 'cursor', 'takeover').canToggle, false);
+});
+
+test('Antigravity toggles and restores only its dedicated official PM', t => {
+  const { home, globalPmRoot, start } = managerFixture(t);
+  const original = path.join(globalPmRoot, 'skill');
+  const root = path.join(home, '.gemini', 'config', 'skills');
+  const target = path.join(root, 'pm');
+  const shared = path.join(home, '.agents', 'skills', 'other');
+  const gemini = path.join(home, '.gemini', 'skills', 'other');
+  for (const dir of [root, shared, gemini]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [shared, gemini]) fs.writeFileSync(path.join(dir, 'SKILL.md'), '# Other');
+  junction(original, target);
+  const cursor = path.join(home, '.cursor', 'skills', 'pm');
+  junction(original, cursor);
+  const raw = fs.readlinkSync(target);
+  const manager = start();
+  const row = manager.list().find(tool => tool.id === 'antigravity');
+  assert.deepEqual(row.skills.map(skill => skill.name), ['pm']);
+  assert.equal(row.path, root);
+  assert.equal(row.skills[0].origin, 'schlenk');
+  assert.equal(row.skills[0].canToggle, true);
+  const selection = { tool: 'antigravity', skill: 'pm' };
+  assert.equal(manager.set({ ...selection, enabled: false }).ok, true);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(fs.realpathSync(cursor), original);
+  const restarted = start();
+  assert.equal(skillRow(restarted, 'antigravity', 'pm').enabled, false);
+  assert.equal(restarted.set({ ...selection, enabled: true }).ok, true);
+  assert.equal(fs.readlinkSync(target), raw);
+  for (const dir of [shared, gemini]) assert.equal(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'), '# Other');
+});
+
+test('Antigravity preserves overlapping shared or legacy PM and externally owned dedicated PM', t => {
+  const { home, globalPmRoot, pmRoot, start } = managerFixture(t);
+  const dedicated = path.join(home, '.gemini', 'config', 'skills');
+  fs.mkdirSync(dedicated, { recursive: true });
+  const target = path.join(dedicated, 'pm');
+  const official = path.join(globalPmRoot, 'skill');
+  junction(official, target);
+  const manager = start();
+  const selection = { tool: 'antigravity', skill: 'pm' };
+  for (const parts of [['.agents', 'skills', 'pm'], ['.gemini', 'antigravity-cli', 'skills', 'schlenk']]) {
+    const collision = path.join(home, ...parts);
+    fs.mkdirSync(path.dirname(collision), { recursive: true });
+    junction(official, collision);
+    assert.equal(skillRow(manager, 'antigravity', 'pm').canToggle, false);
+    assert.equal(manager.set({ ...selection, enabled: false }).ok, false);
+    assert.equal(fs.realpathSync(collision), official);
+    assert.equal(fs.realpathSync(target), official);
+    fs.unlinkSync(collision);
+  }
+  fs.unlinkSync(target);
+  junction(path.join(pmRoot, 'skill'), target);
+  assert.equal(skillRow(manager, 'antigravity', 'pm').canToggle, false);
+  assert.equal(manager.set({ ...selection, enabled: false }).ok, false);
+  assert.equal(fs.realpathSync(target), path.join(pmRoot, 'skill'));
+});
+
+test('failed switch restores the original location and leaves the saved state intact', t => {
+  const { home, globalPmRoot, stateFile, start } = managerFixture(t);
+  const original = path.join(globalPmRoot, 'skill');
+  const codex = path.join(home, '.codex', 'skills', 'pm');
+  junction(original, codex);
+  const alias = path.join(path.dirname(codex), 'schlenk');
+  junction(original, alias);
+  const manager = start();
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === stateFile) throw new Error('state is locked');
+    rename(from, to);
+  });
+  const selection = { tool: 'codex', skill: 'pm' };
+  assert.match(manager.set({ ...selection, enabled: false }).error, /state is locked/);
+  assert.equal(fs.realpathSync(codex), original);
+  assert.equal(fs.realpathSync(alias), original);
+  assert.equal(fs.existsSync(stateFile), false);
+  mock.mock.restore();
+  assert.equal(manager.set({ ...selection, enabled: false }).ok, true);
+});
+test('official npm Schlenk link remains manageable when npm links the package source', t => {
+  const { globalPmRoot, home, start } = managerFixture(t);
+  const checkout = path.join(path.dirname(globalPmRoot), 'checkout');
+  fs.renameSync(globalPmRoot, checkout);
+  junction(checkout, globalPmRoot);
+  const link = path.join(home, '.codex', 'skills', 'pm');
+  junction(path.join(globalPmRoot, 'skill'), link);
+  const alias = path.join(path.dirname(link), 'schlenk');
+  junction(path.join(checkout, 'skill'), alias);
+  const manager = start();
+  assert.equal(skillRow(manager, 'codex', 'pm').origin, 'schlenk');
+  assert.equal(manager.set({ tool: 'codex', skill: 'pm', enabled: false }).ok, true);
+  assert.equal(start().set({ tool: 'codex', skill: 'pm', enabled: true }).ok, true);
+  assert.equal(fs.realpathSync(link), path.join(checkout, 'skill'));
+  assert.equal(fs.readlinkSync(alias), path.join(checkout, 'skill'));
+});
+test('PM and its aliases may directly target the verified npm-linked checkout', t => {
+  const { globalPmRoot, home, start } = managerFixture(t);
+  const checkout = path.join(path.dirname(globalPmRoot), 'checkout');
+  fs.renameSync(globalPmRoot, checkout);
+  junction(checkout, globalPmRoot);
+  const toolSkills = path.join(home, '.codex', 'skills');
+  const main = path.join(toolSkills, 'pm');
+  const alias = path.join(toolSkills, 'schlenk');
+  const target = path.join(checkout, 'skill');
+  junction(target, main);
+  junction(target, alias);
+  const selection = { tool: 'codex', skill: 'pm' };
+  assert.equal(skillRow(start(), 'codex', 'pm').origin, 'schlenk');
+  assert.equal(start().set({ ...selection, enabled: false }).ok, true);
+  assert.equal(fs.existsSync(main), false);
+  assert.equal(fs.existsSync(alias), false);
+  assert.equal(start().set({ ...selection, enabled: true }).ok, true);
+  assert.equal(fs.readlinkSync(main), target);
+  assert.equal(fs.readlinkSync(alias), target);
+  fs.unlinkSync(globalPmRoot);
+  pmFixture(globalPmRoot);
+  assert.equal(skillRow(start(), 'codex', 'pm').canToggle, false);
+  assert.equal(start().set({ ...selection, enabled: false }).ok, false);
+  assert.equal(fs.readlinkSync(main), target);
+  assert.equal(fs.readlinkSync(alias), target);
+});

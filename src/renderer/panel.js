@@ -1,23 +1,22 @@
 'use strict';
 (function () {
   const $ = (s) => document.querySelector(s);
-  const fmtMoney = (v, cur) => (v === null || v === undefined || !Number.isFinite(v)) ? '—' : (cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : (/^[A-Z]{3}$/.test(cur) ? cur + ' ' : '')) + (Math.abs(v) >= 1000 ? v.toFixed(0) : v.toFixed(2));
-  const fmtLeft = (sec) => {
-    if (!Number.isFinite(sec) || sec <= 0) return '';
-    if (sec < 60) return '不到1分钟';
-    const minutes = Math.floor(sec / 60);
-    const hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
-    if (days) return days + '天' + (hours % 24 ? (hours % 24) + '小时' : '');
-    if (hours) return hours + '小时' + (minutes % 60 ? (minutes % 60) + '分' : '');
-    return minutes + '分钟';
-  };
-  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  // 共享格式化在 ../shared/format.js（panel.html 先于本脚本加载）。
+  const fmtMoney = (v, cur) => window.PetFormat.fmtMoneyCompact(v, cur);
+  const fmtLeft = (sec) => window.PetFormat.fmtLeft(sec);
+  const esc = (s) => window.PetFormat.esc(s);
   // 额度源徽标：官方 harness / 模型 API / 中转。只做静态 chip，颜色来自 tokens.css。
   const BADGE_TEXT = { official: '官方', api: 'API', relay: '中转' };
   const familyKind = (family) => family === 'harness' ? 'official' : (family === 'api' || family === 'relay') ? family : null;
   const srcBadge = (kind) => (BADGE_TEXT[kind] ? `<span class="src-badge" data-kind="${kind}">${BADGE_TEXT[kind]}</span>` : '');
-  // 这个源会不会渲染常规额度窗口行：合并「出路提示」行前先确认常规行真的在，
-  // 免得提示跟着消失（源被停用、只剩余额行、刷新出错都各自保留提示行）。
+  function quotaWindowExhausted(w) {
+    const left = window.PetUsage.remainingPercent(w);
+    return w.exhausted === true || (Number.isFinite(w.remaining) && w.remaining <= 0) || left === 0;
+  }
+  function showQuotaWindow(p, w) {
+    return w && !(p.type === 'zcode-plan' && w.key === 'mcp') && !quotaWindowExhausted(w);
+  }
+  // 提醒需要读取原始窗口，以便窗口隐藏后仍能显示到期或重置时间。
   const quotaWindowRows = (d, providerId) => {
     const p = (d.config.providers || []).find((x) => x.id === providerId);
     if (!p) return [];
@@ -29,7 +28,7 @@
     const official = p.type === 'gemini' && !s.relay && s.windows?.length;
     if (!official && window.PetUsage.isRelay(p, s)) return [];
     if (s.balance !== null && s.balance !== undefined) return [];
-    return (official && s.geminiModelWindows?.length ? s.geminiModelWindows : window.PetUsage.quotaWindows(p, s)) || [];
+    return official && s.geminiModelWindows?.length ? s.geminiModelWindows : window.PetUsage.quotaWindows(p, s);
   };
   const tokenColor = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const projectView = $('#project-view');
@@ -1844,6 +1843,7 @@
   function quotaWindowGroups(p, windows) {
     const groups = new Map();
     for (const [i, w] of windows.entries()) {
+      if (!showQuotaWindow(p, w)) continue;
       const scope = windowScope(p, w) || 'window:' + i;
       if (!groups.has(scope)) groups.set(scope, []);
       groups.get(scope).push({ w, i });
@@ -1956,18 +1956,21 @@
     for (const c of d.giftClaims || []) {
       const stuck = c.kind === 'stuck';
       const wins = stuck ? quotaWindowRows(d, c.providerId) : [];
-      const win = wins.find((x) => (x.key || x.group || '') === (c.windowKey || ''));
+      const win = wins.find((x) => x && (x.key || x.group || '') === (c.windowKey || ''));
       // 出路文案在才合并进常规额度行；升级前的旧登记没有文案，提示行留着，别把出路吞掉。
       if (win && c.advice) {
         // 同一个组窗口可能有多行（gemini 官方模型窗口）：已读入口只挂该组 usedPercent 最高的那一行，
         // 其余同组行只留出路文案，免得点了没用完的行也停掉提醒、还多一个 Tab 停靠点。
         let idx = -1;
         for (let i = 0; i < wins.length; i++) {
-          if ((wins[i].key || wins[i].group || '') !== (c.windowKey || '')) continue;
+          const w = wins[i];
+          if (!w || (w.key || w.group || '') !== (c.windowKey || '')) continue;
           if (idx < 0 || (Number(wins[i].usedPercent) || 0) > (Number(wins[idx].usedPercent) || 0)) idx = i;
         }
-        stuckClaim.set(c.providerId + '|' + (win.key || win.group || ''), { claim: c, idx });
-        continue;
+        const p = (d.config.providers || []).find(p => p.id === c.providerId);
+        const show = showQuotaWindow(p, wins[idx]);
+        stuckClaim.set(c.providerId + '|' + (win.key || win.group || ''), { claim: c, idx: show ? idx : -1 });
+        if (show) continue;
       }
       const val = stuck
         ? (c.resetsAt > nowSec ? fmtLeft(c.resetsAt - nowSec) + '后' + (c.resetsAtLabel || (win && win.resetsAtLabel) || '重置') : '点击知道了')
@@ -1975,7 +1978,7 @@
       rows.push(infoRow('claim:' + c.key, 'row claim ' + (stuck ? 'claim-stuck' : 'claim-gift'),
         (stuck ? '💡' : '🎁') + ' ' + esc(c.providerName) + ' ' + (stuck ? esc(c.label) + '用完了' : '待领取'),
         { cls: 'v', html: val },
-        { 'data-claim': c.key, title: '点一下标记已读，停止提醒', role: 'button', tabindex: '0' }));
+        { 'data-claim': c.key, title: [c.advice, '点一下标记已读，停止提醒'].filter(Boolean).join(' · '), role: 'button', tabindex: '0' }));
     }
     const visible = (d.config.providers || []).filter(p => d.quotaProviderIds ? d.quotaProviderIds.includes(p.id) : p.enabled);
     const sites = new Map();
@@ -2013,13 +2016,21 @@
           s.stale ? { title: window.PetUsage.staleNote(s, p) } : {}));
         continue;
       }
+      if (p.type === 'zcode-plan' && s.extra?.billingEmpty) {
+        rows.push(infoRow(rowKey + ':billing', 'row', badge + esc(p.name) + ' 套餐余额',
+          { cls: 'v', html: '暂无条目' }, { title: 'ZCode 官方账单未返回套餐或余额条目' }));
+      }
       const windows = quotaWindowRows(d, p.id);
       const geminiOfficial = p.type === 'gemini' && !s.relay;
-      const packs = p.type === 'qoder' ? (s.extra?.dedicated || []).filter(q => q?.available && Number.isFinite(q.remaining)) : [];
-      if (p.type === 'qoder' && s.extra?.addOn?.available && Number.isFinite(s.extra.addOn.remaining)) {
+      const packs = p.type === 'qoder' ? (s.extra?.dedicated || []).filter(q => q?.available && q.remaining > 0 && Number.isFinite(q.remaining)) : [];
+      if (p.type === 'qoder' && s.extra?.addOn?.available && s.extra.addOn.remaining > 0 && Number.isFinite(s.extra.addOn.remaining)) {
         packs.unshift({ ...s.extra.addOn, name: '加量包' });
       }
-      for (const [scope, group] of quotaWindowGroups(p, windows)) {
+      const appendPacks = (key, prefix = '') => packs.forEach((q, i) => rows.push(infoRow(key + ':pack:' + i, 'row q-detail',
+        prefix + esc(q.name || '专属包'), { cls: 'v', html: '剩 ' + q.remaining.toLocaleString() })));
+      const groups = quotaWindowGroups(p, windows);
+      if (!groups.size) appendPacks(rowKey, badge + esc(p.name) + ' ');
+      for (const [scope, group] of groups) {
         const detailKey = rowKey + ':' + scope;
         const canExpand = group.length > 1 || packs.length > 0;
         const open = expandedQuota.has(detailKey);
@@ -2057,8 +2068,7 @@
             { cls: 'v' + (exhausted ? ' exhausted' : hot ? ' hot' : ''), html: esc(value) + (detail ? ' <span class="k">' + esc(detail) + '</span>' : '') }, attrs));
           if (action) rows.push(infoRow(rowKey + ':ack:' + i, 'row q-detail', action));
         }
-        if (open) packs.forEach((q, i) => rows.push(infoRow(rowKey + ':pack:' + i, 'row q-detail',
-          esc(q.name || '专属包'), { cls: 'v', html: '剩 ' + q.remaining.toLocaleString() })));
+        if (open) appendPacks(detailKey);
       }
     }
     syncInfo($('#info'), rows.length ? rows : [infoRow('empty', 'row', visible.length ? '暂无额度数据' : '还没有启用的数据源', null)]);

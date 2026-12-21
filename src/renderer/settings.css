@@ -166,11 +166,58 @@ dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .provider-config { margin: 0 0 4px 26px; }
 button:disabled { cursor: wait; opacity: .6; }
 .card,.prov { box-shadow: none; }
-/* 接手技能：每行一个工具，路径可点选复制 */
-.skill-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius-md);margin:6px 0;background:var(--color-field)}
-.skill-row code{padding:2px 6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
-.skill-row .hint{margin:0;white-space:nowrap;margin-left:auto}
-.skill-row button{margin-left:4px}
+.settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.settings-actions > :is(a, button) {
+  max-width: 100%;
+  min-height: calc(var(--space-4) * 2);
+  height: auto;
+  padding: var(--space-1) var(--space-3);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-actions > a { display: inline-flex; align-items: center; color: var(--text); }
+.component-actions { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); }
+.skill-heading { flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
+.skill-heading h1, .skill-group h2, .skill-group ul { margin: 0; }
+#skill-msg { overflow-wrap: anywhere; }
+#skill-msg:empty { display: none; }
+.skill-group-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.skill-group-note { margin: var(--space-2) 0 0; }
+.skill-group ul { list-style: none; padding: 0; }
+.skill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--border);
+  padding: var(--space-2) 0;
+}
+.skill-row:first-child { margin-top: var(--space-3); }
+.skill-row:last-child { padding-bottom: 0; }
+.skill-tool-info { flex: 1 1 12rem; min-width: 0; }
+.skill-tool-info strong, .skill-status { display: block; }
+.skill-status { font-size: var(--font-size-sm); color: var(--muted); }
+.skill-path { display: none; margin-top: var(--space-1); color: var(--muted); overflow-wrap: anywhere; max-width: 100%; }
+#skill-tools.show-skill-paths .skill-path { display: inline-block; }
+.skill-error { color: var(--err); font-size: var(--font-size-sm); margin: var(--space-1) 0 0; overflow-wrap: anywhere; }
+.card .skill-switch { margin: 0; gap: var(--space-2); }
+.skill-switch input[type=checkbox] {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border: 1px solid var(--hint);
+  border-radius: var(--radius-pill);
+  background: var(--color-soft);
+}
+.skill-switch input::before { content: ''; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); }
+.skill-switch input:checked { background: var(--text); border-color: var(--text); }
+.skill-switch input:checked::before { justify-self: end; background: var(--color-surface); }
+.skill-switch input:disabled { opacity: .55; }
+.card .skill-switch:has(input:disabled), .skill-switch input:disabled { cursor: default; }
+#skill-tools[aria-busy=true] .skill-actions { opacity: .55; }
 
 /* 首启向导：盖住主区域，侧栏暂时只读 */
 body.wizard-open #nav{opacity:.45;pointer-events:none}
@@ -208,6 +255,7 @@ body.wizard-open #nav{opacity:.45;pointer-events:none}
 @media(max-width: 540px) {
   body { flex-direction: column; } #nav { width: 100%; max-height: 45vh; padding: 6px 10px; }
   #nav .nav-scroll { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 4px; padding-top: 0; }
+  #nav .nav-label { display: none; }
   #nav .brand { grid-column: 1/-1; padding: 0 8px 8px; } #nav .brand small { display: none; }
   #nav a { padding: 7px; font-size: var(--font-size-sm); } #nav a.active::before { display: none; }
   .nav-foot { flex-direction: row; gap: 10px; align-items: center; }.nav-foot #save { width: auto; flex-shrink: 0; }
@@ -259,11 +307,20 @@ body.wizard-open #nav{opacity:.45;pointer-events:none}
 .import-action .hint { margin: 0; font-size: var(--font-size-sm); }
 .import-action a { color: var(--text); }
 #import-accounts, #import-tools { margin-bottom: 8px; }
+
+/* 原内联在 settings.html 的宽度与间距，移入样式表保持视觉不变 */
+#tab-components [data-q="model"] { width: 160px; }
+#tab-components [data-q="intervalHours"], #tab-components [data-q="perCharacter"], #tab-components [data-q="keep"] { width: 60px; }
+#tab-notify [data-n="quietHours"] { width: 120px; }
+.quips-actions { display: flex; gap: 8px; align-items: center; }
+.hint.inline-hint { margin: 0; }
 #tab-import { overflow-wrap: anywhere; }
 #tab-import .page-heading, .dot-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
-#tab-import .page-heading > *, .dot-heading > *, .dot-guide .toolbar { margin: 0; }
+#tab-import .page-heading > *, .dot-heading > * { margin: 0; }
 .dot-heading { margin-bottom: 8px; }
-.dot-guide [role=status] { margin-bottom: 10px; }
+.dot-guide [role=status] { margin-bottom: var(--space-2); }
+.dot-guide code { overflow-wrap: anywhere; }
+#dot-copy-result { margin: var(--space-2) 0 0; }
 .dot-guide p:empty { display: none; }
 #dot-enable { background: var(--line); color: var(--color-surface); border-color: var(--line); }
 #dot-enable:hover { opacity: .86; }

@@ -11,8 +11,8 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)
 ![Framework](https://img.shields.io/badge/Electron-44.x-47848F?style=flat-square)
 ![Node](https://img.shields.io/badge/Node-%3E%3D22.12-339933?style=flat-square)
-![Version](https://img.shields.io/badge/Candidate-2.0.48-6E56CF?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-1060%20passing-2EA043?style=flat-square)
+![Version](https://img.shields.io/badge/Version-2.0.48-6E56CF?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-1303%20passing-2EA043?style=flat-square)
 
 [功能预览](#界面与功能预览) · [角色立绘](#角色立绘与互动差分) · [支持矩阵](#支持的工具与额度源矩阵) · [架构原理](#系统架构与工作流) · [安装与使用](#安装首次配置与在线更新) · [源码构建](#从源码运行目录结构与构建测试)
 
@@ -37,7 +37,7 @@
 
 ### 1. 桌宠额度气泡与状态差分
 
-单击桌宠弹出额度气泡，可翻页查看不同来源的快照与每小时消耗估算。对应源额度耗尽时，角色切换至休息立绘。
+单击桌宠弹出额度气泡，可翻页查看不同来源的快照与每小时消耗估算。对应源额度耗尽时，仅支持休息差分的角色会切换至休息立绘。
 
 <table>
   <tr>
@@ -51,7 +51,7 @@
     </td>
     <td align="center" width="33%">
       <img src="docs/images/pet-rest.png" width="240" alt="额度用尽休息差分" /><br />
-      <sub><b>耗尽休息差分</b><br />额度归零时自动切至休息形态</sub>
+      <sub><b>耗尽休息差分</b><br />支持休息差分的角色在额度归零时切换</sub>
     </td>
   </tr>
 </table>
@@ -59,19 +59,6 @@
 ### 2. 多 Agent 值守条与任务悬停卡
 
 桌宠旁的值守条会汇聚各工具与 Schlenk 协作会话的实时状态；悬停头像即可查看所属工单可读名称、当前模型、关联额度源与待验收提示。
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/charrail-working.png" width="380" alt="多角色值守条" /><br />
-      <sub><b>多角色值守条</b> · 展示工单进度、速率与折叠计数</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/charrail-hover.png" width="260" alt="值守条悬停工单卡" /><br />
-      <sub><b>悬停工单卡片</b> · 高亮待确认工单与最近活动时间</sub>
-    </td>
-  </tr>
-</table>
 
 ### 3. 项目驾驶舱、会话转接与模块化设置
 
@@ -96,42 +83,83 @@
 
 ## 角色立绘与互动差分
 
-内置多套 AI 工具/模型专属角色，并支持按工作状态切换差分（工作中 / 完成 / 重试 / 额度耗尽休息）与揉头互动动画：
+内置角色会随当前工具与模型切换。DeepSeek 提供经典与 Q 版两套常态立绘；除 Gemini 系外共展示 15 款常态角色。Gemini 另有通用、氢、碳、氩四套，各自带常态与工作图。额度耗尽、完成、待登录、重试等工作状态只切换对应差分。外观设置中的自定义立绘优先于内置图。
 
 <table>
   <tr>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/deepseek-classic@256.webp" width="84" alt="DeepSeek" /><br /><sub><b>DeepSeek</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/codex@256.webp" width="84" alt="Codex" /><br /><sub><b>Codex</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/claude@256.webp" width="84" alt="Claude" /><br /><sub><b>Claude</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/gemini@256.webp" width="84" alt="Gemini / Antigravity" /><br /><sub><b>Gemini / Antigravity</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/zcode@256.webp" width="84" alt="ZCode" /><br /><sub><b>ZCode</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/kimi@256.webp" width="84" alt="Kimi" /><br /><sub><b>Kimi</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/deepseek-classic@256.webp" width="84" alt="鲸鱼娘 · DeepSeek 经典" /><br /><sub><b>鲸鱼娘 · DeepSeek</b><br />经典</sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/deepseek-chibi@256.webp" width="84" alt="Q 版鲸鱼娘 · DeepSeek" /><br /><sub><b>鲸鱼娘 · DeepSeek</b><br />Q 版</sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/codex@256.webp" width="84" alt="龙娘 · Codex" /><br /><sub><b>龙娘 · Codex</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/claude@256.webp" width="84" alt="Claude 娘" /><br /><sub><b>Claude 娘</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/zcode@256.webp" width="84" alt="ZCode 黑狐娘 · 智谱 GLM" /><br /><sub><b>黑狐娘 · ZCode</b></sub></td>
   </tr>
   <tr>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/qoder@256.webp" width="84" alt="Qoder" /><br /><sub><b>Qoder</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/minimax@256.webp" width="84" alt="MiniMax" /><br /><sub><b>MiniMax</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/grok@256.webp" width="84" alt="Cursor / Grok" /><br /><sub><b>Cursor / Grok</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/qwen@256.webp" width="84" alt="Qwen" /><br /><sub><b>Qwen</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/seed@256.webp" width="84" alt="Trae / Seed" /><br /><sub><b>Trae / Seed</b></sub></td>
-    <td align="center" width="16.6%"><img src="assets/characters/tiers/mistral@256.webp" width="84" alt="Mistral" /><br /><sub><b>Mistral</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/qwen@256.webp" width="84" alt="千问娘 · Qwen" /><br /><sub><b>千问娘 · Qwen</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/kimi@256.webp" width="84" alt="Kimi 娘 · 月之暗面" /><br /><sub><b>Kimi 娘</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/grok@256.webp" width="84" alt="Grok 娘 · xAI" /><br /><sub><b>Grok 娘 · xAI</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/mimo@256.webp" width="84" alt="MiMo 娘 · 小米" /><br /><sub><b>MiMo 娘 · 小米</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/hy@256.webp" width="84" alt="混元娘 · HY" /><br /><sub><b>混元娘 · HY</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="20%"><img src="assets/characters/tiers/minimax@256.webp" width="84" alt="MiniMax 娘 · 稀宇科技" /><br /><sub><b>MiniMax 娘</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/llama@256.webp" width="84" alt="羊驼娘 · Llama" /><br /><sub><b>羊驼娘 · Llama</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/mistral@256.webp" width="84" alt="法棍猫娘 · Mistral" /><br /><sub><b>法棍猫娘 · Mistral</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/qoder@256.webp" width="84" alt="Qoder 娘" /><br /><sub><b>Qoder 娘</b></sub></td>
+    <td align="center" width="20%"><img src="assets/characters/tiers/seed@256.webp" width="84" alt="豆包 · Seed" /><br /><sub><b>豆包 · Seed</b></sub></td>
   </tr>
 </table>
+
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini@256.webp" width="84" alt="哈基米 · Gemini 通用" /><br /><sub><b>哈基米 · Gemini</b><br />通用 · 常态</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-hydrogen@256.webp" width="84" alt="哈基米 · Gemini 氢 Hydrogen" /><br /><sub><b>哈基米 · Gemini</b><br />氢 · Hydrogen</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-carbon@256.webp" width="84" alt="哈基米 · Gemini 碳 Carbon" /><br /><sub><b>哈基米 · Gemini</b><br />碳 · Carbon</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-argon@256.webp" width="84" alt="哈基米 · Gemini 氩 Argon" /><br /><sub><b>哈基米 · Gemini</b><br />氩 · Argon</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-working@256.webp" width="84" alt="哈基米 · Gemini 通用工作中" /><br /><sub><b>哈基米 · Gemini</b><br />通用 · 工作中</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-hydrogen-working@256.webp" width="84" alt="哈基米 · Gemini 氢 Hydrogen 工作中" /><br /><sub><b>哈基米 · Gemini</b><br />氢 · 工作中</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-carbon-working@256.webp" width="84" alt="哈基米 · Gemini 碳 Carbon 工作中" /><br /><sub><b>哈基米 · Gemini</b><br />碳 · 工作中</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/gemini-argon-working@256.webp" width="84" alt="哈基米 · Gemini 氩 Argon 工作中" /><br /><sub><b>哈基米 · Gemini</b><br />氩 · 工作中</sub></td>
+  </tr>
+</table>
+
+- 额度耗尽时，仅经典 DeepSeek、ZCode、千问、Kimi、Grok、Qoder、混元、MiMo 等支持休息差分的角色会切到休息立绘；Q 版 DeepSeek 等没有对应差分的角色保持常态。
+- Gemini CLI 只有在会话能可靠识别到氢、碳或氩模型时，才切换对应皮肤；识别不清时回退通用哈基米。
+- Antigravity 默认共用通用 Gemini 的常态与工作两张图，额度与 Gemini CLI 独立。
+- 在支持按模型识别的同一工具内，三种不同活跃模型稳定后，改为按该工具自身角色显示。
+- 外观设置可为角色替换本机自定义立绘；自定义图优先于内置立绘和状态差分。DeepSeek 也可在经典与 Q 版之间切换。右键菜单、提示气泡配色与当前角色主题联动。
 
 <details>
 <summary>展开查看状态差分与揉头互动 GIF 示例</summary>
 <br />
 <table>
   <tr>
-    <td align="center" width="20%"><img src="assets/characters/tiers/gemini-working@256.webp" width="84" alt="工作中差分" /><br /><sub><b>工作中</b> · gemini-working</sub></td>
-    <td align="center" width="20%"><img src="assets/characters/tiers/codex-complete@256.webp" width="84" alt="完成差分" /><br /><sub><b>完成提示</b> · codex-complete</sub></td>
-    <td align="center" width="20%"><img src="assets/characters/tiers/zcode-rest@256.webp" width="84" alt="休息差分" /><br /><sub><b>额度耗尽</b> · zcode-rest</sub></td>
-    <td align="center" width="20%"><img src="assets/characters/rub-deepseek.gif" width="84" alt="揉头互动 DeepSeek" /><br /><sub><b>揉头互动</b> · DeepSeek</sub></td>
-    <td align="center" width="20%"><img src="assets/characters/rub-codex.gif" width="84" alt="揉头互动 Codex" /><br /><sub><b>揉头互动</b> · Codex</sub></td>
+    <td align="center" width="33%"><img src="assets/characters/tiers/codex-complete@256.webp" width="84" alt="龙娘 · Codex 完成提示" /><br /><sub><b>完成提示</b><br />Codex</sub></td>
+    <td align="center" width="33%"><img src="assets/characters/tiers/claude-signin@256.webp" width="84" alt="Claude 娘待登录" /><br /><sub><b>待登录</b><br />Claude</sub></td>
+    <td align="center" width="33%"><img src="assets/characters/tiers/zcode-retry@256.webp" width="84" alt="ZCode 黑狐娘额度查询重试" /><br /><sub><b>重试</b><br />ZCode</sub></td>
   </tr>
 </table>
-
-- 支持在外观设置中为任意角色替换本机自定义立绘图片。
-- 当同时活跃 3 个及以上模型时，自动切至 Harness 形态立绘；右键菜单、提示气泡配色与当前角色主题联动。
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="assets/characters/tiers/deepseek-classic-rest@256.webp" width="84" alt="鲸鱼娘 · DeepSeek 经典休息" /><br /><sub><b>休息</b><br />DeepSeek 经典</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/zcode-rest@256.webp" width="84" alt="ZCode 黑狐娘休息" /><br /><sub><b>休息</b><br />ZCode</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/qwen-rest@256.webp" width="84" alt="千问娘 · Qwen 休息" /><br /><sub><b>休息</b><br />Qwen</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/kimi-rest@256.webp" width="84" alt="Kimi 娘休息" /><br /><sub><b>休息</b><br />Kimi</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="assets/characters/tiers/grok-rest@256.webp" width="84" alt="Grok 娘休息" /><br /><sub><b>休息</b><br />Grok</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/qoder-rest@256.webp" width="84" alt="Qoder 娘休息" /><br /><sub><b>休息</b><br />Qoder</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/hy-rest@256.webp" width="84" alt="混元娘 · HY 休息" /><br /><sub><b>休息</b><br />混元 HY</sub></td>
+    <td align="center" width="25%"><img src="assets/characters/tiers/mimo-rest@256.webp" width="84" alt="MiMo 娘 · 小米休息" /><br /><sub><b>休息</b><br />MiMo</sub></td>
+  </tr>
+</table>
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="assets/characters/rub-deepseek.gif" width="84" alt="揉头互动 · 鲸鱼娘 DeepSeek" /><br /><sub><b>揉头互动</b><br />DeepSeek</sub></td>
+    <td align="center" width="50%"><img src="assets/characters/rub-codex.gif" width="84" alt="揉头互动 · 龙娘 Codex" /><br /><sub><b>揉头互动</b><br />Codex</sub></td>
+  </tr>
+</table>
 
 </details>
 
@@ -157,7 +185,7 @@
 - 在 **设置 → 接手与转接** 中，可按工具逐项部署、校验或修复 `handoff` / `takeover` 技能，并严格保留由外部工具托管的技能目录或链接。
 
 ### 4. Schlenk 多 Agent 协作与项目面板
-- 驾驶舱分为 **等你确认、待验收、正在做、排队、已落地、已结束、卡住** 七条泳道。仅指派且没有执行证据的工单留在排队，关闭或取消的工单归入已结束。人工确认和代码合入分别记录。
+- 驾驶舱分为 **等你确认、待管理员验收、正在做、排队、已落地、卡住** 六条泳道。仅指派且没有执行证据的工单留在排队，关闭或取消的工单归入已落地。人工确认和代码合入分别记录。
 - 随包提供完整的 **Schlenk 0.5.1** 官方发行包。桌宠旁值守条支持展示 Codex GPT 子会话芯片，并优先绑定精确可读工单标题。
 - 提供 **驾驶舱 / 血统 / 任务树 / 架构图** 四视图及独立窗口模式；支持切换不同项目目录，所有确认、反馈和异步刷新严格绑定到当前项目，避免切换项目时旧结果串入。
 
@@ -299,8 +327,10 @@ Windows 基础安装包随附以下组件并支持在 **设置 → 扩展组件*
 - 自动选择会比较内置版和 Windows 用户级 npm 全局版，选择版本较高的一份。同版优先全局版，以保留本机的 Dot 等增强适配。需要指定其他入口时，可在设置中填写绝对路径，或设置 `TEAM_PM_CLI`。设置里的自定义路径优先。
 
 ### 在线更新与升级
-- 在 **设置 → 关于** 中可手动检查更新，打包版后台也会定期静默检查；下载完成后桌面气泡提示，点击 **重启并安装** 即可静默完成升级。
-- Windows 覆盖升级沿用原有安装目录、用户数据目录、已保存配置与开机自启设置。启动时会校验并补齐缺失或不匹配的随包组件，保留已有开关。要持续停用组件，请在设置里关闭它。
+- 在 **设置 → 关于** 中可手动检查更新，打包版后台也会定期静默检查。检查更新不会自动下载；你确认下载并完成后，桌宠会静默安装并重启，无需再点安装。点下载时若设置页有未保存更改，会先保存，保存失败则留在设置页。转接进行中、设置页仍有未保存更改或正在下载时，会等空闲后再装。若配置未能保存，不会反复写盘，保存成功后会继续安装。普通退出不会因为已下载的更新而自动安装。
+- 覆盖安装或外部更新只会请求**同一安装目录、同一配置**的桌宠正常退出：打包程序支持 `--quit-for-update`。没有实例时该参数立即退出，不开窗、不读写配置。`--restart` 会正常保存后重启一次，且不会把重启参数传给新进程。`--data-dir=` 隔离实例不会被默认退出请求带走。
+- 安装器不会按进程名查杀，也不会强制结束桌宠。同一安装目录下只要还有默认实例、`--data-dir=` 隔离实例或身份不明的进程，都会拒绝覆盖；隔离实例需要先自行退出。若当前运行的是尚不支持正常退出接口的旧版，安装会中止并保留现有安装，需要先手动退出旧版。超时或退出失败同样中止覆盖。
+- Windows 覆盖升级沿用原有安装目录、用户数据目录、已保存配置与开机自启设置。启动时会校验并补齐缺失或不匹配的随包组件，保留已有开关。要持续停用组件，请在设置里关闭它。静默更新完成后只会拉起一次新版本。
 
 ### 日常交互速查
 
@@ -332,8 +362,9 @@ Windows 基础安装包随附以下组件并支持在 **设置 → 扩展组件*
 ```powershell
 npm ci        # 安装依赖
 npm start     # 启动 Electron 开发版
-npm test      # 默认回归与源码包扫描
+npm test      # 运行全部回归与安全扫描测试
 npm run test:panel  # 独立 Electron 面板项目绑定专项，使用隔离的 IPC 测试数据
+npm run test:skills-ui  # 独立隐藏 Electron 技能界面专项
 npm run dist  # 构建 Windows 安装包与组件包到 dist/editions
 npm run pack  # 生成清洁源码发布包
 ```

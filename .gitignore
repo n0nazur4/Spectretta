@@ -27,4 +27,10 @@ ui-shots/
 .team/local/
 
 # 本地归档（旧交接文档、构建暂存）
-archive/
+/archive/
+
+# 美术参考素材（本机，不入库）
+.art-v2/
+
+# ZCode 派工闸门凭证等本机生成物
+.zcode/

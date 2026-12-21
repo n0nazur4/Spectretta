@@ -24,6 +24,9 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 
 const { characterForModel, prettyModel } = require('./cursor-model');
+const { oneLine, harnessBase, observedFields } = require('./host-common');
+const { ACTIVE_MS: RUNNING_MS, SESSION_LIMIT, isFresh } = require('./portrait-sessions');
+const { codexActivity } = require('./usage-rate');
 
 const CACHE_MS = 5000;
 const ACTIVE_MS = 24 * 60 * 60 * 1000;
@@ -34,12 +37,7 @@ const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const HARNESSES = new Set(['dsh', 'claude', 'codex']);
 
 const cache = new Map();
-
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  return text.length > max ? text.slice(0, max - 1) + '…' : text;
-}
+const runningModelsCache = new Map();
 
 /** 模型 id → 展示名；只做大小写美化，不改模型标识。 */
 function modelLabel(model) {
@@ -143,10 +141,10 @@ function parseLines(text) {
 }
 
 /** 同一个目录里挑最近写入的会话文件。 */
-function newestSessionFile(dir) {
-  let best = null;
+function dshSessionFiles(dir, cutoff = 0) {
+  const matches = [];
   let entries = [];
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return null; }
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return []; }
   for (const entry of entries) {
     const sub = path.join(dir, entry.name);
     const files = [];
@@ -162,12 +160,12 @@ function newestSessionFile(dir) {
     for (const file of files) {
       try {
         const stat = fs.statSync(file);
-        if (!stat.isFile() || stat.size > MAX_FILE) continue;
-        if (!best || stat.mtimeMs > best.at) best = { file, at: stat.mtimeMs, size: stat.size };
+        if (!stat.isFile() || stat.size > MAX_FILE || stat.mtimeMs < cutoff) continue;
+        matches.push({ file, at: stat.mtimeMs, size: stat.size });
       } catch (_) { /* 正在写 */ }
     }
   }
-  return best;
+  return matches.sort((a, b) => b.at - a.at);
 }
 
 function modelOfDsh(events) {
@@ -205,7 +203,7 @@ function dshSessionDir(root, overrides = {}) {
 function readDsh({ projectRoot, home, dirs, now }) {
   const dir = dshSessionDir(projectRoot, { home, ...dirs });
   if (!dir) return null;
-  const newest = newestSessionFile(dir);
+  const [newest] = dshSessionFiles(dir);
   if (!newest || newest.at < now - ACTIVE_MS) return null;
   const events = parseLines(readSessionText(newest.file));
   const session = events.find((event) => event && event.type === 'session');
@@ -228,7 +226,7 @@ function claudeProjectDir(root, home) {
     if (!entry.isDirectory()) continue;
     const dir = path.join(base, entry.name);
     try { if (fs.statSync(dir).mtimeMs < cutoff) continue; } catch (_) { continue; }
-    const file = newestJsonl(dir);
+    const [file] = claudeSessionFiles(dir);
     if (!file) continue;
     const first = parseLines(readTail(file.file, 64 * 1024))[0];
     const cwd = first && (first.cwd || (first.payload && first.payload.cwd));
@@ -237,19 +235,19 @@ function claudeProjectDir(root, home) {
   return '';
 }
 
-function newestJsonl(dir) {
-  let best = null;
+function claudeSessionFiles(dir, cutoff = 0) {
+  const matches = [];
   let names = [];
-  try { names = fs.readdirSync(dir); } catch (_) { return null; }
+  try { names = fs.readdirSync(dir); } catch (_) { return []; }
   for (const name of names) {
     if (!name.endsWith('.jsonl')) continue;
     const file = path.join(dir, name);
     try {
       const stat = fs.statSync(file);
-      if (stat.isFile() && stat.size <= MAX_FILE && (!best || stat.mtimeMs > best.at)) best = { file, at: stat.mtimeMs, size: stat.size };
+      if (stat.isFile() && stat.size <= MAX_FILE && stat.mtimeMs >= cutoff) matches.push({ file, at: stat.mtimeMs, size: stat.size });
     } catch (_) { /* 正在写 */ }
   }
-  return best;
+  return matches.sort((a, b) => b.at - a.at);
 }
 
 function modelOfClaude(events) {
@@ -272,7 +270,7 @@ function modelOfClaude(events) {
 function readClaude({ projectRoot, home, dirs, now }) {
   const dir = (dirs && dirs.claudeProjectDir) || claudeProjectDir(projectRoot, home);
   if (!dir) return null;
-  const file = newestJsonl(dir);
+  const [file] = claudeSessionFiles(dir);
   if (!file || file.at < now - ACTIVE_MS) return null;
   const events = parseLines(readTail(file.file, TAIL_BYTES));
   const found = modelOfClaude(events);
@@ -463,6 +461,91 @@ function readCodex({ projectRoot, home, dirs, now }) {
   return null;
 }
 
+function runningDshModel(file) {
+  let events;
+  if (/\.(?:zstd|zst)$/i.test(file)) {
+    let fd;
+    try {
+      const size = fs.statSync(file).size;
+      const length = Math.min(size, 2 * 1024 * 1024);
+      const buffer = Buffer.alloc(length);
+      fd = fs.openSync(file, 'r');
+      const count = fs.readSync(fd, buffer, 0, length, size - length);
+      events = parseLines(unzstdFrames(buffer.subarray(0, count)));
+    } catch (_) {
+      return '';
+    } finally { if (fd !== undefined) fs.closeSync(fd); }
+  } else {
+    events = parseLines(readTail(file));
+  }
+  const boundary = events.findLastIndex(event => /^(?:turn\/(?:start|end)|session\/end)$/.test(event.type));
+  return events[boundary]?.type === 'turn/start' ? modelOfDsh(events.slice(boundary + 1))?.model : '';
+}
+
+function runningClaudeModel(file) {
+  let turn = [];
+  for (const event of parseLines(readTail(file))) {
+    if (!event || event.isSidechain) continue;
+    if (event.type === 'api-request') {
+      turn = [event];
+    } else if (event.type === 'assistant' && turn.length) {
+      // tool_use keeps the turn open until the next API request or the final stop.
+      if (event.message?.stop_reason && event.message.stop_reason !== 'tool_use') turn = [];
+      else turn.push(event);
+    } else if (event.type === 'system' && event.subtype === 'turn_duration') {
+      turn = [];
+    } else if (event.type === 'user' && typeof event.message?.content === 'string'
+      && event.message.content.startsWith('[Request interrupted')) {
+      turn = [];
+    }
+  }
+  return modelOfClaude(turn)?.model;
+}
+
+function recentDirectories(base) {
+  try {
+    return fs.readdirSync(base, { withFileTypes: true }).flatMap(entry => {
+      if (!entry.isDirectory()) return [];
+      const dir = path.join(base, entry.name);
+      try { return [{ dir, at: fs.statSync(dir).mtimeMs }]; } catch (_) { return []; }
+    }).sort((a, b) => b.at - a.at).slice(0, MAX_CANDIDATES).map(entry => entry.dir);
+  } catch (_) { return []; }
+}
+
+function runningModels({ harness, home = os.homedir(), dirs = {}, projectRoot = '', now = Date.now() } = {}) {
+  if (harness === 'codex') {
+    return codexCandidates(home, now, dirs.codexSessionsDir).filter(candidate => isFresh(candidate.at, now))
+      .slice(0, SESSION_LIMIT).flatMap(({ file }) => {
+        try {
+          const turn = codexActivity(file, fs.statSync(file));
+          if (projectRoot && projectPath(turn.cwd) !== projectPath(projectRoot)) return [];
+          return turn.running && isFresh(turn.at, now) && turn.model ? [turn.model] : [];
+        } catch (_) { return []; }
+      });
+  }
+  if (harness !== 'dsh' && harness !== 'claude') return [];
+  const dsh = harness === 'dsh';
+  const base = dsh ? dirs.sessionsDir || path.join(home, '.dsh', 'sessions') : path.join(home, '.claude', 'projects');
+  const exact = dsh
+    ? projectRoot && dshSessionDir(projectRoot, { home, ...dirs })
+    : dirs.claudeProjectDir || (projectRoot && claudeProjectDir(projectRoot, home));
+  const directories = exact ? [exact] : projectRoot ? [] : recentDirectories(base);
+  const list = dsh ? dshSessionFiles : claudeSessionFiles;
+  const readModel = dsh ? runningDshModel : runningClaudeModel;
+  return directories.flatMap(dir => list(dir, now - RUNNING_MS).filter(candidate => isFresh(candidate.at, now)))
+    .sort((a, b) => b.at - a.at).slice(0, SESSION_LIMIT)
+    .map(candidate => {
+      const { file, at, size } = candidate;
+      const cacheKey = JSON.stringify([harness, file]);
+      const hit = runningModelsCache.get(cacheKey);
+      if (hit?.at === at && hit.size === size) return hit.model;
+      const model = readModel(file);
+      if (runningModelsCache.size >= 128) runningModelsCache.delete(runningModelsCache.keys().next().value);
+      runningModelsCache.set(cacheKey, { at, size, model });
+      return model;
+    }).filter(Boolean);
+}
+
 /**
  * 读一个 harness 在指定项目里最近观察到的模型。读不到返回 null（显式未知）。
  * @param {{ harness:string, projectRoot:string, home?:string, now?:number, dirs?:object }} options
@@ -500,36 +583,23 @@ function applyHosts(hosts, observations) {
     .filter((item) => item && item.harness).map((item) => [item.harness, item]));
   return (Array.isArray(hosts) ? hosts : []).filter((host) => host && typeof host === 'object').map((host) => {
     const obs = map.get(host.host);
-    const base = {
-      ...host,
-      harness: host.host,
-      harnessLabel: host.harnessLabel || host.label || host.host,
-      harnessModel: host.harnessModel || host.model || '',
-    };
-    if (!obs) {
-      return {
-        ...base,
-        observedModel: '',
-        observedModelLabel: '未知',
-        observedModelSource: '',
-        observedCharacter: '',
-        observedAt: '',
-      };
-    }
+    if (!obs) return { ...harnessBase(host), ...observedFields({ label: '未知' }) };
     return {
-      ...base,
-      observedModel: obs.model,
-      observedModelLabel: obs.label || modelLabel(obs.model),
-      observedModelSource: obs.source || '',
-      observedCharacter: obs.character || '',
-      observedAt: obs.at || '',
+      ...harnessBase(host),
+      ...observedFields({
+        model: obs.model,
+        label: obs.label || modelLabel(obs.model),
+        source: obs.source || '',
+        character: obs.character || '',
+        at: obs.at || '',
+      }),
       // 观察到哪个模型就换哪个角色；观察到了但无法映射时留空，不借用别家立绘。
       character: obs.character || '',
     };
   });
 }
 
-function clearCache() { cache.clear(); codexHeaders.clear(); }
+function clearCache() { cache.clear(); codexHeaders.clear(); runningModelsCache.clear(); }
 
 module.exports = {
   codexSessionProvider,
@@ -537,6 +607,7 @@ module.exports = {
   ACTIVE_MS,
   sessionDirName,
   modelLabel,
+  runningModels,
   info,
   read,
   applyHosts,

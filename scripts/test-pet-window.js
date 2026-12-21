@@ -18,6 +18,12 @@ const renderer = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', '
 const portraitState = require('../src/shared/portrait-state');
 const portraitTier = require('../src/shared/portrait-tier');
 const breathModeModule = require('../src/shared/breath-mode');
+const FORMAT_JS = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 function block(start, end) {
   const from = renderer.indexOf(start), to = renderer.indexOf(end);
@@ -105,6 +111,7 @@ function characterContext({ rootWidth = 260, dpr = 1, images, customImages, port
     pages: [], pageIdx: 0,
     buildPages: () => [], renderPage() {}, armBubbleTimer() {},
   });
+  preloadFormat(ctx);
   vm.runInContext(block('  function activePortrait(', '  function applyColors('), ctx);
   return { ctx, clock, img, root, updates, draw: () => vm.runInContext('updatePortrait()', ctx) };
 }
@@ -251,6 +258,7 @@ function hitContext({ portrait, rect, chub = 1, flip = false, maskScale = 1 }) {
     getComputedStyle: () => { calls.style++; return { getPropertyValue: () => String(chub) }; },
     setTimeout, clearTimeout,
   });
+  preloadFormat(ctx);
   vm.runInContext(block('  let pointerHit = ', '  // 菜单固定贴'), ctx);
   return { ctx, events, sent, calls };
 }
@@ -356,6 +364,7 @@ function breathContext({ hidden = false, idle = true, swapping = false, reducedM
     set(target, key, value) { if (key === 'transform') writes.push(value); target[key] = value; return true; },
   });
   img.style = styleProxy;
+  preloadFormat(ctx);
   vm.runInContext(block('  const reducedMotion = ()', '  (function idleLoop() {'), ctx);
   return {
     ctx, clock, state, root, img, writes, listeners,
@@ -465,6 +474,7 @@ function clickContext() {
     pointerHit: false,
     gifTimer: null, refreshClickTimer: null, clickTimer: null,
   });
+  preloadFormat(ctx);
   vm.runInContext(block("  document.addEventListener('pointerdown', (e) => {", '  function playSound('), ctx);
   const press = () => fire('pointerdown', { button: 0, target, pointerId: 1, screenX: 10, screenY: 10, clientX: 10, clientY: 10 });
   // 松手前先按住 400ms：松手音效的补偿定时器落在 0ms，不会和延后单击的 250ms 撞在一起
@@ -555,6 +565,7 @@ test('root/body class changes that move the portrait invalidate the hit-test cac
     root: { getAttribute: () => rootClass },
     body: { getAttribute: () => 'body' },
   });
+  preloadFormat(ctx);
   vm.runInContext(block('  const GEOMETRY_CLASSES', '  // 用位移和轻微的整体弹性转身'), ctx);
   assert.equal(observers.length, 2, 'root and body are both watched');
   // hover / idle / menu-open 不动几何：缓存继续有效

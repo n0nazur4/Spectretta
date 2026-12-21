@@ -16,6 +16,12 @@ const ROOT = path.resolve(__dirname, '..');
 const mainSource = fs.readFileSync(path.join(ROOT, 'src', 'main', 'main.js'), 'utf8');
 const panelHtml = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'panel.html'), 'utf8');
 const panelJs = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'panel.js'), 'utf8');
+const FORMAT_JS = fs.readFileSync(path.join(ROOT, 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 function element(tag = 'div') {
   const classes = new Set();
@@ -105,7 +111,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 async function boot(options) {
   const ctx = makeContext(options);
-  vm.runInContext(panelJs, vm.createContext(ctx.context));
+  vm.runInContext(panelJs, preloadFormat(vm.createContext(ctx.context)));
   const view = ctx.document.querySelector('#project-view');
   // vm 里的 details 不会自动派发 toggle；按真实浏览器行为补一次。
   view.listeners.toggle();

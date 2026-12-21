@@ -16,6 +16,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { oneLine, asObject, readSlice } = require('./host-common');
 
 const IDLE_MS = 15 * 60 * 1000;
 const TAIL_BYTES = 1024 * 1024;
@@ -36,17 +37,6 @@ const FALLBACK_TITLE = '子会话';
 const turnCache = new Map();
 /** projectRoot → { at, byId, bySession }；只读 .team/tickets.json，不做模糊猜票。 */
 const ticketCache = new Map();
-
-function oneLine(value, max) {
-  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  const chars = Array.from(text);
-  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : text;
-}
-
-function asObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-}
 
 function* rolloutFiles(codexHome) {
   const sessionRoot = path.join(codexHome || path.join(os.homedir(), '.codex'), 'sessions');
@@ -220,24 +210,6 @@ function hasRecentEventActivity(file, stat, now, idleMs) {
     if (Number.isFinite(time) && time >= floor && time <= ceiling) return true;
   }
   return false;
-}
-
-/** 读 rollout 切片；失败返回空串。 */
-function readSlice(file, start, length) {
-  if (length <= 0) return '';
-  let fd;
-  try {
-    fd = fs.openSync(file, 'r');
-    const buffer = Buffer.alloc(length);
-    const read = fs.readSync(fd, buffer, 0, length, start);
-    return buffer.toString('utf8', 0, read);
-  } catch (_) {
-    return '';
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch (_) { /* 只读 */ }
-    }
-  }
 }
 
 /**

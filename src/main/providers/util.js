@@ -25,6 +25,41 @@ function fmtCountdown(sec) {
   if (h > 0) return `${h}小时${m}分`;
   return `${m}分`;
 }
+// 统一各类 provider 的地址归一化：可选补 https、可选剥掉路径后缀、无值回退 fallback。
+function normBase(value, { fallback = '', addScheme = false, suffixes = [] } = {}) {
+  let text = String(value || fallback).trim();
+  if (addScheme && text && !/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'https://' + text.replace(/^\/+/, '');
+  text = text.replace(/\/+$/, '');
+  for (const suffix of suffixes) text = text.replace(suffix, '');
+  return text.replace(/\/+$/, '') || fallback;
+}
+
+// 按点路径取嵌套字段（数组下标也是普通键），缺失或越界返回 undefined。
+function pickPath(value, path) {
+  return String(path || '').split('.').filter(Boolean).reduce((current, name) =>
+    current != null && Object.hasOwn(current, name) ? current[name] : undefined, value);
+}
+
+// .env 文本解析：忽略注释行，允许 export 前缀与成对引号。
+function parseEnv(text) {
+  const out = {};
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (line.trim().startsWith('#')) continue;
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    let value = match[2];
+    if (value.length >= 2 && ((value[0] === '"' && value[value.length - 1] === '"') || (value[0] === "'" && value[value.length - 1] === "'"))) value = value.slice(1, -1);
+    out[match[1]] = value;
+  }
+  return out;
+}
+
+function readEnvFile(file) {
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return {}; }
+  return parseEnv(text);
+}
+
 function base(provider) {
   return {
     providerId: provider.id, type: provider.type, name: provider.name, ok: false, at: Date.now(), error: null,
@@ -32,4 +67,4 @@ function base(provider) {
     windows: [], plan: null, credits: null, models: null, announcements: null, fraction: null, source: 'api', lines: [], extra: {},
   };
 }
-module.exports = { readJson, num, pick, toEpochSec, fmtMoney, fmtCountdown, base };
+module.exports = { readJson, num, pick, toEpochSec, fmtMoney, fmtCountdown, base, normBase, pickPath, parseEnv, readEnvFile };

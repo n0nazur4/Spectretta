@@ -1,4 +1,11 @@
 .bubble #text { width: 54%; justify-content: flex-start; }
+.bubble #text[data-short] { width: 64%; top: 35.43%; }
+.bubble #text[data-short] > #l2 {
+  width: max-content;
+  max-width: none;
+  white-space: nowrap;
+  line-height: 1.25;
+}
 .bubble.notice #text {
   width: 58%;
   max-height: none;

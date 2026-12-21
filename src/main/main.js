@@ -1,19 +1,26 @@
 'use strict';
+if (process.argv.includes('--quit-for-update')) {
+  require('./update-lifecycle').runQuitForUpdateProcess({ argv: process.argv, execPath: process.execPath })
+    .then((code) => process.exit(code), () => process.exit(1));
+  return;
+}
 const { app, BrowserWindow, ipcMain, screen, Tray, Menu, Notification, shell, nativeImage, powerMonitor, dialog, clipboard, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { randomUUID } = require('node:crypto');
-const { pathToFileURL } = require('node:url');
+const { fileURLToPath, pathToFileURL } = require('node:url');
 const { dotSetup } = require('./dot-setup');
+const { createSkillManager, relaySkills } = require('./skill-manager');
 const { JsonStore, defaultConfig, defaultState, deepMerge, AGENT_PRESETS } = require('./config');
 const providers = require('./providers');
 const { detectQuotaRoutes, effectiveQuotaProviders, providerTool, pruneDisabledState, quotaSourceIdentity, previousQuotaSnapshot, NATIVE_TYPES, RELAY_TYPES } = require('./quota-route');
 const notifyEngine = require('./notify');
+const quotaReminder = require('./quota-reminder');
 const { errorKind, windowUnavailable, quotaWindows, walletIdentity, quotaIntervalSec } = require('../shared/usage');
 const { quotaView } = require('./quota-freshness');
 const portraitState = require('../shared/portrait-state');
-const portraitGate = require('../shared/portrait-gate');
+const { createPortraitSessions } = require('./portrait-sessions');
 const harnessKind = require('../shared/harness-kind');
 const { codexTurnActive, createCodexCompletionTracker, createUsageRateTracker } = require('./usage-rate');
 const usageRate = createUsageRateTracker();
@@ -24,6 +31,7 @@ const importers = require('./importers');
 const news = require('./news');
 const winsnap = require('./winsnap');
 const { keepPetPointerPassthrough } = require('./window-policy');
+const { watchPetDisplay } = require('./pet-display-recovery');
 const launcher = require('./launcher');
 const windowScan = require('./window-scan');
 const sessionScan = require('./session-scan');
@@ -32,6 +40,7 @@ const handoffApi = require('./handoff-api');
 const projectTarget = require('./project-target');
 const cursorModel = require('./cursor-model');
 const agentModel = require('./agent-model');
+const geminiPortrait = require('./gemini-portrait');
 const http = require('./http');
 const geometry = require('./geometry');
 const teamRadar = require('./team-radar');
@@ -44,10 +53,12 @@ const alertPolicy = require('./alert-policy');
 const EDITION = require('./edition');
 const components = require('./components');
 const { createUpdater, scheduleUpdateChecks } = require('./updater');
+const updateLifecycle = require('./update-lifecycle');
+const createCallQualityWatch = require('./call-quality-watch');
 const projectStatus = require('./project-status');
 const claudeSessions = require('./claude-sessions');
 const codexSessions = require('./codex-sessions');
-let handoff, handoffReturn, handoffExternal, desktopDraft, skills, quipsGen, handoffModel;
+let handoff, handoffReturn, handoffExternal, desktopDraft, quipsGen, handoffModel;
 // 交接启动前的「目标是否已开着」也走带超时的窗口枚举：枚举卡住时当作没开着继续启动，
 // 由用户看到目标窗口/错误气泡，而不是把主进程 Node 线程停住。
 launcher.setWindowLookup((pattern, processName) => windowScan.findWindow(pattern, processName, { timeoutMs: 1500, fallback: null }));
@@ -55,11 +66,19 @@ launcher.setWindowLookup((pattern, processName) => windowScan.findWindow(pattern
 const ROOT = path.resolve(__dirname, '..', '..');
 const ASSETS = path.join(ROOT, 'assets');
 const IS_WIN = process.platform === 'win32';
-const dataDirArg = process.argv.find((arg) => arg.startsWith('--data-dir='));
-if (dataDirArg) app.setPath('userData', path.resolve(dataDirArg.slice('--data-dir='.length)));
+const parsedDataDir = updateLifecycle.parseDataDir(process.argv);
+if (!parsedDataDir.ok) process.exit(1);
+const dataDirArg = parsedDataDir.dataDir ? ('--data-dir=' + parsedDataDir.dataDir) : '';
+if (parsedDataDir.dataDir) app.setPath('userData', parsedDataDir.dataDir);
 else app.setPath('userData', path.join(app.getPath('appData'), EDITION.oldName));
 
-if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+const resolvedUserData = path.resolve(app.getPath('userData'));
+const startupLockData = updateLifecycle.buildLockData({
+  action: process.argv.includes('--restart') ? 'restart' : 'start',
+  execPath: process.execPath,
+  userData: resolvedUserData,
+});
+if (!app.requestSingleInstanceLock(startupLockData)) { app.quit(); process.exit(0); }
 // 全局 disable-renderer-backgrounding 已移除：设置页/架构页等普通窗口该被节流就节流；
 // 桌宠与值守条窗口各自带 backgroundThrottling:false，前台跟手不受影响。
 if (IS_WIN) app.setAppUserModelId(app.isPackaged ? EDITION.id : process.execPath);
@@ -102,7 +121,6 @@ function refreshComponentStatus() {
       handoffReturn = require(componentFile('handoff', 'handoff-return'));
       handoffExternal = require(componentFile('handoff', 'handoff-external'));
       desktopDraft = require(componentFile('handoff', 'desktop-draft'));
-      skills = require(componentFile('handoff', 'skills'));
     } catch {
       delete componentRoots.handoff;
     }
@@ -195,6 +213,17 @@ try {
   const detected = moonshot.detectFromZcode({ home: homeDir() });
   if (moonshot.seedProvider(ps, detected)) config.save();
 } catch (_) { /* 配置/用户目录还没成形就不迁移 */ }
+// ZCode 官方额度由本机客户端记录。首次发现时补种，保留手动删除或停用。
+try {
+  const id = 'zcode-plan';
+  const ps = config.data.providers || [];
+  const logDir = require('./providers/zcode-plan').logDir(config.data.activity?.zcodeDir);
+  if (!ps.some(p => p.id === id) && !config.data.providersSeen?.includes(id) && !providersOff().includes(id) && fs.existsSync(logDir)) {
+    ps.push({ id, type: id, name: 'ZCode', enabled: true, character: 'zcode', logDir });
+    config.data.providersSeen = [...(config.data.providersSeen || []), id];
+    config.save();
+  }
+} catch (_) { /* The client might not be installed. */ }
 // MiniMax：ZCode 里可能有 m-plan 订阅和普通按量两条 minimax 规则，detect 返回数组。
 // 缺 Key 的默认模板补 Key 并启用；已有 Key 的条目完全不动（用户停用就保持停用）。
 try {
@@ -239,10 +268,11 @@ let externalHandoffAt = 0;       // 已播报的 latest.txt mtime
 let externalHandoffSuppressUntil = 0; // 本进程自己写交接后的短抑制窗
 let externalHandoffTimer = null;
 let externalHandoffMemory = {};  // engageKey → { phase, file, at }；外包收件箱节流
+let nextGapInboxCheck = 0;
 let foreground = { character: null, at: 0 };           // 当前前台窗口对应的 agent
 let knownAgentWins = null;                              // 上次看到的 agent 窗口 hwnd -> 角色
 function charOf(key) {
-  // Antigravity borrows the Gemini portrait through its preset; keep its own tool ID.
+  // Antigravity displays its own character and keeps its own tool ID.
   if (key === 'antigravity' && agents().some(a => a.id === key)) return key;
   const p = enabledProviders().find((x) => x.type === key || (key === 'zcode' && x.type === 'zhipu'));
   if (p && p.character) return p.character;
@@ -256,37 +286,6 @@ function cursorDbPath() {
   return p ? p.dbPath : undefined;
 }
 function cursorInfo() { return cursorModel.info(cursorDbPath()); }
-// 立绘闸门用：本机每个在用工具当前读到的模型 id；读不到（Auto/档位名/没有读取器）一律返回空串，按 harness 计。
-function toolModelId(tool) {
-  try {
-    if (tool === 'cursor') { const i = cursorInfo(); return i && i.ok && !i.auto ? i.model : ''; }
-    if (tool === 'zcode') { const a = hostModel.latest({ projectRoot: quotaProjectRoot() }); return (a && a.modelId) || ''; }
-    // activity.detect 产出的 DSH Desktop 工具 id 是 deepseek，harness-model 只认 dsh。
-    const harness = tool === 'deepseek' ? 'dsh' : tool;
-    if (harness === 'dsh' || harness === 'claude' || harness === 'codex') {
-      const root = charRailProject();
-      const o = root ? harnessModel.read({ harness, projectRoot: root, home: homeDir() }) : null;
-      return (o && o.model) || '';
-    }
-    const m = agentModel.info(tool, (config.data.agents || []).find((a) => a.id === tool) || {});
-    return m && m.ok && !m.auto ? m.model : '';
-  } catch (_) { return ''; }
-}
-// shortcut: 30 秒内复用上次计数，避免立绘随每秒的检测轮次抖动；读模型变慢或闸门误判时再升级成按工具事件重算
-const IN_USE_MODELS_TTL = 30000;
-let inUseModelsCache = { at: 0, models: null };
-function inUseModels() {
-  const now = Date.now();
-  if (now - inUseModelsCache.at < IN_USE_MODELS_TTL) return inUseModelsCache.models;
-  let models = null;
-  try {
-    const details = (lastActivity && lastActivity.details) || {};
-    const windowMs = (Number((config.data.activity || {}).windowMin) || 15) * 60000;
-    models = Object.keys(details).filter((tool) => now - details[tool] < windowMs).map(toolModelId);
-  } catch (_) { models = null; }
-  inUseModelsCache = { at: now, models };
-  return models;
-}
 function modelMascotOf(key) {
   if (key === 'cursor') {
     const info = cursorInfo();
@@ -297,16 +296,63 @@ function modelMascotOf(key) {
   if (m && m.character) return m.character;
   return charOf(key) || key;
 }
-// 桌宠主立绘：在用模型 ≥ 3 个时改用 harness 立绘（工具自身角色图），否则按模型立绘。
-function mascotOf(key) {
-  return portraitGate.useHarnessPortrait(inUseModels()) ? charOf(key) || key : modelMascotOf(key);
+const portraitSessions = createPortraitSessions();
+
+function zcodePortraitObservation() {
+  try { return hostModel.latest({ projectRoot: quotaProjectRoot() }); } catch (_) { return null; }
+}
+
+function mascotOf(key) { return mascotSelection(key)?.character || null; }
+
+function mascotSelection(key, observed, geminiTitle = null) {
+  const now = Date.now();
+  const harness = key === 'deepseek' ? 'dsh' : key;
+  const agent = (config.data.agents || []).find(item => item.id === key);
+  if (key === 'antigravity') return { character: 'antigravity' };
+  const info = key === 'zcode' ? (observed === undefined ? zcodePortraitObservation() : observed)
+    : key === 'cursor' ? cursorInfo() : agentModel.info(key, agent || {});
+  const character = info?.character || (key === 'cursor' ? null : charOf(key) || key);
+  const modelId = key === 'gemini' && geminiTitle
+    ? geminiPortrait.modelForFolder(config.data.activity?.geminiDir || path.join(homeDir(), '.gemini'), geminiTitle.folder, now)
+    : key === 'cursor' && !info?.modelFromComposer ? '' : info?.model || info?.modelId;
+  const model = character ? { character, portraitSkin: character === 'gemini' ? portraitState.geminiSkin(modelId) : '' } : null;
+  if (harness === 'cursor') {
+    const dbPath = cursorDbPath();
+    // Cursor 没有专属立绘；无显式角色可用时，闸门保持最近一次有图的模型角色。
+    const configured = charOf(key);
+    const fallback = configured && allCharacters().some(character => character.id === configured) ? { character: configured } : null;
+    return portraitSessions.choose(harness, dbPath, at => cursorModel.runningModels({ dbPath, now: at }), model, fallback, now);
+  }
+  if (harness === 'zcode') {
+    const zcodeDir = config.data.activity?.zcodeDir;
+    const read = at => hostModel.runningModels({ home: homeDir(), zcodeDir, now: at });
+    return portraitSessions.choose(harness, zcodeDir, read, model, { character: 'zcode' }, now);
+  }
+  if (harness === 'dsh' || harness === 'claude' || harness === 'codex') {
+    const home = homeDir();
+    const dirs = harness === 'codex' ? { codexSessionsDir: path.join(codexHome(), 'sessions') }
+      : harness === 'dsh' ? { sessionsDir: path.join(process.env.DSH_HOME || path.join(home, '.dsh'), 'sessions') } : {};
+    const read = at => harnessModel.runningModels({ harness, home, dirs, now: at });
+    return portraitSessions.choose(harness, JSON.stringify(dirs), read, model, { character: key }, now);
+  }
+  if (key !== 'minimax-code' && key !== 'workbuddy') return model;
+  const scope = JSON.stringify([agent?.dbPath, agent?.sessionDb, agent?.modelFile]);
+  return portraitSessions.choose(harness, scope, at => agentModel.runningModels(key, agent, at), model, { character: key }, now);
 }
 function characterImages() {
   const out = {};
   try { for (const f of fs.readdirSync(path.join(ASSETS, 'characters'))) { const m = /^([a-z0-9_-]+)\.(png|webp|gif)$/i.exec(f); if (m) out[m[1]] = path.join(ASSETS, 'characters', f).replace(/\\/g, '/'); } } catch (_) { /* */ }
+  // Always replace any obsolete bundled Antigravity files left by an upgrade.
+  out.antigravity = out.gemini;
+  out['antigravity-working'] = out['gemini-working'];
   // 自定义 agent 没有立绘就借 look 角色的（含摸头动图）
   for (const a of agents()) {
-    if (a.image && fs.existsSync(a.image)) out[a.id] = String(a.image).replace(/\\/g, '/');
+    const customImage = a.image && fs.existsSync(a.image);
+    if (a.id === 'antigravity' && (customImage || (a.look && a.look !== 'gemini'))) {
+      delete out.antigravity;
+      delete out['antigravity-working'];
+    }
+    if (customImage) out[a.id] = String(a.image).replace(/\\/g, '/');
     const lookImg = { '': out[a.look] || out[a.look + '-classic'], 'rub-': out[a.look === 'seed' ? 'nailong-seed' : 'rub-' + a.look], 'headpat-': out['headpat-' + a.look] };
     for (const [pre, src] of Object.entries(lookImg)) if (!out[pre + a.id] && src) out[pre + a.id] = src;
   }
@@ -439,6 +485,12 @@ function idleNativeTool(p, snap) {
 // 报错（含 stale）、未配置、额度用尽的源永不隐藏；没有时间信息的源也不隐藏（无法证明它不活跃）。
 function idleProvider(p, snap) {
   const s = snap || state.data.snapshots[p.id];
+  if (p.type === 'kimi' && s?.source === 'local' && s.at && Date.now() - s.at > IDLE_HIDE_MS) return true;
+  if (p.type === 'moonshot' && p.id === 'kimi-api' && s?.ok && s.balance === 0) {
+    const lastChange = state.data.lastUsedAt?.[p.id];
+    const routed = Object.values(quotaRoutes).some(route => route?.mode === 'matched' && route.id === p.id);
+    if (!routed && lastChange && Date.now() - lastChange > IDLE_HIDE_MS && !s.stale && !s.error) return true;
+  }
   if (!s || !s.ok || s.error || s.stale || s.unconfigured) return false;
   if (quotaWindows(p, s).some(windowUnavailable)) return false;
   if (s.balance !== null && s.balance !== undefined && Number(s.balance) <= 0) return false;
@@ -594,6 +646,12 @@ function currentPortraitState(character, sources) {
     const expiresAt = foreground.codexCompleteUntil;
     return foreground.character === character && expiresAt > Date.now() ? { variant: 'complete', expiresAt } : null;
   }
+  if (character === 'antigravity') {
+    const at = lastActivity.details?.antigravity || 0;
+    const expiresAt = at + 90000;
+    const now = Date.now();
+    return Number.isFinite(at) && at > 0 && at <= now && expiresAt > now ? { variant: 'working', expiresAt } : null;
+  }
   if (character === 'gemini') return foreground.character === character && foreground.geminiTitle?.working
     ? { variant: 'working', expiresAt: Infinity } : null;
   if (character !== 'claude' && !portraitState.supportsQuotaRest(character)) return null;
@@ -741,6 +799,48 @@ function updatePetFullscreenVisibility(fg) {
   const hidden=require('./visibility').shouldHideForFullscreen({showOverFullscreen:config.data.appearance.showOverFullscreen,foreground:fg,rect:fg?winsnap.windowRect(fg.hwnd):null,monitor,ownWindows});
   if(hidden!==petFullscreenHidden){petFullscreenHidden=hidden;applyPetVisibility();updateTrayMenu();}
 }
+let quotaFocus = null;
+
+function checkQuotaFocus(previous, current, now = Date.now()) {
+  const tool = current.quotaTool || current.tool;
+  if (!tool || !current.hwnd || current.quotaBrowser || current.browsing) {
+    quotaFocus = null;
+    return;
+  }
+  if (current.hwnd !== previous.hwnd || current.pid !== previous.pid ||
+      tool !== (previous.quotaTool || previous.tool) || previous.quotaBrowser) {
+    quotaFocus = { expiresAt: now + 15000 };
+  }
+  if (!quotaFocus || now >= quotaFocus.expiresAt) { quotaFocus = null; return; }
+  const nc = config.data.notify;
+  if (!nc.resets || notifyEngine.inQuietHours(nc.quietHours, now) ||
+      state.data.quotaPlenty?.day >= notifyEngine.todayStr(now)) {
+    quotaFocus = null;
+    return;
+  }
+  const mode = alertPolicy.normalizeMode(nc.alertMode);
+  const bubble = mode !== 'toast' && nc.bubble && config.data.appearance.bubbleOn !== false;
+  if (bubble && (!petReady || !petWin || petWin.isDestroyed() || !petWin.isVisible())) return;
+  const maxAge = quotaIntervalSec(config.data.refresh.intervalSec) * 2000;
+  const samples = enabledProviders().flatMap(provider => {
+    const check = portraitQuotaChecks.get(provider.id);
+    if (!check || check.source !== JSON.stringify(provider) || check.snapshot !== state.data.snapshots[provider.id] ||
+        !Number.isFinite(check.at) || now - check.at > maxAge || check.at > now + 5000 ||
+        check.credentialRevision !== claudeCredentialRevision(provider) || idleProvider(provider, check.snapshot)) return [];
+    return [{ provider, snapshot: check.snapshot,
+      preferred: providerTool(provider) === tool || quotaRoutes[tool]?.id === provider.id }];
+  });
+  const digest = quotaReminder.planQuotaReminder(samples, nc, state.data.quotaPlenty, now);
+  if (!digest) return;
+  quotaFocus = null;
+  const notification = pushNotification(digest.event, null, { silent: true });
+  state.data.quotaPlenty = digest.next;
+  state.save();
+  if (!notification) return;
+  if (mode === 'toast' && nc.toast) notifyToast(notification.title, notification.body);
+  else if (bubble) sendPet('notify', notification);
+}
+
 // 每秒看前台窗口，进程身份不受会话标题变化影响。
 function checkWindows() {
   try {
@@ -750,11 +850,8 @@ function checkWindows() {
     const geminiTitle = geminiCliTitle(fg, previousForeground);
     const fgc = displayRouteForWindow(fg, previousForeground);
     if (fgc && fg.hwnd !== ownHwnd()) {
-      // ZCode 立绘跟随本机实际模型（hostModel.latest 自带 30 秒缓存，不扫全表）；
-      // 排他 harness 不猜模型：Kimi Work 固定 kimi、Codex 固定 codex、Cursor 仍走 cursor-model。
-      let actual = null;
-      if (fgc === 'zcode') { try { actual = hostModel.latest({ projectRoot: quotaProjectRoot() }); } catch (_) { actual = null; } }
-      const mascot = actual && actual.character ? actual.character : mascotOf(fgc);
+      const actual = fgc === 'zcode' ? zcodePortraitObservation() : null;
+      const { character: mascot = null, portraitSkin } = mascotSelection(fgc, actual, geminiTitle) || {};
       const quotaBrowser = activity.isBrowserWindow(fg);
       const geminiDesktop = fgc === 'gemini' && /^gemini\.exe$/i.test(fg.processName || '');
       const quotaDisplay = fgc === 'gemini' && quotaBrowser
@@ -771,9 +868,9 @@ function checkWindows() {
       const label = ownLabel || (actual && actual.label) || (modelLabel ? `${toolName} · ${modelLabel}` : null);
       const nativeTool = activity.characterForWindow(fg, agents());
       const quotaTool = quotaBrowser || geminiDesktop ? null : ['claude', 'codex'].includes(nativeTool) ? nativeTool : fgc;
-      foreground = { hwnd: fg.hwnd, pid: fg.pid, character: mascot, at: Date.now(), tool: fgc, label, quotaBrowser, quotaTool, quotaDisplay, geminiTitle };
+      foreground = { hwnd: fg.hwnd, pid: fg.pid, character: mascot, portraitSkin, at: Date.now(), tool: fgc, label, quotaBrowser, quotaTool, quotaDisplay, geminiTitle };
       lastAgentWin = { hwnd: fg.hwnd, title: fg.title, tool: fgc, character: fgc, mascot };
-      recent = { character: mascot, at: Date.now(), reason: 'focus', tool: fgc, label, quotaBrowser, quotaTool, quotaDisplay };
+      recent = { character: mascot, portraitSkin, at: Date.now(), reason: 'focus', tool: fgc, label, quotaBrowser, quotaTool, quotaDisplay };
     } else if (fg && fg.hwnd !== ownHwnd() && activity.isBrowserWindow(fg)) {
       foreground = { character: null, at: Date.now(), browsing: true };
     } else foreground = { character: null, at: 0 };
@@ -799,11 +896,13 @@ function checkWindows() {
       if (charRailEnabled()) setTimeout(() => { refreshCharRail({ force: true }); }, 120);
     }
     if (ch !== currentCharacter || claudeSignin !== displayedClaudeSignin
+      || foreground.portraitSkin !== previousForeground.portraitSkin
       || !!foreground.geminiTitle?.working !== !!previousForeground.geminiTitle?.working
       || (foreground.codexCompleteUntil || 0) !== (previousForeground.codexCompleteUntil || 0)
       || foreground.tool !== previousForeground.tool || foreground.label !== previousForeground.label
       || foreground.quotaTool !== previousForeground.quotaTool || foreground.quotaBrowser !== previousForeground.quotaBrowser
       || foreground.browsing !== previousForeground.browsing || launchCharacterFor(ch) !== currentLaunchTarget) pushData();
+    if (config.data.notify?.resets) checkQuotaFocus(previousForeground, foreground);
   } catch (e) { log('checkWindows error', e.message); }
 }
 
@@ -857,7 +956,7 @@ function showUpdateReminder(update = updater?.state()) {
     lines = [{ t: '发现新版本 ' + update.latest, s: 'A' }, { t: update.summary || '关于页更新', s: 'C' }];
   } else if (update.phase === 'downloaded') {
     field = 'updateReadyNotified';
-    lines = [{ t: '新版本 ' + update.latest + ' 已下载', s: 'A' }, { t: '重启桌宠完成更新', s: 'C' }];
+    lines = [{ t: '新版本 ' + update.latest + ' 已下载', s: 'A' }, { t: update.blocked ? '空闲后自动安装重启' : '即将自动安装重启', s: 'C' }];
   } else {
     return;
   }
@@ -876,6 +975,89 @@ function showUpdateReminder(update = updater?.state()) {
   state.data[field] = [...seen, update.latest];
   state.save();
 }
+let persistDone = false;
+let pendingRestart = false;
+let settingsDirty = false;
+let controlBusy = false;
+let controlNonces = null;
+function controlNonceGate() {
+  if (!controlNonces) controlNonces = updateLifecycle.createControlNonceGate();
+  return controlNonces;
+}
+function persistAppState() {
+  return updateLifecycle.persistStores(config, state);
+}
+function persistOnce() {
+  if (persistDone) return true;
+  if (!persistAppState()) return false;
+  persistDone = true;
+  return true;
+}
+function releasePersistHold() {
+  if (!quitting) persistDone = false;
+}
+function updateWorkBusy() {
+  if (handoffJob || settingsDirty) return true;
+  try { return updater?.state()?.phase === 'downloading'; }
+  catch (_) { return false; }
+}
+function canInstallUpdate() {
+  if (updateWorkBusy()) return { ok: false, reason: 'busy' };
+  if (!persistAppState()) return { ok: false, reason: 'save' };
+  persistDone = true;
+  return { ok: true };
+}
+let restarting = false;
+function handleSecondInstance(commandLine, additionalData) {
+  const dataDir = dataDirArg ? path.resolve(String(dataDirArg).slice('--data-dir='.length)) : '';
+  const intent = updateLifecycle.parseLaunchIntent(Array.isArray(commandLine) ? commandLine : updateLifecycle.tokenizeCommandLine(commandLine));
+  if (intent.quitForUpdate || intent.restart) {
+    if (controlNonceGate().duplicate(additionalData && additionalData.nonce)) return;
+    if (controlBusy || quitting) {
+      log('lifecycle', intent.quitForUpdate ? 'quit-for-update' : 'restart', 'noop', quitting ? 'already-quitting' : 'busy-control');
+      return;
+    }
+  }
+  const decision = updateLifecycle.decidePrimaryRequest({
+    commandLine,
+    additionalData,
+    execPath: process.execPath,
+    userData: resolvedUserData,
+    dataDir,
+    quitting,
+    restarting,
+    busy: (intent.quitForUpdate || intent.restart) ? updateWorkBusy() : false,
+  });
+  if (decision.action === 'focus') {
+    setPetVisible(true);
+    sendPet('cmd', { name: 'bubble' });
+    return;
+  }
+  if (decision.action === 'ignore' || decision.action === 'noop' || decision.action === 'refuse') {
+    log('lifecycle', decision.intent?.quitForUpdate ? 'quit-for-update' : 'restart', decision.action, decision.reason || '');
+    return;
+  }
+  controlBusy = true;
+  if (!persistOnce()) {
+    controlBusy = false;
+    persistDone = false;
+    log('lifecycle', decision.action === 'quit' ? 'quit-for-update' : 'restart', 'refuse', 'save');
+    return;
+  }
+  if (decision.action === 'quit') {
+    log('lifecycle', 'quit-for-update', 'accepted');
+    quitting = true;
+    app.quit();
+    return;
+  }
+  if (decision.action === 'restart') {
+    log('lifecycle', 'restart', 'accepted');
+    restarting = true;
+    pendingRestart = true;
+    quitting = true;
+    app.quit();
+  }
+}
 function updaterController() {
   if (updater) return updater;
   let autoUpdater = null;
@@ -891,10 +1073,11 @@ function updaterController() {
     autoUpdater.downloadUpdate = () => Promise.reject(new Error('更新组件不可用'));
     autoUpdater.quitAndInstall = () => {};
   }
-  updater = createUpdater({ autoUpdater, app, log });
+  updater = createUpdater({ autoUpdater, app, log, canInstall: () => canInstallUpdate() });
   updater.subscribe((update) => {
     sendSettings('update:state', update);
     showUpdateReminder(update);
+    if (!quitting && (update.phase === 'error' || update.blocked)) releasePersistHold();
   });
   return updater;
 }
@@ -906,10 +1089,80 @@ function checkUpdatesOnResume() {
     log('updater', 'resume check failed', error && error.message);
   }
 }
-function publicConfig() { return config.data; }
+function publicConfig() { return redactConfigForRenderer(config.data); }
+// ---------- T-347 调用质量观察（默认关闭；仅 notify.callQuality 打开时创建） ----------
+let callQualityWatch = null;
+let callQualityBubbleFreeAt = 0;
+const QUALITY_TOOL_APP = Object.freeze({ codex: 'codex', zcode: 'zcode', claude: 'claude', gemini: 'gemini', antigravity: 'agy', deepseek: 'dsh', dsh: 'dsh', 'minimax-code': 'mcode', mcode: 'mcode' });
+const QUALITY_APP_LABEL = Object.freeze({ codex: 'Codex', zcode: 'ZCode', claude: 'Claude', gemini: 'Gemini', agy: 'Antigravity', antigravity: 'Antigravity', mcode: 'MiniMax Code', dsh: 'DSH', deepseek: 'DeepSeek' });
+function callQualityEnabled() {
+  const nc = config.data.notify || {};
+  return !!nc.callQuality;
+}
+// 当前在前台使用、或最近 10 分钟用过的工具（映射成 CC Switch 日志里的 app_type）。
+function activeCallQualityApps(nowMs) {
+  const apps = new Set();
+  const add = (tool) => { if (!tool) return; const key = String(tool); apps.add(QUALITY_TOOL_APP[key] || key); };
+  if (foreground && foreground.tool && !foreground.browsing) add(foreground.tool);
+  for (const [tool, at] of Object.entries((lastActivity && lastActivity.details) || {})) {
+    if (Number.isFinite(at) && nowMs - at <= 10 * 60 * 1000) add(tool);
+  }
+  if (recent && recent.tool && Number.isFinite(recent.at) && nowMs - recent.at <= 10 * 60 * 1000) add(recent.tool);
+  return [...apps];
+}
+function callQualityAppLabel(appType) { return QUALITY_APP_LABEL[String(appType || '').toLowerCase()] || String(appType || ''); }
+function callQualityReport({ appType, alerts, lines, flagged }) {
+  if (!Array.isArray(lines) || !lines.length) return;
+  const notify = config.data.notify || {};
+  if (!notify.callQuality) return;
+  const isFlagged = flagged === true || (Array.isArray(alerts) && alerts.length > 0);
+  // 没有标记的轮次：信息页数据由观察器 detail 更新，这里不弹气泡、不进消息中心。
+  if (!isFlagged) return;
+  const now = Date.now();
+  const kinds = [...new Set((alerts || []).map((alert) => alert && alert.kind).filter(Boolean))];
+  // 消息中心只记被标记过的轮次；记录不受气泡排队影响。
+  const notification = pushNotification({
+    kind: 'quality',
+    title: '调用质量 · ' + callQualityAppLabel(appType),
+    body: lines.map((line) => line.t).join(' / '),
+    eventKey: 'quality:' + appType + ':' + (kinds.join('+') || 'flagged') + ':' + now,
+  }, null, { silent: true });
+  const quiet = notifyEngine.inQuietHours(notify.quietHours);
+  const handoffOpen = !!(handoffJob || (lastHandoffJob && !lastHandoffJob.closed));
+  if (quiet || handoffOpen) return;
+  const seconds = 8;
+  const showBubble = () => {
+    sendPet('cmd', { name: 'say', seconds, restoreInfo: true, lines });
+    if (notification) {
+      notification.read = true;
+      state.saveSoon();
+      sendSettings('notification', notification);
+      updateTrayMenu();
+    }
+  };
+  // 同一拍多个工具同时被标记：按上一个气泡结束时刻排队，每个占 8 秒 + 0.8 秒间隔。
+  const startAt = Math.max(now, callQualityBubbleFreeAt);
+  callQualityBubbleFreeAt = startAt + seconds * 1000 + 800;
+  if (startAt <= now) showBubble();
+  else setTimeout(showBubble, startAt - now);
+}
+function ensureCallQualityWatch() {
+  if (!callQualityWatch) {
+    callQualityWatch = createCallQualityWatch({ onReport: callQualityReport });
+  }
+  return callQualityWatch;
+}
+function callQualityTick() {
+  if (!callQualityEnabled()) return;
+  const watch = ensureCallQualityWatch();
+  const before = JSON.stringify(watch.detail());
+  const now = Date.now();
+  watch.observe({ now, activeApps: activeCallQualityApps(now) });
+  if (JSON.stringify(watch.detail()) !== before) pushData();
+}
 function pushData() {
   const menuChars = menuCharacters(); // 面板「角色」下拉同口径清单；隐藏选中的安全回退在这里先行生效
-  const character = resolveCharacter();
+  const { character, portraitSkin } = characterSelection();
   const launchTarget = launchCharacterFor(character);
   if (character !== currentCharacter || launchTarget !== currentLaunchTarget) {
     currentCharacter = character;
@@ -975,13 +1228,20 @@ function pushData() {
     characters: allCharacters(), availableCharacters: menuChars, characterImages: characterImages(), notifications: visibleNotifications.slice(0, 50), maxBalanceSeen: state.data.maxBalanceSeen,
     usageRates, quotaProviderIds: quotaIds, quotaRoute, hiddenProviderIds,
     quotaRoutes: Object.fromEntries(Object.entries(quotaRoutes).map(([tool, route]) => [tool, { mode: route.mode, id: route.id }])),
-    portrait,
+    portrait, portraitSkin,
     giftClaims: (state.data.giftClaims || []).filter((c) => !c.claimed && !c.resolved && (!c.providerId || quotaIds.includes(c.providerId))),
     snapAvailable: winsnap.available(), refreshing, launchLabel: (launcher.resolve(launchTarget, launchCfg()) || {}).label || null,
     colors: (allCharacters().find((c) => c.id === character) || CHARACTERS[0]).colors, why: whyCharacter(), activeProviders: activeProviderIds(),
     providerFamilies, providerFamilyById, currentModelLabel, harnessKinds, currentHarness,
     quips: canUseModelApi() ? state.data.quips?.byCharacter || {} : {},
   };
+  // T-347：信息页与中转标注仅在 callQuality 打开时下发；关闭时不读 CC Switch、不带新字段。
+  if (config.data.notify && config.data.notify.callQuality) {
+    const detail = typeof callQualityWatch !== 'undefined' && callQualityWatch ? callQualityWatch.detail() : null;
+    payload.callQuality = detail && detail.callQuality ? detail.callQuality : {};
+    payload.activeRelays = detail && detail.activeRelays ? detail.activeRelays : {};
+    payload.callQualityDetected = !!(detail && detail.detected);
+  }
   sendPet('data', payload);
   sendSettings('data', payload);
   sendPanel('data', payload);
@@ -1132,14 +1392,25 @@ function openProjectPanel(target) {
 // 额度类提醒和值守条共用一道门槛：宿主不活跃时只更新状态/消息中心，不弹气泡。
 const QUOTA_POPUP_KINDS = new Set(['low', 'reset', 'gift']);
 function pushNotification(ev, providerId) {
+  const options = arguments[2] || {};
   // 已停用的数据源（例如移除中转站后残留的旧快照）不再生成任何提醒。
   if (providerId && !enabledProviderIdentity().has(providerId)) return null;
+  if (ev.upcomingResetAt) {
+    const sent = state.data.upcomingQuotaResets || (state.data.upcomingQuotaResets = {});
+    const now = Date.now() / 1000;
+    for (const [key, until] of Object.entries(sent)) if (until <= now) delete sent[key];
+    const key = JSON.stringify([providerId, ev.eventKey]);
+    if (sent[key]) return null;
+    sent[key] = ev.upcomingResetAt;
+  }
   const dupe = state.data.notifications.find((x) => ev.eventKey ? x.providerId === providerId && x.eventKey === ev.eventKey : x.title === ev.title && x.body === ev.body && Date.now() - x.ts < 86400000);
   if (dupe) return null;
   const n = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: Date.now(), kind: ev.kind, title: ev.title, body: ev.body, eventKey: ev.eventKey || null, link: ev.link || null, providerId: providerId || null, read: false };
   state.data.notifications.unshift(n);
   state.data.notifications = state.data.notifications.slice(0, 300);
   state.saveSoon();
+  // T-347：调用质量汇报自己控制气泡/免打扰，pushNotification 只负责记进消息中心。
+  if (options && options.silent) { sendSettings('notification', n); updateTrayMenu(); return n; }
   const nc = config.data.notify;
   const quiet = notifyEngine.inQuietHours(nc.quietHours);
   if (providerId && QUOTA_POPUP_KINDS.has(ev.kind)) {
@@ -1258,16 +1529,31 @@ function observeWallets(samples) {
   return wallets;
 }
 
+let failRetryIds = new Set();
+function refreshProviders(reason) {
+  const enabled = enabledProviders();
+  if (reason !== 'retry') return enabled;
+  return enabled.filter((provider) => failRetryIds.has(provider.id));
+}
+
 async function refreshAll({ force = false, reason = 'timer' } = {}) {
   if (refreshing) return;
+  if (reason === 'retry' && !refreshProviders('retry').length) {
+    failRetryIds = new Set();
+    return;
+  }
   syncQuotaRoutes();
   const routeRevision = quotaRouteRevision;
   refreshing = true; pushData();
   const now = Date.now();
-  const wantModels = config.data.notify.newModels && (force || (now - lastModelsCheck > (Number(config.data.refresh.newsIntervalMin) || 60) * 60000));
+  const wantModels = reason !== 'retry' && config.data.notify.newModels && (force || (now - lastModelsCheck > (Number(config.data.refresh.newsIntervalMin) || 60) * 60000));
   if (wantModels) lastModelsCheck = now;
   try {
     const list = enabledProviders();
+    if (reason === 'retry') {
+      const retrying = new Set(refreshProviders('retry').map((provider) => provider.id));
+      for (let i = list.length - 1; i >= 0; i--) if (!retrying.has(list[i].id)) list.splice(i, 1);
+    }
     const requestedSources = list.map((p) => JSON.stringify(p));
     const credentialRevisions = list.map(claudeCredentialRevision);
     const results = await Promise.all(list.map((p) => providers.fetchSnapshot(p, p.type === 'antigravity'
@@ -1284,6 +1570,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     });
     const wallets = observeWallets(samples);
     let failedCount = 0;
+    const failedIds = new Set();
     const networkFailures = new Set();
     for (const { provider: p, snapshot: s, index: i, sameDefinition } of samples) {
       const saved = state.data.snapshots[p.id];
@@ -1330,6 +1617,7 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
       } else {
         if (!s.unconfigured) {
           failedCount++;
+          failedIds.add(p.id);
           if (errorKind(s.error).kind === 'network') networkFailures.add(p.id);
         }
         const changedSource = p.type === 'gemini' && (
@@ -1368,8 +1656,10 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
     }
 
     // 有数据源失败时提前补试一轮（网络抖动/限流自愈），全部成功则取消挂起的补试。
+    // 补试只查上次失败且仍启用的源，避免其它源 403 时反复拉起 Antigravity。
     clearTimeout(failRetryTimer);
     failRetryTimer = null;
+    failRetryIds = failedIds;
     portraitRetrySources = networkFailures;
     if (failedCount) {
       const intervalMs = Math.max(60, Number(config.data.refresh.intervalSec) || 300) * 1000;
@@ -1380,13 +1670,13 @@ async function refreshAll({ force = false, reason = 'timer' } = {}) {
           return;
         }
         failRetryTimer = null;
-        refreshAll({ force: false, reason: 'retry' });
+        return refreshAll({ force: false, reason: 'retry' });
       };
       failRetryTimer = setTimeout(retry, wait);
     }
 
     // Public news has its own cadence; quota snapshots remain the only source of actual account resets.
-    const newsFeeds = news.feedsFor(config.data.notify);
+    const newsFeeds = reason === 'retry' ? [] : news.feedsFor(config.data.notify);
     const newsDue = force || now - lastRssCheck >= Math.max(5, Number(config.data.notify.toolNewsIntervalMin) || 10) * 60000;
     if (newsDue && newsFeeds.length) {
       pushData();
@@ -1414,6 +1704,7 @@ function scheduleRefresh() {
   clearInterval(refreshTimer);
   clearTimeout(failRetryTimer); // 周期重排时丢掉旧补试，由下一轮刷新结果重新决定
   failRetryTimer = null;
+  failRetryIds = new Set();
   portraitRetrySources.clear();
   const sec = quotaIntervalSec(config.data.refresh.intervalSec);
   refreshTimer = setInterval(() => refreshAll({ reason: 'timer' }), sec * 1000);
@@ -1520,6 +1811,7 @@ function checkActivity() {
     }
     const codexWorkingChanged = codexWorking !== nextCodexWorking;
     codexWorking = nextCodexWorking;
+    const antigravityInputChanged = a.details?.antigravity !== lastActivity.details?.antigravity;
     lastActivity = a;
     // T-188：工具用过、或 cc-switch 切到中转站时自动启用对应额度源（不阻塞活动检测）。
     autoEnableSources(a).catch((e) => log('auto-enable error', e.message));
@@ -1527,32 +1819,61 @@ function checkActivity() {
     noteToolActivity(a.details);
     if (changed) log('activity ->', a.active);
     if (routesChanged && !refreshing) refreshAll({ reason: 'quota-route' });
-    else if (routesChanged || changed || codexWorkingChanged || resolveCharacter() !== currentCharacter) pushData();
+    else if (routesChanged || changed || codexWorkingChanged || antigravityInputChanged || resolveCharacter() !== currentCharacter) pushData();
   } catch (e) { log('activity error', e.message); }
 }
 
-// 重置点附近刷新一次，网络失败后每分钟重试，避免等满常规刷新间隔。
+// 重置点附近刷新一次。失败或窗口尚未翻篇时最多再试两次，避免过期/陈旧快照每分钟全量刷新。
 let resetRefreshAt = 0;
 const checkedResets = new Set();
+const resetRefreshTries = new Map();
+const RESET_REFRESH_TRIES = 3;
+function hiddenResetWindow(provider, w) {
+  return !!(provider && provider.type === 'zcode-plan' && w && w.key === 'mcp');
+}
+function resetWindowDue(w, now) {
+  return !!(w && w.resetsAt && w.resetsAt <= now && !w.expired && w.resetsAtLabel !== '到期');
+}
 function checkQuotaResets() {
   if (refreshing || Date.now() - resetRefreshAt < 60000) return;
   const now = Date.now() / 1000;
   const due = [];
+  const providersById = new Map(enabledProviders().map((p) => [p.id, p]));
   for (const [id, s] of Object.entries(state.data.snapshots)) {
-    if (!s.ok) continue;
+    const provider = providersById.get(id);
+    if (!provider || !s || !s.ok) continue;
     for (const w of s.windows || []) {
+      if (hiddenResetWindow(provider, w) || !resetWindowDue(w, now)) continue;
       const key = `${id}:${w.key}:${w.resetsAt}`;
-      if (w.resetsAt && w.resetsAt <= now && !w.expired && !checkedResets.has(key)) due.push({ id, key, at: w.resetsAt, windowKey: w.key });
+      if (checkedResets.has(key)) continue;
+      const tries = resetRefreshTries.get(key) || 0;
+      if (tries >= RESET_REFRESH_TRIES) continue;
+      // 陈旧旧快照不开启重置刷新；已开始的失败重试仍可在陈旧期间有界继续。
+      if (s.stale && tries === 0) continue;
+      due.push({ id, key, at: w.resetsAt, windowKey: w.key });
     }
   }
   if (!due.length) return;
   resetRefreshAt = Date.now();
-  refreshAll({ reason: 'quota-reset' }).then(() => {
+  Promise.resolve(refreshAll({ reason: 'quota-reset' })).then(() => {
     for (const d of due) {
       const s = state.data.snapshots[d.id], w = s && (s.windows || []).find((x) => x.key === d.windowKey);
-      if (s && !s.stale && w && (w.expired || w.resetsAt > d.at)) checkedResets.add(d.key);
+      const settled = !!(s && !s.stale && (!w || w.expired || (w.resetsAt && w.resetsAt > d.at)));
+      if (settled) {
+        checkedResets.add(d.key);
+        resetRefreshTries.delete(d.key);
+      } else {
+        const tries = (resetRefreshTries.get(d.key) || 0) + 1;
+        resetRefreshTries.set(d.key, tries);
+        if (tries >= RESET_REFRESH_TRIES) checkedResets.add(d.key);
+      }
     }
-    if (checkedResets.size > 200) checkedResets.delete(checkedResets.values().next().value);
+    if (checkedResets.size > 200) {
+      const old = checkedResets.values().next().value;
+      checkedResets.delete(old);
+      resetRefreshTries.delete(old);
+    }
+    if (resetRefreshTries.size > 200) resetRefreshTries.delete(resetRefreshTries.keys().next().value);
   });
 }
 
@@ -1576,6 +1897,11 @@ function createPetWindow() {
   petWin.setOpacity(Math.max(0.25, Math.min(1, Number(config.data.appearance.opacity) || 1)));
   petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
   petPointer = keepPetPointerPassthrough(petWin, screen, () => !!drag);
+  watchPetDisplay({
+    app, powerMonitor, ipcMain, win: petWin, log,
+    canRun: () => petReady && !quitting && !petManuallyHidden && !petFullscreenHidden,
+    refresh: () => { pushData(); petPointer?.sample(); },
+  });
   // 置顶会被别的 topmost 窗口顶掉，隔几秒补一次；失焦时不重排窗口，避免干扰应用激活。
   // 始终启动：运行中再打开「始终置顶」也生效，关着时回调里直接跳过
   const keepTop = setInterval(() => {
@@ -1623,7 +1949,7 @@ function openSettings(tab) {
   });
   settingsWin.setMenu(null);
   settingsWin.loadFile(path.join(ROOT, 'src', 'renderer', 'settings.html'), { hash: tab || 'tools' });
-  settingsWin.on('closed', () => { settingsWin = null; });
+  settingsWin.on('closed', () => { settingsWin = null; settingsDirty = false; });
   // 关窗流程：拦下关闭请求，交给渲染进程按脏态决定（干净直接关 / 脏态三选一）。
   // 应用退出（quitting 已置位）和带放行标记的请求不拦，直接关；系统关机走退出路径同样放行。
   settingsWin.on('close', (e) => {
@@ -2340,6 +2666,8 @@ async function refreshCharRail(options = {}) {
     const sameProject = charRailPrevRoot === root;
     const events = charrail.collectEvents({ prev: sameProject ? charRailPrev : null, next: radar });
     charRailRadar = radar;
+    charRailBubbles = charrail.currentBubbles(charRailBubbles, radar, root);
+    charRailDeferredBubbles = charrail.currentBubbles(charRailDeferredBubbles, radar, root);
     const mode = alertPolicy.normalizeMode(config.data.notify.alertMode);
     const quietNow = notifyEngine.inQuietHours(config.data.notify.quietHours);
     const interacting = userInteracting(now);
@@ -2641,11 +2969,11 @@ function startAttachLoop() {
 }
 
 // ---------- 托盘 / 菜单 ----------
-// 托盘角标：confirm + blocked 总数。数字没变就不重建菜单，避免每轮轮询都刷一次。
+// 托盘角标只计待本人确认。数字没变就不重建菜单，避免每轮轮询都刷一次。
 let teamPulseKey = '';
 function applyTeamPulse(radar) {
   const pulse = cockpit.trayPulse(radar);
-  const key = `${pulse.confirm}:${pulse.blocked}`;
+  const key = String(pulse.confirm);
   teamPulse = pulse;
   if (key === teamPulseKey) return pulse;
   teamPulseKey = key;
@@ -2656,7 +2984,8 @@ function applyTeamPulse(radar) {
 // 后台额度变化只进托盘：菜单「额度提醒」+ tooltip，不再弹桌宠气泡。
 function quotaReminderCount() {
   const ids = enabledProviderIdentity();
-  return state.data.notifications.filter((n) => !n.read && n.providerId && ids.has(n.providerId) && QUOTA_POPUP_KINDS.has(n.kind)).length;
+  return state.data.notifications.filter((n) => !n.read && (n.kind === quotaReminder.KIND ||
+    (n.providerId && ids.has(n.providerId) && QUOTA_POPUP_KINDS.has(n.kind)))).length;
 }
 
 function buildMenuTemplate() {
@@ -2704,7 +3033,10 @@ function buildMenuTemplate() {
       { id: 'team-confirm', label: pulse.label, click: () => openProjectPanel() },
     ] : [],
     quotaUnread ? [
-      { id: 'quota-reminder', label: `额度提醒（${quotaUnread}）`, click: () => openSettings('providers') },
+      { id: 'quota-reminder', label: `额度提醒（${quotaUnread}）`, click: () => {
+        const hasDigest = state.data.notifications.some(n => !n.read && n.kind === quotaReminder.KIND);
+        openSettings(hasDigest ? 'notifications' : 'providers');
+      } },
     ] : [],
     toolItems,
     [
@@ -3454,19 +3786,32 @@ async function openAcceptanceNotice(id) {
   return { ok: false, message: '找不到此提醒的项目。请回发起验收的管理员会话查看。' };
 }
 
-/** 外部写入 ~/.handoff/latest.txt：只在 sponsor-gate / deliverable-ready / returned 通知，同 engage+kind 只响一次 */
-function announceExternalHandoff(latest) {
-  if (handoffExternal.isScratchHandoff(latest && latest.file, (file) => handoff.workspaceOf(file))) {
+/** 自动交回只刷新回执，审批和明确的人工验收才触发提醒。 */
+function announceExternalHandoff(latest, pending) {
+  if (!pending && handoffExternal.isScratchHandoff(latest && latest.file, (file) => handoff.workspaceOf(file))) {
     log('external handoff skip scratch', latest && latest.file);
     return;
   }
-  const decision = handoffExternal.decideAnnounce(latest, externalHandoffMemory);
+  const decision = pending ? { ...pending.decision, channel: 'inbox' }
+    : handoffExternal.decideAnnounce(latest, externalHandoffMemory, Date.now());
   if (['sponsor-gate', 'deliverable-ready'].includes(decision.phase) && !canUsePm()) return;
+  if (decision.channel === 'defer') {
+    // Keep a small snapshot so the next marker, a restart or cache cleanup
+    // cannot lose the original project, manager or notification text.
+    const queue = state.data.pendingAcceptanceGaps ||= [];
+    if (!queue.some(item => item.decision.key === decision.key)) {
+      queue.push({ latest, decision, view: handoffExternal.viewFromLatest(latest, handoff.goalOf),
+        note: handoffExternal.notificationFromLatest(latest, handoff.goalOf) });
+      state.saveSoon();
+    }
+    return;
+  }
   externalHandoffMemory = handoffExternal.rememberAnnounce(externalHandoffMemory, decision, latest);
   if (decision.channel === 'skip') return;
 
-  const repoRoot = handoff.workspaceOf(latest.file) || '';
-  const view = handoffExternal.viewFromLatest(latest, handoff.goalOf, { repoRoot });
+  const repoRoot = pending?.view.repoRoot || handoff.workspaceOf(latest.file) || '';
+  const view = pending ? { ...pending.view }
+    : handoffExternal.viewFromLatest(latest, handoff.goalOf, { repoRoot, lines: decision.lines });
   view.canOpenPanel = !!view.canOpenPanel && canUsePm();
   if (view.acceptance) {
     const route = view.acceptance;
@@ -3480,8 +3825,8 @@ function announceExternalHandoff(latest) {
       view.detail = '找不到此提醒的项目目录。请回发起验收的管理员会话查看。';
     }
   }
-  const note = handoffExternal.notificationFromLatest(latest, handoff.goalOf);
-  const tool = handoffExternal.toolForExternalHandoff(latest.file);
+  const note = pending?.note || handoffExternal.notificationFromLatest(latest, handoff.goalOf, { lines: decision.lines });
+  const tool = pending?.view.host || handoffExternal.toolForExternalHandoff(latest.file);
 
   // 交回闭环：无论 channel，都刷新 lastHandoffJob，保证右键「已交回」可用
   lastHandoffJob = {
@@ -3544,6 +3889,8 @@ function announceExternalHandoff(latest) {
     engageId: view.engageId || '',
     engageKey: decision.key || '',
     phase: decision.phase,
+    personalNotice: true,
+    ...(decision.gap ? { acceptanceGap: decision.gap } : {}),
   };
   const up = handoffExternal.upsertHandoffNotification(state.data.notifications, draft);
   state.data.notifications = up.list;
@@ -3557,8 +3904,47 @@ function announceExternalHandoff(latest) {
   log('external handoff', decision.reason, latest.file, 'host', tool, view.canMarkReturned ? 'can-return' : '', up.merged ? 'merged' : 'new');
 }
 
+function reviewAcceptanceGaps(now) {
+  if (now >= nextGapInboxCheck) {
+    nextGapInboxCheck = now + 30000;
+    if (handoffExternal.dismissResolvedGaps?.(state.data.notifications)) {
+      state.saveSoon();
+      updateTrayMenu();
+      pushData();
+    }
+  }
+  const queue = state.data.pendingAcceptanceGaps;
+  if (!queue?.length || handoffJob || !handoffExternal.gapResolved) return;
+  for (const item of queue.slice()) {
+    const { decision, latest } = item;
+    if (now < decision.dueAt) continue;
+    if (!externalHandoffMemory[decision.key] && !handoffExternal.gapResolved(decision.gap)) {
+      announceExternalHandoff(latest, item);
+    }
+    queue.splice(queue.indexOf(item), 1);
+    state.saveSoon();
+  }
+}
+
 function pollExternalHandoff() {
   if (!canUseHandoff()) return;
+  if (canUsePm()) reviewAcceptanceGaps(Date.now());
+  if (handoffJob || Date.now() < externalHandoffSuppressUntil) return;
+  if (handoffExternal.sponsorChanges && canUsePm()) {
+    const previous = state.data.sponsorMarker;
+    const { cursor, events } = handoffExternal.sponsorChanges(previous);
+    if (previous === cursor) return;
+    for (const event of events) announceExternalHandoff(event);
+    state.data.sponsorMarker = cursor;
+    state.saveSoon();
+    if (events.length) {
+      const last = handoff.latest();
+      if (events.some(event => event.file === last?.file)) {
+        externalHandoffAt = last.at;
+        return;
+      }
+    }
+  }
   const latest = handoff.latest();
   if (!handoffExternal.shouldAnnounce(latest, {
     lastAt: externalHandoffAt,
@@ -4003,6 +4389,7 @@ ipcMain.on('pet:ready', () => {
   petPointer?.sample();
 });
 ipcMain.on('pet:box', (e, box) => {
+  if (!isTrustedIpcSender(e)) return;
   const prev = petBox; petBox = box;
   if (pendingSettle && !drag && !!box.flipped === !!pendingSettle.flip) {
     // 镜像的瞬间角色在窗口里换了边：把窗口反向挪同样的距离，角色在屏幕上原地不动，然后再滑向吸附点
@@ -4048,9 +4435,9 @@ ipcMain.on('mouse:ignore', (e, ignore) => {
   // 鼠标进到桌宠上：趁还没点，让后台先扫会话、主进程备好工具列表
   if (canUseHandoff() && !handoffJob) setImmediate(() => { try { sessionsFor(currentHandoffSource()); launchTargets(); } catch (_) { /* 右键时再扫 */ } });
 });
-ipcMain.on('drag:start', (e, pt) => { if (!petWin) return; markUserInteract(); stopAnimation(); closePanel(); const b = petWin.getBounds(); drag = { sx: pt.x, sy: pt.y, wx: b.x, wy: b.y }; attach = null; pendingSettle = null; clearInterval(attachTimer); });
-ipcMain.on('drag:move', (e, pt) => { if (!petWin || !drag) return; movePet(drag.wx + pt.x - drag.sx, drag.wy + pt.y - drag.sy); });
-ipcMain.on('drag:end', () => { if (!petWin) return; drag = null; settle(); petPointer?.sample(); });
+ipcMain.on('drag:start', (e, pt) => { if (!isTrustedIpcSender(e)) return; if (!petWin) return; markUserInteract(); stopAnimation(); closePanel(); const b = petWin.getBounds(); drag = { sx: pt.x, sy: pt.y, wx: b.x, wy: b.y }; attach = null; pendingSettle = null; clearInterval(attachTimer); });
+ipcMain.on('drag:move', (e, pt) => { if (!isTrustedIpcSender(e)) return; if (!petWin || !drag) return; movePet(drag.wx + pt.x - drag.sx, drag.wy + pt.y - drag.sy); });
+ipcMain.on('drag:end', (e) => { if (!isTrustedIpcSender(e)) return; if (!petWin) return; drag = null; settle(); petPointer?.sample(); });
 // ---------- 自绘右键菜单（T-105） ----------
 // 会话列表要扫 transcript（每种工具几十~上百 ms），右键按下时先建好模型与隐藏窗口，松开直接显示，跟左键一样跟手。
 let preparedPetMenu = null; // { groups, clicks, at }
@@ -4368,6 +4755,7 @@ ipcMain.handle('cockpit:ack', async (e, payload) => {
   const ack = await cockpit.writeAck(userData, {
     projectRoot: root,
     id: item.id,
+    source: item.source,
     decision: input.decision,
     note: input.note,
     head: item.head,
@@ -4377,6 +4765,11 @@ ipcMain.handle('cockpit:ack', async (e, payload) => {
   await applyActualHostModel(radar, root);
   filterDisabledHosts(radar);
   visibleRadarHosts(radar);
+  if (root === charRailPrevRoot) {
+    charRailBubbles = charrail.currentBubbles(charRailBubbles, radar, root);
+    charRailDeferredBubbles = charrail.currentBubbles(charRailDeferredBubbles, radar, root);
+    if (charRailModel) { charRailModel.bubbles = charRailBubbles; sendCharRailData(); }
+  }
   applyTeamPulse(radar);
   return { ok: true, ack, model: await buildAcceptanceView(radar, root) };
 });
@@ -4450,9 +4843,20 @@ function settingsDot(e, enable) {
   const page = pathToFileURL(path.join(ROOT, 'src', 'renderer', 'settings.html')).href;
   if (!fromSettingsWindow(e) || !e.senderFrame || e.senderFrame !== e.sender.mainFrame ||
       e.senderFrame.url.split(/[?#]/)[0] !== page) throw new Error('仅设置窗口可管理 Dot');
+  let skillDisabled = false, skillReadOnly = false;
+  if (enable) {
+    const manager = bundledSkillManager();
+    try {
+      skillDisabled = manager.isDisabled('codex', 'dot');
+      skillReadOnly = manager.isShared('codex');
+    } catch (error) {
+      return { enabled: false, state: 'error', message: error.message };
+    }
+  }
   return dotSetup({
     bundle: path.join(app.isPackaged ? process.resourcesPath : path.join(ROOT, 'vendor'), 'pm-dot'),
     activeCli: projectStatus.cliPath(), globalCli: projectStatus.globalSchlenkCli(), home: homeDir(),
+    skillDisabled, skillReadOnly,
   }, enable);
 }
 ipcMain.handle('dot:status', e => settingsDot(e, false));
@@ -4467,19 +4871,38 @@ ipcMain.handle('update:check', async (e) => {
 });
 ipcMain.handle('update:download', async (e) => {
   if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可下载更新');
+  if (settingsDirty) throw new Error('设置页仍有未保存的更改');
+  if (!persistAppState()) throw new Error('配置保存失败，已取消下载');
   return updaterController().download();
 });
 ipcMain.handle('update:install', (e) => {
   if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可安装更新');
   return updaterController().install();
 });
+ipcMain.on('update:dirty', (e, dirty) => {
+  if (!fromSettingsWindow(e) || typeof dirty !== 'boolean') return;
+  settingsDirty = dirty;
+  if (dirty) return;
+  try {
+    if (updater && updater.state().phase === 'downloaded') updater.install();
+  } catch (_) { /* 更新器未就绪时忽略 */ }
+});
 ipcMain.on('launch', (e, id) => {
+  if (!isTrustedIpcSender(e)) return;
   const fromSettings = settingsWin && !settingsWin.isDestroyed() && e.sender === settingsWin.webContents;
   if (!(fromSettings || canUseHandoff() || canUsePm())) return openSettings('providers');
   return id ? launchFor(id) : launchCurrent();
 });
-ipcMain.handle('agents:presets', async () => { await launcher.discover(AGENT_PRESETS); return AGENT_PRESETS.map((a) => ({ ...a, installed: launcher.agentSpec(a).kind === 'app' })); });
-ipcMain.handle('launch:defaults', async () => { await launcher.discover(agents()); return { ...launcher.defaults(), ...agentLaunch() }; });
+ipcMain.handle('agents:presets', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取预置');
+  await launcher.discover(AGENT_PRESETS);
+  return AGENT_PRESETS.map((a) => ({ ...a, installed: launcher.agentSpec(a).kind === 'app' }));
+});
+ipcMain.handle('launch:defaults', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取启动默认值');
+  await launcher.discover(agents());
+  return { ...launcher.defaults(), ...agentLaunch() };
+});
 ipcMain.handle('environment:scan', async (e, draft) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可检查本机环境');
   const next = { ...config.data, ...Object.fromEntries(['agents', 'launch', 'activity'].filter(k => draft?.[k]).map(k => [k, draft[k]])) };
@@ -4515,24 +4938,45 @@ ipcMain.handle('environment:scan', async (e, draft) => {
     cursorInfo: () => cursorModel.info(next.providers.find(p => p.type === 'cursor')?.dbPath),
   }) };
 });
-// 接手技能：安装器不再拷技能，由首启向导和设置页按工具部署/移除
-ipcMain.handle('skills:list', (e) => {
-  if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可查看技能部署');
-  if (!canUseHandoff()) return { tools: [] };
-  const source = path.join(componentRoots.handoff, 'skills');
-  return { source, tools: skills.list({ source }) };
+// 接手技能与 PM、Dot 使用同一套宿主技能状态和开关。
+function bundledSkillManager() {
+  const dotRoot = path.join(app.isPackaged ? process.resourcesPath : path.join(ROOT, 'vendor'), 'pm-dot');
+  const pmRoot = app.isPackaged ? path.join(userData, 'pm-cli') : dotRoot;
+  const globalPmCli = projectStatus.globalSchlenkCli();
+  const globalPmRoot = globalPmCli && path.dirname(path.dirname(globalPmCli));
+  return createSkillManager({
+    home: homeDir(),
+    stateFile: path.join(userData, 'bundled-skills.json'),
+    relayRoot: componentRoots.handoff && path.join(componentRoots.handoff, 'skills'),
+    pmRoot, globalPmRoot, dotRoot, allowRelay: canUseHandoff(),
+  });
+}
+
+ipcMain.handle('skills:list', e => {
+  if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可查看技能部署');
+  return { tools: bundledSkillManager().list() };
 });
 ipcMain.handle('skills:set', (e, patch) => {
-  if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可部署技能');
-  if (!canUseHandoff()) throw new Error('请在设置中启用Spectretta Relay');
-  const source = path.join(componentRoots.handoff, 'skills');
-  const tools = Array.isArray(patch && patch.tools) ? patch.tools.filter((id) => typeof id === 'string') : [];
-  if (!tools.length) throw new Error('请先选择要部署技能的工具');
-  const action = patch.action;
-  if (!['install', 'remove', 'repair'].includes(action)) throw new Error('未知技能操作');
-  const options = { tools, source, skills: patch.skills, repairLink: action === 'repair' };
-  const result = action === 'remove' ? skills.remove(options) : skills.deploy(options);
-  return { ...result, action, tools: skills.list({ source }) };
+  if (!fromSettingsWindow(e)) throw new Error('仅设置窗口可部署技能');
+  const manager = bundledSkillManager();
+  if (typeof patch?.enabled === 'boolean') {
+    return { ...manager.set(patch), tools: manager.list() };
+  }
+  // Existing settings clients may still send the old tool-oriented request.
+  const { action, tools: selection, skills: names = relaySkills } = patch || {};
+  if (!['install', 'remove', 'repair'].includes(action) || !Array.isArray(selection) ||
+      !selection.length || !Array.isArray(names) || !names.length) throw new Error('请选择有效的技能操作');
+  const results = [...new Set(selection)].map(id => {
+    const skills = [...new Set(names)].map(name => {
+      try {
+        return { name, ...(action === 'repair' ? { ok: false, error: '技能链接由外部工具管理' }
+          : manager.set({ tool: id, skill: name, enabled: action === 'install' })) };
+      } catch (error) { return { name, ok: false, error: error.message }; }
+    });
+    const errors = skills.filter(item => !item.ok).map(item => item.error);
+    return { id, skills, ok: !errors.length, ...(errors.length && { error: errors.join('、') }) };
+  });
+  return { action, results, ok: results.every(result => result.ok), tools: manager.list() };
 });
 ipcMain.handle('takeover:inspect', (e, ref) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可校验接手来源');
@@ -4550,6 +4994,7 @@ ipcMain.handle('launch:test', (e, { id, override } = {}) => {
 });
 // 「帮我找」：等一次本机扫描结束后按内置规则定位工具；用户填了自定义入口时不覆盖，只返回检测结果
 ipcMain.handle('launch:find', async (e, id) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可查找启动方式');
   await launcher.discover(agents(), { force: true });
   launchCache = null; charCache = null;
   const a = agents().find((x) => x.id === id);
@@ -4558,7 +5003,8 @@ ipcMain.handle('launch:find', async (e, id) => {
 });
 // WSL 发行版列表（wsl -l -q，输出可能是 UTF-16），缓存 5 分钟
 let wslDistroCache = { at: 0, list: [] };
-ipcMain.handle('wsl:distros', async () => {
+ipcMain.handle('wsl:distros', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取 WSL 列表');
   if (Date.now() - wslDistroCache.at < 5 * 60000) return wslDistroCache.list;
   const list = await new Promise((resolve) => {
     require('child_process').execFile('wsl.exe', ['-l', '-q'], { windowsHide: true, timeout: 8000 }, (e, out) => {
@@ -4572,17 +5018,22 @@ ipcMain.handle('quips:generate', (e, draft) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) {
     throw new Error('仅设置窗口可生成台词');
   }
-  return refreshQuips({ force: true, draft });
+  const restoredDraft = draft && typeof draft === 'object' ? restoreMaskedConfig({ quips: draft }, config.data).quips : draft;
+  return refreshQuips({ force: true, draft: restoredDraft });
 });
-ipcMain.handle('quips:state', () => ({ updatedAt: (state.data.quips || {}).updatedAt || 0, lastError: (state.data.quips || {}).lastError || null, counts: Object.fromEntries(Object.entries((state.data.quips || {}).byCharacter || {}).map(([k, v]) => [k, v.length])), hasKey: !!quipsKey() }));
-ipcMain.on('open-external', (e, url) => { if (/^https?:\/\//.test(url)) shell.openExternal(url); });
-ipcMain.on('refresh', () => refreshAll({ force: true, reason: 'ui' }));
+ipcMain.handle('quips:state', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取台词状态');
+  return { updatedAt: (state.data.quips || {}).updatedAt || 0, lastError: (state.data.quips || {}).lastError || null, counts: Object.fromEntries(Object.entries((state.data.quips || {}).byCharacter || {}).map(([k, v]) => [k, v.length])), hasKey: !!quipsKey() };
+});
+ipcMain.on('open-external', (e, url) => { if (!isTrustedIpcSender(e)) return; if (/^https?:\/\//.test(url)) shell.openExternal(url); });
+ipcMain.on('refresh', (e) => { if (!isTrustedIpcSender(e)) return; refreshAll({ force: true, reason: 'ui' }); });
 ipcMain.on('quit', () => { quitting = true; app.quit(); });
-ipcMain.on('appearance:set', (e, patch) => setAppearance(patch || {}));
-ipcMain.on('notifications:read', () => { state.data.notifications.forEach((n) => { n.read = true; }); state.saveSoon(); updateTrayMenu(); pushData(); });
-ipcMain.on('notification:read', (e, id) => { const n = state.data.notifications.find((x) => x.id === id); if (n) { n.read = true; state.saveSoon(); updateTrayMenu(); } });
-ipcMain.on('notifications:clear', () => { state.data.notifications = []; state.saveSoon(); updateTrayMenu(); pushData(); });
+ipcMain.on('appearance:set', (e, patch) => { if (!isTrustedIpcSender(e)) return; setAppearance(patch || {}); });
+ipcMain.on('notifications:read', (e) => { if (!isTrustedIpcSender(e)) return; state.data.notifications.forEach((n) => { n.read = true; }); state.saveSoon(); updateTrayMenu(); pushData(); });
+ipcMain.on('notification:read', (e, id) => { if (!isTrustedIpcSender(e)) return; const n = state.data.notifications.find((x) => x.id === id); if (n) { n.read = true; state.saveSoon(); updateTrayMenu(); } });
+ipcMain.on('notifications:clear', (e) => { if (!isTrustedIpcSender(e)) return; state.data.notifications = []; state.saveSoon(); updateTrayMenu(); pushData(); });
 ipcMain.on('gift:claim', (e, key) => {
+  if (!isTrustedIpcSender(e)) return;
   const c = gifts.claimGift(state.data.giftClaims || (state.data.giftClaims = []), key);
   if (!c) return;
   const rec = state.data.notifications.find((x) => x.id === c.notifId);
@@ -4590,8 +5041,9 @@ ipcMain.on('gift:claim', (e, key) => {
   state.saveSoon(); updateTrayMenu(); pushData();
   sendPet('cmd', { name: 'say', seconds: 2.5, restoreInfo: true, lines: [null, { t: '好耶，已领取！', s: 'P' }, { t: '记得把赠送额度用掉~', s: 'C' }] });
 });
-ipcMain.on('resnap', () => settle());
-ipcMain.on('pet:recover', () => {
+ipcMain.on('resnap', (e) => { if (!isTrustedIpcSender(e)) return; settle(); });
+ipcMain.on('pet:recover', (e) => {
+  if (!isTrustedIpcSender(e)) return;
   if (!petWin) return;
   stopAnimation(); clearInterval(attachTimer); attach = null; pendingSettle = null; drag = null;
   const wa = areaFor(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
@@ -4601,8 +5053,15 @@ ipcMain.on('pet:recover', () => {
   setPetVisible(true);
   setTimeout(() => { ensureOnScreen(); const b = petWin.getBounds(); Object.assign(config.data.layout, { x: b.x, y: b.y, flipped: false }); config.saveSoon(); }, 250);
 });
-ipcMain.handle('config:get', () => config.data);
+ipcMain.handle('config:get', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取配置');
+  return publicConfig();
+});
 ipcMain.handle('config:set', (e, next) => {
+  if (e && !isTrustedIpcSender(e)) throw new Error('仅本应用的页面可修改配置');
+  const rawRequest = next && typeof next === 'object' ? next : {};
+  const storedConfig = config.data;
+  next = restoreMaskedConfig(rawRequest, storedConfig);
   const previousProviders = next.providers ? enabledProviders() : null;
   // enabled 的基准快照（含停用的源）：整份回写不得把主进程已启用的源关掉。
   const beforeEnabled = new Map((config.data.providers || []).map((p) => [p.id, !!p.enabled]));
@@ -4613,7 +5072,7 @@ ipcMain.handle('config:set', (e, next) => {
     rest.providersSeen = [...new Set([...(config.data.providersSeen || []), ...(rest.providersSeen || []), 'antigravity'])];
   }
   delete rest.providersOff; // 墓碑只认主进程这一份，渲染端整份回写不覆盖
-  const previous = config.data;
+  const previous = storedConfig;
   try {
     config.data = deepMerge(JSON.parse(JSON.stringify(previous)), rest);
     applyProviderEnabled(beforeEnabled);
@@ -4633,7 +5092,15 @@ ipcMain.handle('config:set', (e, next) => {
   if (appearance) setAppearance(appearance, previous.appearance);
   if (next.autostart !== undefined && !dataDirArg) setAutostart(next.autostart);
   if (next.refresh) scheduleRefresh();
-  if (next.notify && charRailBubbles.length) { clearCharRailConversation(); sendCharRailData(); }
+  if (next.notify) {
+    const wasCallQualityOn = !!(previous.notify && previous.notify.callQuality);
+    if (callQualityEnabled()) ensureCallQualityWatch();
+    else if (wasCallQualityOn && callQualityWatch) {
+      try { callQualityWatch.close(); } catch (_) { /* already gone */ }
+      callQualityWatch = null;
+    }
+    if (charRailBubbles.length) { clearCharRailConversation(); sendCharRailData(); }
+  }
   if (next.components || next.quips || next.features || next.providers || next.pmCliPath !== undefined) {
     updateComponentServices();
     updateTrayMenu();
@@ -4645,9 +5112,134 @@ ipcMain.handle('config:set', (e, next) => {
   if (next.providers || routesChanged) pruneDisabledNotifications();
   if ((next.providers || routesChanged) && !refreshing) refreshAll({ force: true, reason: 'config' });
   else pushData();
-  return config.data;
+  return echoRequestedSecrets(redactConfigForRenderer(config.data), rawRequest);
 });
-ipcMain.handle('provider:test', async (e, p) => providers.fetchSnapshot(p, { wantModels: false }));
+// ---------- 渲染层安全边界：配置脱敏与发送方校验 ----------
+const SECRET_MASK = '••••••••';
+const PROVIDER_SECRET_FIELDS = ['apiKey', 'accessToken', 'cookie'];
+const SECRET_FLAGS = { apiKey: 'hasApiKey', accessToken: 'hasAccessToken', cookie: 'hasCookie' };
+function hasConfiguredSecret(value) { return value != null && value !== ''; }
+function redactConfigForRenderer(source) {
+  if (!source || typeof source !== 'object') return source;
+  const output = { ...source };
+  if (Array.isArray(source.providers)) {
+    output.providers = source.providers.map((provider) => {
+      if (!provider || typeof provider !== 'object') return provider;
+      const copy = { ...provider };
+      for (const field of PROVIDER_SECRET_FIELDS) {
+        const configured = hasConfiguredSecret(provider[field]);
+        copy[field] = configured ? SECRET_MASK : '';
+        copy[SECRET_FLAGS[field]] = configured;
+      }
+      return copy;
+    });
+  }
+  if (source.quips && typeof source.quips === 'object') {
+    const quips = { ...source.quips };
+    const configured = hasConfiguredSecret(source.quips.apiKey);
+    quips.apiKey = configured ? SECRET_MASK : '';
+    quips.hasApiKey = configured;
+    output.quips = quips;
+  }
+  return output;
+}
+function restoreMaskedConfig(incoming, stored) {
+  if (!incoming || typeof incoming !== 'object') return incoming;
+  const patch = { ...incoming };
+  if (patch.providers !== undefined && Array.isArray(patch.providers)) {
+    const storedById = new Map((Array.isArray(stored && stored.providers) ? stored.providers : [])
+      .filter((p) => p && typeof p === 'object').map((p) => [p.id, p]));
+    patch.providers = patch.providers.map((provider) => {
+      if (!provider || typeof provider !== 'object') return provider;
+      const copy = { ...provider };
+      for (const flag of Object.values(SECRET_FLAGS)) delete copy[flag];
+      const existing = storedById.get(provider.id) || null;
+      for (const field of PROVIDER_SECRET_FIELDS) {
+        if (provider[field] === SECRET_MASK) copy[field] = existing && Object.hasOwn(existing, field) ? existing[field] : '';
+        else if (provider[field] === undefined && existing && Object.hasOwn(existing, field)) copy[field] = existing[field];
+      }
+      return copy;
+    });
+  }
+  if (patch.quips && typeof patch.quips === 'object') {
+    const quips = { ...patch.quips };
+    delete quips.hasApiKey;
+    if (quips.apiKey === SECRET_MASK) quips.apiKey = stored && stored.quips && Object.hasOwn(stored.quips, 'apiKey') ? stored.quips.apiKey : '';
+    else if (quips.apiKey === undefined && stored && stored.quips && Object.hasOwn(stored.quips, 'apiKey')) quips.apiKey = stored.quips.apiKey;
+    patch.quips = quips;
+  }
+  return patch;
+}
+// 只回显本次请求里渲染层刚提交的明文密钥（不是存储中的旧密钥），其余密钥字段保持脱敏。
+function echoRequestedSecrets(redacted, request) {
+  if (!request || typeof request !== 'object' || !redacted || typeof redacted !== 'object') return redacted;
+  if (request.quips && typeof request.quips === 'object' && redacted.quips) {
+    const key = request.quips.apiKey;
+    if (typeof key === 'string' && key !== '' && key !== SECRET_MASK) redacted.quips = { ...redacted.quips, apiKey: key };
+  }
+  if (Array.isArray(request.providers) && Array.isArray(redacted.providers)) {
+    const incomingById = new Map(request.providers.filter((p) => p && typeof p === 'object').map((p) => [p.id, p]));
+    redacted.providers = redacted.providers.map((provider) => {
+      const raw = provider && incomingById.get(provider.id);
+      if (!raw) return provider;
+      const copy = { ...provider };
+      let changed = false;
+      for (const field of PROVIDER_SECRET_FIELDS) {
+        const value = raw[field];
+        if (typeof value === 'string' && value !== '' && value !== SECRET_MASK) { copy[field] = value; changed = true; }
+      }
+      return changed ? copy : provider;
+    });
+  }
+  return redacted;
+}
+function restoreProviderForTest(input, storedProviders) {
+  if (!input || typeof input !== 'object') return input;
+  const copy = { ...input };
+  for (const flag of Object.values(SECRET_FLAGS)) delete copy[flag];
+  const existing = (Array.isArray(storedProviders) ? storedProviders : []).find((p) => p && typeof p === 'object' && p.id === input.id);
+  for (const field of PROVIDER_SECRET_FIELDS) {
+    if (copy[field] === SECRET_MASK) copy[field] = existing && Object.hasOwn(existing, field) ? existing[field] : '';
+    else if (copy[field] === undefined && existing && Object.hasOwn(existing, field)) copy[field] = existing[field];
+  }
+  return copy;
+}
+function isTrustedAppFileUrl(url) {
+  if (typeof url !== 'string' || !url.startsWith('file:')) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'file:') return false;
+    const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
+    const rendererRoot = normalize(path.join(ROOT, 'src', 'renderer'));
+    const filePath = normalize(fileURLToPath(parsed));
+    const rel = path.relative(rendererRoot, filePath);
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel) && /\.html$/i.test(filePath);
+  } catch (_) {
+    return false;
+  }
+}
+// 仅本应用 file 页面；真实 IPC 事件带 senderFrame/URL，测试沙箱里的窗口 webContents 走已知窗口兜底。
+function isTrustedIpcSender(event) {
+  if (!event || !event.sender) return false;
+  const frameUrl = event.senderFrame && typeof event.senderFrame.url === 'string' ? event.senderFrame.url : '';
+  const senderUrl = frameUrl || (typeof event.sender.getURL === 'function' ? event.sender.getURL() : '');
+  if (senderUrl) return isTrustedAppFileUrl(senderUrl);
+  const windows = [
+    typeof petWin !== 'undefined' ? petWin : null,
+    typeof panelWin !== 'undefined' ? panelWin : null,
+    typeof settingsWin !== 'undefined' ? settingsWin : null,
+    typeof agentMapWin !== 'undefined' ? agentMapWin : null,
+    typeof moduleTreeWin !== 'undefined' ? moduleTreeWin : null,
+    typeof charRailWin !== 'undefined' ? charRailWin : null,
+    typeof petMenuWin !== 'undefined' ? petMenuWin : null,
+    typeof transferDialog !== 'undefined' && transferDialog ? transferDialog.win : null,
+  ];
+  return windows.some((win) => win && (typeof win.isDestroyed !== 'function' || !win.isDestroyed()) && win.webContents === event.sender);
+}
+ipcMain.handle('provider:test', async (e, p) => {
+  if (e && !isTrustedIpcSender(e)) throw new Error('仅本应用的页面可测试额度源');
+  return providers.fetchSnapshot(restoreProviderForTest(p, config.data.providers), { wantModels: false });
+});
 // 「恢复自动」：把源从墓碑里去掉，之后它就能被自动启用重新捡起来。
 ipcMain.handle('providers:auto-restore', (e, id) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) throw new Error('仅设置窗口可恢复自动');
@@ -4661,7 +5253,7 @@ ipcMain.handle('providers:auto-restore', (e, id) => {
   }
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
-  return config.data;
+  return typeof redactConfigForRenderer === 'function' ? redactConfigForRenderer(config.data) : { providersOff: config.data.providersOff };
 });
 // 启用开关 = 用户的显式动作：当场入/出墓碑。墓碑只由这一步产生，
 // 设置页整份回写不产生墓碑（否则用户没碰过的源会被悄悄关掉并永久墓碑化）。
@@ -4684,11 +5276,19 @@ ipcMain.handle('providers:toggle', (e, payload) => {
     config.data.providersOff = previousOff;
     throw new Error('设置未能写入，请检查本机文件是否可写');
   }
+  if (enabled && !previousEnabled && p.type === 'moonshot') {
+    const used = state.data.lastUsedAt || (state.data.lastUsedAt = {});
+    used[p.id] = Date.now();
+    state.saveSoon();
+  }
   pushData();
   if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('config:changed');
-  return config.data;
+  return typeof redactConfigForRenderer === 'function' ? redactConfigForRenderer(config.data) : { providersOff: config.data.providersOff };
 });
-ipcMain.handle('importers:scan', async () => importers.scan(importPlanOptions()));
+ipcMain.handle('importers:scan', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可扫描导入项');
+  return importers.scan(importPlanOptions());
+});
 // 导入计划与摘要：工具预设要拿 launcher 的本机探测结果（启动时已经 discover 过，这里不强制重扫）。
 function importPlanOptions() {
   return {
@@ -4750,17 +5350,46 @@ ipcMain.handle('import:run', async (e, payload) => {
   catch (_) { summary = { error: '导入已保存，请重新扫描以刷新列表' }; }
   return { ...summary, added: result.added, updated: result.updated, skipped: result.skipped || [] };
 });
-ipcMain.handle('meta', () => ({ types: providers.TYPE_META, harnessKinds: harnessKind.all(), characters: allCharacters(), characterImages: characterImages(), userData, root: ROOT, components: componentStatus, setupNeeded: !config.data.setupWizardDone, snapAvailable: winsnap.available(), version: app.getVersion(), electron: process.versions.electron }));
-ipcMain.handle('state:get', () => state.data);
-ipcMain.handle('notifications:list', () => state.data.notifications);
+// T-347：Antigravity（读 CC Switch）只在 CC Switch 里确实有 Agy 账号时才出现在「添加账号」下拉里。
+function providerTypesForSettings(accountsModule) {
+  const types = { ...providers.TYPE_META };
+  try {
+    const source = accountsModule || require('./cc-switch-accounts');
+    const snapshot = source.antigravitySnapshot(os.homedir(), { now: Date.now() });
+    if (!snapshot || !Array.isArray(snapshot.accounts) || snapshot.accounts.length === 0) delete types['antigravity-ccswitch'];
+  } catch (_) {
+    delete types['antigravity-ccswitch'];
+  }
+  return types;
+}
+ipcMain.handle('meta', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取元信息');
+  return { types: providerTypesForSettings(), harnessKinds: harnessKind.all(), characters: allCharacters(), characterImages: characterImages(), userData, root: ROOT, components: componentStatus, setupNeeded: !config.data.setupWizardDone, snapAvailable: winsnap.available(), version: app.getVersion(), electron: process.versions.electron };
+});
+ipcMain.handle('state:get', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取状态');
+  return state.data;
+});
+ipcMain.handle('notifications:list', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取通知');
+  return state.data.notifications;
+});
 ipcMain.handle('news:presets', () => news.PRESETS.map((p) => p.name));
 ipcMain.handle('news:check', async (e, cfg) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) return null;
   const r = await news.checkFeeds(news.feedsFor(cfg || config.data.notify), {}, {});
   return r.status; // Test only: no notifications and no mutation of the saved baseline.
 });
-ipcMain.handle('pick-file', async () => { const r = await dialog.showOpenDialog({ properties: ['openFile', 'showHiddenFiles'] }); return r.canceled ? null : r.filePaths[0]; });
-ipcMain.handle('pick-directory', async () => { const r = await dialog.showOpenDialog({ properties: ['openDirectory'] }); return r.canceled ? null : r.filePaths[0]; });
+ipcMain.handle('pick-file', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可选择文件');
+  const r = await dialog.showOpenDialog({ properties: ['openFile', 'showHiddenFiles'] });
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('pick-directory', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可选择目录');
+  const r = await dialog.showOpenDialog({ properties: ['openDirectory'] });
+  return r.canceled ? null : r.filePaths[0];
+});
 ipcMain.handle('module-tree:read', async (e, directory) => {
   if (!canUsePm() || !moduleTreeWin || moduleTreeWin.isDestroyed() || e.sender !== moduleTreeWin.webContents) throw new Error('仅模块进度窗口可读取');
   const { readModuleProgress } = require('./module-status');
@@ -4794,8 +5423,16 @@ ipcMain.handle('module-tree:open', async (e, request) => {
   if (message) throw new Error(message);
   return true;
 });
-ipcMain.handle('pick-dir', async () => { const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'showHiddenFiles'] }); return r.canceled ? null : r.filePaths[0]; });
-ipcMain.handle('activity:now', () => { checkActivity(); return lastActivity; });
+ipcMain.handle('pick-dir', async (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可选择目录');
+  const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'showHiddenFiles'] });
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('activity:now', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取活动状态');
+  checkActivity();
+  return lastActivity;
+});
 
 // ---------- 本机供电 / 负载（呼吸节奏用） ----------
 // os.cpus() 的累积时间做 20 秒滑窗：单次采样 <1ms，不 spawn 子进程。
@@ -4829,7 +5466,8 @@ function samplePowerLoad() {
   const idleDelta = Math.max(0, current.idle - first.idle);
   powerLoadPercent = Math.max(0, Math.min(100, Math.round((1 - idleDelta / totalDelta) * 100)));
 }
-ipcMain.handle('power:state', () => {
+ipcMain.handle('power:state', (e) => {
+  if (!isTrustedIpcSender(e)) throw new Error('仅本应用的页面可读取供电状态');
   let onBattery = null;
   try { onBattery = powerMonitor.isOnBatteryPower(); } catch (_) { onBattery = null; }
   // 本地复测用：AIPET_POWER_FORCE=battery|ac|load:NN 覆盖本机状态，平时不设置就没有影响。
@@ -4848,6 +5486,11 @@ function updateComponentServices({ refresh = true } = {}) {
   if (canUseHandoff()) {
     if (!externalHandoffTimer) {
       markExternalHandoffBaseline();
+      if (!state.data.sponsorMarker && handoffExternal.sponsorChanges) {
+        state.data.sponsorMarker = handoffExternal.sponsorChanges().cursor;
+        state.saveSoon();
+      }
+      if (handoffExternal.restoreInbox?.(state.data.notifications, externalHandoffMemory)) state.saveSoon();
       externalHandoffTimer = setInterval(pollExternalHandoff, 2000);
     }
   } else if (externalHandoffTimer) {
@@ -4902,9 +5545,31 @@ function autoImportOnFirstRun(enabled) {
 }
 
 // ---------- 生命周期 ----------
-app.on('second-instance', () => { setPetVisible(true); sendPet('cmd', { name: 'bubble' }); });
+app.on('second-instance', (_event, commandLine, _cwd, additionalData) => { handleSecondInstance(commandLine, additionalData); });
 app.on('window-all-closed', (e) => { /* 托盘常驻 */ });
-app.on('before-quit', () => { quitting = true; stopUpdateChecks?.(); closePanel(); config.save(); state.save(); try { windowScan.close(); } catch (_) { /* 已退出 */ } try { sessionScan.close(); } catch (_) { /* 已退出 */ } });
+app.on('before-quit', (event) => {
+  if (!persistOnce()) {
+    event.preventDefault();
+    quitting = false;
+    restarting = false;
+    pendingRestart = false;
+    persistDone = false;
+    controlBusy = false;
+    log('lifecycle', 'quit', 'refused save');
+    return;
+  }
+  quitting = true;
+  stopUpdateChecks?.();
+  closePanel();
+  try { windowScan.close(); } catch (_) { /* 已退出 */ }
+  try { sessionScan.close(); } catch (_) { /* 已退出 */ }
+  try { if (callQualityWatch && typeof callQualityWatch.close === 'function') callQualityWatch.close(); } catch (_) { /* 已退出 */ }
+});
+app.on('will-quit', () => {
+  if (!pendingRestart) return;
+  pendingRestart = false;
+  app.relaunch({ execPath: process.execPath, args: updateLifecycle.relaunchArgs(process.argv) });
+});
 
 app.whenReady().then(() => {
   updateScreenAreas();
@@ -5017,6 +5682,8 @@ app.whenReady().then(() => {
   setInterval(updateScreenAreas, 5000);
   setInterval(checkQuotaResets, 15000);
   setInterval(checkGiftReminders, 60000);
+  if (callQualityEnabled()) ensureCallQualityWatch();
+  setInterval(() => { try { callQualityTick(); } catch (e) { log('call-quality error', e.message); } }, 60000);
   powerMonitor.on('resume', () => setTimeout(() => refreshAll({ force: true, reason: 'resume' }), 5000));
   powerMonitor.on('resume', checkUpdatesOnResume);
   screen.on('display-metrics-changed', () => setTimeout(() => { updateScreenAreas(); ensureOnScreen(); updateCharRailPosition(true); }, 500));

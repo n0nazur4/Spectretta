@@ -13,6 +13,12 @@ const { providerTool } = require('../src/main/quota-route');
 const root = path.join(__dirname, '..');
 const main = fs.readFileSync(path.join(root, 'src/main/main.js'), 'utf8');
 const renderer = fs.readFileSync(path.join(root, 'src/renderer/pet.js'), 'utf8');
+const FORMAT_JS = fs.readFileSync(path.join(root, 'src/shared/format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 const now = 1_800_000_000_000;
 const zhipu = { id: 'zhipu', type: 'zhipu', name: 'ZCode' };
 const relay = { id: 'relay', type: 'newapi', name: '中转站', character: 'deepseek' };
@@ -221,6 +227,7 @@ test('the renderer expires a portrait in place, falls back to the same base and 
     bubbleMode: 'random', alphaCtx: { existing: true }, alphaBox: {}, reportBox() {},
     root: { classList: { add: () => hops++ } }, window: { PetPortrait: portraitState },
   });
+  preloadFormat(ctx);
   evaluateBlock(renderer, '  function activePortrait(', '  function applyColors(', ctx);
   const draw = () => vm.runInContext('updatePortrait()', ctx);
   ctx.data.portrait = { variant: 'rest', expiresAt: timestamp + 10 };
@@ -253,6 +260,7 @@ test('the kimi role falls back to the desktop source and never borrows the Kimi 
     },
     character: 'kimi',
   });
+  preloadFormat(ctx);
   evaluateBlock(renderer, '  function quotaProviders(', '  // ---------- 角色 ----------', ctx);
   const pick = () => vm.runInContext('providerForCharacter("kimi")', ctx);
   assert.equal(pick().id, 'kimi-local', '类型兜底只认 Kimi 桌面版');
@@ -283,6 +291,7 @@ test('hover preview shows the host base portrait and never borrows the foregroun
     bubbleMode: 'random', alphaCtx: {}, alphaBox: {}, reportBox() {},
     root: { classList: { add: () => {}, remove: () => {} } }, window: { PetPortrait: portraitState },
   });
+  preloadFormat(ctx);
   evaluateBlock(renderer, '  function activePortrait(', '  function applyColors(', ctx);
   const draw = () => vm.runInContext('updatePortrait()', ctx);
   const files = () => updates.map((file) => file.split('/').at(-1));
@@ -569,4 +578,104 @@ test('approved standalone portraits can be selected from the character menu with
     assert.equal(image.src, expected);
   }
   assert.deepEqual(saved, approvedRoles);
+});
+
+test('Gemini model skins support their own working images and fall back to the original', () => {
+  const images = { gemini: 'gemini.png', 'gemini-working': 'gemini-working.png' };
+  const working = { variant: 'working', expiresAt: now + 1000 };
+  const select = (portraitSkin, portrait, appearance = {}) =>
+    portraitState.selectImage({ character: 'gemini', images, appearance, portrait, now, portraitSkin });
+  for (const element of ['hydrogen', 'carbon', 'argon']) {
+    const skin = portraitState.geminiSkin('google/Gemini-4-' + element + '[thinking=true]');
+    assert.equal(skin, 'gemini-' + element);
+    assert.equal(select(skin, working).src, 'gemini-working.png', 'old release has no model assets');
+    images[skin] = skin + '.png';
+    assert.equal(select(skin, working).src, skin + '.png', 'missing working image uses matching idle image');
+    images[skin + '-working'] = skin + '-working.png';
+    assert.deepEqual(select(skin, working), { src: skin + '-working.png', base: skin + '.png' });
+    assert.equal(select(skin, { ...working, expiresAt: now }).src, skin + '.png');
+  }
+  for (const model of ['auto', 'gemini-4-pro', 'gemini-4-argonish', 'vendor/other-carbon', null]) {
+    assert.equal(portraitState.geminiSkin(model), '');
+    assert.equal(select(portraitState.geminiSkin(model), null).src, 'gemini.png');
+  }
+  images.gemini = 'C:/custom/gemini.png';
+  assert.equal(select('gemini-argon', working, {
+    customImages: { gemini: 'C:\\custom\\gemini.png' },
+  }).src, images.gemini);
+  assert.equal(portraitState.selectImage({
+    character: 'antigravity', appearance: {}, images: { ...images, antigravity: 'gemini.png', 'antigravity-working': 'gemini-working.png' },
+    now, portraitSkin: 'gemini-hydrogen', portrait: working,
+  }).src, 'gemini-working.png');
+});
+
+test('Gemini model skin follows automatic selection and a harness gate holds it with its character', () => {
+  const { selectCharacter } = require('../src/main/activity');
+  const { createPortraitSessions } = require('../src/main/portrait-sessions');
+  const argon = { character: 'gemini', portraitSkin: 'gemini-argon' };
+  const carbon = { character: 'gemini', portraitSkin: 'gemini-carbon' };
+  const foreground = { ...argon, at: now };
+  const automatic = { appearance: { character: 'auto' }, foreground, now };
+  assert.equal(selectCharacter(automatic).portraitSkin, argon.portraitSkin);
+  assert.equal(selectCharacter({ ...automatic, appearance: { character: 'gemini' } }).portraitSkin, undefined);
+  assert.equal(selectCharacter({ ...automatic, appearance: { character: 'deepseek' } }).character, 'deepseek');
+  const chooser = createPortraitSessions();
+  const running = () => ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-hydrogen'];
+  assert.equal(chooser.choose('cursor', 'db', running, argon, null, now), argon);
+  assert.equal(chooser.choose('cursor', 'db', running, argon, null, now + 5000), argon);
+  assert.equal(chooser.choose('cursor', 'db', running, carbon, null, now + 10000), argon);
+  assert.equal(chooser.choose('workbuddy', 'db', running, carbon, { character: 'workbuddy' }, now), carbon);
+});
+
+test('Gemini CLI portrait reads the matching recent transcript and rejects ambiguous sessions', (t) => {
+  const os = require('node:os');
+  const { modelForFolder } = require('../src/main/gemini-portrait');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-portrait-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const chats = path.join(root, 'tmp', 'deduplicated-project', 'chats');
+  fs.mkdirSync(chats, { recursive: true });
+  fs.writeFileSync(path.join(chats, '..', '.project_root'), path.join(root, 'Workspace'));
+  fs.writeFileSync(path.join(chats, 'session-1.jsonl'), [
+    { sessionId: 'one' },
+    { type: 'gemini', model: 'gemini-4-carbon' },
+    { type: 'gemini', model: 'gemini-4-argon' },
+    { type: 'user', model: 'gemini-4-hydrogen' },
+  ].map(item => JSON.stringify(item)).join('\n') + '\n{incomplete');
+  const observedAt = Date.now();
+  assert.equal(modelForFolder(root, 'workspace', observedAt), 'gemini-4-argon');
+  assert.equal(modelForFolder(root, 'other-workspace', observedAt), '');
+  fs.writeFileSync(path.join(chats, 'session-2.json'), JSON.stringify({
+    messages: [{ type: 'gemini', model: 'gemini-4-hydrogen' }],
+  }));
+  assert.equal(modelForFolder(root, 'Workspace', observedAt), '');
+  fs.utimesSync(path.join(chats, 'session-1.jsonl'), 0, 0);
+  assert.equal(modelForFolder(root, 'Workspace', observedAt + 4000), 'gemini-4-hydrogen');
+  assert.equal(modelForFolder(root, 'Workspace', observedAt + 310000), '');
+});
+
+test('Antigravity uses generic Gemini artwork for recent input and idle manual selection', () => {
+  const agent = { id: 'antigravity', look: 'gemini' };
+  const ctx = mainContext({
+    agents: () => [], ASSETS: path.join(root, 'assets'), path,
+    fs: { ...fs, readdirSync: dir => [...fs.readdirSync(dir), 'antigravity.png', 'antigravity-working.png'] },
+    foreground: { tool: agent.id, character: agent.id }, lastActivity: { details: { antigravity: now } },
+  });
+  evaluateBlock(main, 'function characterImages(', 'let petWin =', ctx);
+  const images = vm.runInContext('characterImages()', ctx);
+  const select = () => portraitState.selectImage({
+    character: agent.id, appearance: {}, images, now, portraitSkin: 'gemini-argon',
+    portrait: readPortrait(ctx, agent.id),
+  }).src;
+  assert.equal(select(), images['gemini-working']);
+  ctx.foreground = {};
+  ctx.lastActivity.details.antigravity -= 90000;
+  assert.equal(select(), images.gemini);
+  ctx.lastActivity.details.antigravity = now + 1;
+  assert.equal(select(), images.gemini);
+  ctx.agents = () => [agent];
+  agent.image = path.join(root, 'assets', 'characters', 'kimi.png');
+  ctx.lastActivity.details.antigravity = now;
+  const custom = vm.runInContext('characterImages()', ctx);
+  assert.equal(custom.antigravity, custom.kimi);
+  assert.equal(custom['antigravity-working'], undefined);
 });

@@ -3,11 +3,9 @@
 // 与 Kimi 桌面版（providers/kimi.js，本地上下文用量）不是一回事：
 // 这里读的是 https://api.moonshot.cn/v1/users/me/balance，需要用户自己的 API Key。
 // 只读查询，不在模块加载时发请求；解析逻辑拆成纯函数方便单测。
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { requestRetry } = require('../http');
-const { base, num, fmtMoney } = require('./util');
+const { base, num, fmtMoney, normBase: normalizeBase } = require('./util');
+const discovery = require('../provider-discovery');
 
 const DEFAULT_BASE = 'https://api.moonshot.cn';
 
@@ -26,18 +24,13 @@ function isKimiProviderId(value) {
 }
 
 // 用户从模板填出来的 base 常带 /anthropic、/coding/v1、/v1 后缀；余额接口只认站点根。
+// 没写协议头的地址（api.moonshot.cn/v1）也能补成 https。
 function normBase(value) {
-  let text = String(value || '').trim();
-  if (!text) return DEFAULT_BASE;
-  // 用户从模板里抄出来的地址可能没有协议头（api.moonshot.cn/v1）。
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'https://' + text.replace(/^\/+/, '');
-  text = text.replace(/\/+$/, '');
-  const stripped = text
-    .replace(/\/anthropic$/i, '')
-    .replace(/\/coding\/v1$/i, '')
-    .replace(/\/v1$/i, '')
-    .replace(/\/+$/, '');
-  return stripped || DEFAULT_BASE;
+  return normalizeBase(value, {
+    fallback: DEFAULT_BASE,
+    addScheme: true,
+    suffixes: [/\/anthropic$/i, /\/coding\/v1$/i, /\/v1$/i],
+  });
 }
 
 // Kimi Code 订阅端点不提供按量余额接口；404 时给出可读原因。
@@ -107,11 +100,6 @@ async function fetchSnapshot(p, ctx) {
   return s;
 }
 
-function ruleApiKey(rule) {
-  const key = rule?.config?.access?.apiKey || rule?.config?.apiKey || rule?.apiKey;
-  return typeof key === 'string' && key.trim() ? key.trim() : '';
-}
-
 function ruleBase(rule) {
   const configured = rule?.config?.api?.baseUrl || rule?.config?.access?.baseUrl;
   if (typeof configured === 'string' && configured.trim()) return normBase(configured);
@@ -127,18 +115,10 @@ function ruleBase(rule) {
  * 找不到、文件损坏或没有 Key 都返回 null。
  */
 function detectFromZcode({ home } = {}) {
-  const root = typeof home === 'string' && home ? home : (process.env.USERPROFILE || os.homedir());
-  const file = path.join(root, '.zcode', 'v2', 'provider_config.json');
-  let config = null;
-  try {
-    config = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-  } catch (_) { return null; }
-  const rules = config?.config?.providerConfigRules?.providerRules;
-  if (!Array.isArray(rules)) return null;
-  for (const rule of rules) {
+  for (const rule of discovery.readZcodeRules({ home })) {
     if (!rule || typeof rule !== 'object') continue;
     if (!isKimiProviderId(rule.providerId) && !isKimiProviderId(rule.templateId)) continue;
-    const apiKey = ruleApiKey(rule);
+    const apiKey = discovery.ruleApiKey(rule);
     if (!apiKey) continue;
     const baseUrl = ruleBase(rule);
     if (!baseUrl) continue;
@@ -147,11 +127,8 @@ function detectFromZcode({ home } = {}) {
   return null;
 }
 
-// 用户显式停用的源（墓碑 id）：主进程在补种前告知，命中的源只补 Key、不启用。
-let offIdsDefault = new Set();
-function setOffIds(ids) {
-  offIdsDefault = ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []);
-}
+const offIdsStore = discovery.createOffIdsHolder();
+function setOffIds(ids) { offIdsStore.set(ids); }
 
 /**
  * 幂等补种：已有 moonshot 源且带 Key 时完全不动（尊重用户名称/启停/地址）；
@@ -162,33 +139,21 @@ function setOffIds(ids) {
  */
 function seedProvider(providers, detected, offIds) {
   if (!Array.isArray(providers) || !detected) return false;
-  const apiKey = typeof detected.apiKey === 'string' ? detected.apiKey.trim() : '';
-  if (!apiKey) return false;
-  const off = offIds === undefined ? offIdsDefault : (offIds instanceof Set ? offIds : new Set(Array.isArray(offIds) ? offIds : []));
-  const existing = providers.find((p) => p && p.type === 'moonshot');
-  if (existing) {
-    if (typeof existing.apiKey === 'string' && existing.apiKey.trim()) return false;
-    existing.apiKey = apiKey;
-    if (!existing.baseUrl && detected.baseUrl) existing.baseUrl = normBase(detected.baseUrl);
-    // 墓碑里的源是用户显式停用过的：补 Key 也不启用。
-    if (!off.has(existing.id)) existing.enabled = true;
-    return true;
-  }
-  let id = 'kimi-api';
-  let n = 2;
-  while (providers.some((p) => p && p.id === id)) id = 'kimi-api-' + n++;
-  providers.push({
-    id,
-    type: 'moonshot',
-    name: 'Kimi API',
-    enabled: true,
-    character: 'kimi',
-    baseUrl: normBase(detected.baseUrl),
-    apiKey,
-    lowBalance: 5,
-    warnPercent: 90,
+  return discovery.seedDetected(providers, [detected], offIds === undefined ? offIdsStore.get() : offIds, {
+    matches: (existing) => existing.type === 'moonshot',
+    fill: (existing, item) => { if (!existing.baseUrl && item.baseUrl) existing.baseUrl = normBase(item.baseUrl); },
+    create: (item, list) => ({
+      id: discovery.uniqueId(list, 'kimi-api'),
+      type: 'moonshot',
+      name: 'Kimi API',
+      enabled: true,
+      character: 'kimi',
+      baseUrl: normBase(item.baseUrl),
+      apiKey: typeof item.apiKey === 'string' ? item.apiKey.trim() : '',
+      lowBalance: 5,
+      warnPercent: 90,
+    }),
   });
-  return true;
 }
 
 module.exports = {

@@ -19,6 +19,12 @@ const capabilityStubs = (enabled) => ({
 });
 const { isRelay, relayMetric, quotaWindows, windowUnavailable, walletIdentity } = require('../src/shared/usage');
 const harnessKind = require('../src/shared/harness-kind');
+const FORMAT_JS = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 // T-141：activity.detect 收不到 qoder agent 时会兜底扫真实 ~/.qoder-cn/projects，
 // 宿主正在用的 Qoder 会话会混进 det，测试结果随本机状态漂移。
@@ -182,6 +188,7 @@ test('project panel follows the current workspace while preserving a manual edit
       } },
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
   const view = query('#project-view'), input = query('#project-root');
   view.open = true;
@@ -3255,7 +3262,7 @@ test('project target picks the newer of two fresh projects', (t) => {
   assert.equal(reversed.project.project, newer);
 });
 
-test('every portrait variant declared in portrait-state ships a PNG', () => {
+test('every portrait variant and independent Gemini-family portrait ships a PNG', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/shared/portrait-state.js'), 'utf8');
   const start = source.indexOf('const variants = {');
   assert.ok(start >= 0, 'variants table missing');
@@ -3276,7 +3283,11 @@ test('every portrait variant declared in portrait-state ships a PNG', () => {
       if (!fs.existsSync(path.join(assets, file))) missing.push(file);
     }
   }
-  assert.deepEqual(missing, [], 'declared variants without a shipped PNG');
+  for (const skin of ['gemini-hydrogen', 'gemini-carbon', 'gemini-argon']) {
+    const file = skin + '.png';
+    if (!fs.existsSync(path.join(assets, file))) missing.push(file);
+  }
+  assert.deepEqual(missing, [], 'portrait files missing from assets/characters');
   // 用户实机反馈缺图的五张休息差分 + 既有状态差分必须在册且真实存在。
   for (const file of [
     'kimi-rest.png', 'mimo-rest.png', 'hy-rest.png', 'qwen-rest.png', 'grok-rest.png',
@@ -3457,6 +3468,7 @@ test('Claude quota comes before concurrent ZCode, and the open bubble follows it
     fmtMoney: (v) => '$' + v.toFixed(2), fmtLeft: () => '',
     renderPage: () => {}, pages: [], pageIdx: 0,
   });
+  preloadFormat(ctx);
   vm.runInContext(main.slice(main.indexOf('function activeProviderIds('), main.indexOf('// ---------- 台词生成')), ctx);
   vm.runInContext(pet.slice(pet.indexOf('  function quotaProviders('), pet.indexOf('  function updatePortrait(')), ctx);
   vm.runInContext(pet.slice(pet.indexOf('  function amountStyle('), pet.indexOf('  function randomLines(')), ctx);
@@ -3493,7 +3505,7 @@ test('foreground model label changes publish data even when the mascot stays the
     foreground: { tool: 'claude', label: 'Claude Code · model-v1', quotaTool: 'claude' }, currentCharacter: 'claude',
     winsnap: { foregroundWindow: () => ({ hwnd: 'claude' }), titledWindows: () => [] },
     updatePetFullscreenVisibility: () => {}, ownHwnd: () => 'pet',
-    activity: { routeForWindow: () => mascot, characterForWindow: () => tool, isBrowserWindow: () => false }, mascotOf: () => mascot,
+    activity: { routeForWindow: () => mascot, characterForWindow: () => tool, isBrowserWindow: () => false }, mascotSelection: () => ({ character: mascot }),
     quotaRoutes: { claude: { mode: 'matched', id: 'relay' }, codex: { mode: 'matched', id: '0011' } },
     agents: () => [{ id: 'claude', name: 'Claude Code' }], config: { data: {} },
     agentModel: { info: () => ({ ok: true, model }) },
@@ -3533,12 +3545,13 @@ test('Gemini desktop, browser and CLI retain separate quota displays when the ma
   const browser = { hwnd: 'browse', processName: 'chrome.exe', title: 'Dialog - Gemini - Google Chrome' };
   let win = cli;
   const updates = [];
+  let portraitSkin = 'gemini-argon';
   const ctx = vm.createContext({
     URL, foreground: {}, recent: {}, currentCharacter: 'gemini', character: 'gemini',
     knownAgentWins: null, lastAgentWin: null, lastActivity: { details: { gemini: Date.now() } },
     winsnap: { foregroundWindow: () => win, titledWindows: () => [cli, browser] },
     updatePetFullscreenVisibility: () => {}, ownHwnd: () => 'pet',
-    activity: require('../src/main/activity'), mascotOf: () => 'gemini', modelMascotOf: () => 'gemini', agentModel: { info: () => null },
+    activity: require('../src/main/activity'), mascotOf: () => 'gemini', mascotSelection: (_tool, _observed, title) => ({ character: 'gemini', portraitSkin: title ? portraitSkin : '' }), modelMascotOf: () => 'gemini', agentModel: { info: () => null },
     agents: () => [], config: { data: { activity: {}, providers } },
     enabledProviders: () => providers,
     providerTool: require('../src/main/quota-route').providerTool, harnessKind,
@@ -3550,6 +3563,7 @@ test('Gemini desktop, browser and CLI retain separate quota displays when the ma
     data: { config: { providers }, snapshots: { route: { ok: true, balance: 12.3, currency: 'USD' } }, ledgers: {} },
     window: { PetUsage: require('../src/shared/usage') }, fmtMoney: (n) => '$' + n.toFixed(2),
   });
+  preloadFormat(ctx);
   vm.runInContext(main.slice(main.indexOf('function focusedQuotaRoute('), main.indexOf('function providerById(')), ctx);
   vm.runInContext(main.slice(main.indexOf('function activeProviderIds('), main.indexOf('// ---------- 台词生成')), ctx);
   vm.runInContext(main.slice(main.indexOf('function checkWindows('), main.indexOf('// ---------- 渲染进程通信')), ctx);
@@ -3595,6 +3609,12 @@ test('Gemini desktop, browser and CLI retain separate quota displays when the ma
   win = cli;
   vm.runInContext('checkWindows()', ctx);
   assert.equal(updates.length, 7);
+  assert.equal(ctx.foreground.portraitSkin, 'gemini-argon');
+  portraitSkin = 'gemini-hydrogen';
+  vm.runInContext('checkWindows()', ctx);
+  assert.equal(updates.length, 8, 'only the model skin changed');
+  assert.equal(ctx.foreground.portraitSkin, 'gemini-hydrogen');
+  assert.equal(ctx.foreground.quotaTool, 'gemini');
 
   ctx.quotaRoutes.gemini = { mode: 'official' };
   ctx.data.snapshots.gemini = { ok: true, windows: [{ key: 'pro', usedPercent: 75 }, { key: 'flash', usedPercent: 10 }], geminiModelWindows: [
@@ -3611,7 +3631,7 @@ test('pushData carries the tray-caliber character list and falls back before res
   const sent = [];
   const ctx = vm.createContext({
     menuCharacters: () => { order.push('menuCharacters'); return [{ id: 'grok', name: 'Grok 娘 · xAI' }]; },
-    resolveCharacter: () => { order.push('resolveCharacter'); return 'grok'; },
+    characterSelection: () => { order.push('resolveCharacter'); return { character: 'grok' }; },
     currentCharacter: null, currentLaunchTarget: null,
     launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
     updateTrayMenu: () => {},
@@ -3877,7 +3897,7 @@ test('quota rows drop providers whose tool was deleted (quotaProviderIds) while 
   const cfg = { data: { refresh: {}, agents: [], providers: [{ id: 'qoder', type: 'qoder', enabled: true }] } };
   const ctx = vm.createContext({
     menuCharacters: () => [],
-    resolveCharacter: () => 'grok',
+    characterSelection: () => ({ character: 'grok' }),
     currentCharacter: null, currentLaunchTarget: null,
     launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
     updateTrayMenu: () => {},
@@ -3933,7 +3953,7 @@ test('API-key sources without a local tool are never filtered out of quotaProvid
   const cfg = { data: { refresh: {}, agents: [] } };
   const ctx = vm.createContext({
     menuCharacters: () => [],
-    resolveCharacter: () => 'grok',
+    characterSelection: () => ({ character: 'grok' }),
     currentCharacter: null, currentLaunchTarget: null,
     launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
     updateTrayMenu: () => {},
@@ -3993,6 +4013,7 @@ test('panel character dropdown shares the tray caliber: absent characters vanish
       addEventListener() {},
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
   assert.ok(dataHandler, 'panel.js registers a data handler');
   // 全量 characters 里还有 Kimi 娘，但同口径 availableCharacters 已把它过滤掉；disabled 的 kimi 数据源也不占额度行
@@ -4060,6 +4081,7 @@ test('relay quota card falls back to cumulative usage with the source host, and 
       addEventListener() {},
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
   assert.ok(dataHandler, 'panel.js registers a data handler');
   const provider = { id: 'relay', type: 'newapi', name: 'Claude 中转', baseUrl: 'https://chat.ekti.cc/v1', enabled: true };
@@ -4099,7 +4121,7 @@ test('relay quota card falls back to cumulative usage with the source host, and 
   assert.match(html, /网络失败/);
 });
 
-test('stuck claim merges into the quota row instead of adding a second line', () => {
+test('stuck claim stays actionable when the quota window is hidden', () => {
   const usage = require('../src/shared/usage');
   const nodes = new Map();
   function element() {
@@ -4124,6 +4146,7 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
       addEventListener() {},
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
   const provider = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
   const claim = { key: 'stuck:qoder:primary:1799337600', kind: 'stuck', windowKey: 'primary', label: '套餐额度', providerId: 'qoder', providerName: 'Qoder', resetsAt: 1799337600, resetsAtLabel: '到期', advice: '套餐额度用完了，2天后到期。' };
@@ -4142,11 +4165,11 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   const claimRow = (html) => (html.match(/<div class="row[^"]*"[^>]*data-claim="[^"]*"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
   const claimTitle = (html) => (claimRow(html).match(/title="([^"]*)"/) || ['', ''])[1];
 
-  // (a) 有出路文案 + 有常规额度行 → 提示行合并进那一行，那一行自己就是已读入口。
-  let html = card({ qoder: { ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
+  // (a) 临界额度仍有余量，提醒沿用常规行的已读入口。
+  let html = card({ qoder: { ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 99, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
   assert.doesNotMatch(html, /💡/, '同一个源不再出两行');
   assert.equal(rowCount(html), 1, '同一个源只渲染一行');
-  assert.match(html, /已用 100%/);
+  assert.match(html, /已用 99%/);
   assert.match(html, /title="[^"]*套餐额度用完了/, '出路建议挂到常规行的悬停提示上');
   assert.match(html, /后到期/, '套餐到期不写成重置');
   assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '合并行自己带已读入口（点一下标记已读）');
@@ -4164,12 +4187,12 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   assert.match(tipRow, /data-claim="stuck:qoder:primary:1799337600"/, '提示行仍带已读入口');
   assert.equal((html.match(/data-claim=/g) || []).length, 1, '旧登记只有一个已读入口');
 
-  // (c) gemini 官方模型窗口：出路文案落到模型行，那一行同样带已读入口。
+  // (c) 耗尽的 Gemini 模型行隐藏，提醒保留独立的已读入口。
   const gprov = { id: 'gcli', type: 'gemini', name: 'Gemini CLI', enabled: true };
   const gclaim = { key: 'stuck:gcli:pro:1799337600', kind: 'stuck', windowKey: 'pro', label: 'Pro', providerId: 'gcli', providerName: 'Gemini CLI', resetsAt: 1799337600, resetsAtLabel: '重置', advice: 'Pro 用完了，2天后重置。' };
   html = card({ gcli: { ok: true, windows: [{ key: 'pro', label: 'Pro', usedPercent: 100, resetsAt: 1799337600 }], geminiModelWindows: [{ label: 'gemini-3-pro', group: 'pro', usedPercent: 100, resetsAt: 1799337600 }] } }, [gclaim], [gprov]);
-  assert.match(html, /gemini-3-pro/, '官方模型行照旧渲染');
-  assert.match(html, /data-claim="stuck:gcli:pro:1799337600"/, 'gemini 模型窗口那一行也带已读入口');
+  assert.doesNotMatch(html, /gemini-3-pro/, '耗尽模型行隐藏');
+  assert.match(html, /data-claim="stuck:gcli:pro:1799337600"/, 'Gemini 的提醒仍有已读入口');
   assert.match(claimTitle(html), /Pro 用完了/, '模型行的悬停提示带出路文案');
   assert.match(claimTitle(html), /点一下标记已读，停止提醒/);
 
@@ -4186,13 +4209,13 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   const usedRow = mrows.find((r) => /gemini-3-pro<\/span>/.test(r)) || '';
   const spareRow = mrows.find((r) => /gemini-3-pro-preview<\/span>/.test(r)) || '';
   const flashRow = mrows.find((r) => /gemini-3-flash<\/span>/.test(r)) || '';
-  assert.ok(usedRow && spareRow && flashRow, '同组两行加别的组一行都渲染');
-  assert.equal((html.match(/data-claim="stuck:gcli:pro:1799337600"/g) || []).length, 1, '同组多行时已读入口只出现一次');
-  assert.match(usedRow, /data-claim="stuck:gcli:pro:1799337600"/, '入口挂在该组用得最多的那行');
-  assert.match(usedRow, /role="button"/, '入口行是按钮');
-  assert.match(usedRow, /tabindex="0"/, '入口行键盘可停靠');
-  assert.match(usedRow, /剩 0%/, '用完那行显示剩 0%');
-  assert.match(usedRow, /title="[^"]*点一下标记已读，停止提醒/, '入口行的悬停提示写明怎么停提醒');
+  assert.equal(usedRow, '', '耗尽模型行隐藏');
+  assert.ok(spareRow && flashRow, '可用模型行保留');
+  assert.equal((html.match(/data-claim="stuck:gcli:pro:1799337600"/g) || []).length, 1, '只有一个已读入口');
+  assert.match(claimRow(html), /claim-stuck/);
+  assert.match(claimRow(html), /role="button"/);
+  assert.match(claimRow(html), /tabindex="0"/);
+  assert.match(claimTitle(html), /点一下标记已读，停止提醒/);
   assert.doesNotMatch(spareRow, /data-claim/, '同组没用完的那行不带已读入口');
   assert.doesNotMatch(spareRow, /role="button"/, '同组没用完的那行不当按钮播报');
   assert.doesNotMatch(spareRow, /tabindex=/, '同组没用完的那行不多一个 Tab 停靠点');
@@ -4200,9 +4223,9 @@ test('stuck claim merges into the quota row instead of adding a second line', ()
   assert.match(spareRow, /title="[^"]*Pro 用完了/, '同组没用完的那行仍带出路文案');
   assert.doesNotMatch(flashRow, /data-claim/, '别的组那行也不带已读入口');
 
-  // (d) 快照变旧：合并行照旧带已读入口。
+  // (d) 快照变旧：独立提醒仍保留已读入口。
   html = card({ qoder: { ok: true, stale: true, at: Date.now(), windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] } });
-  assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '快照变旧时合并行仍带已读入口');
+  assert.match(html, /data-claim="stuck:qoder:primary:1799337600"/, '快照变旧时独立提醒仍有已读入口');
 
   // 额度行没了（刷新失败）→ 提示行照旧保留，不丢信息。
   html = card({ qoder: { ok: false, error: 'fetch failed: ERR_NETWORK timeout' } });
@@ -4263,6 +4286,7 @@ test('a stuck claim stored before the advice field existed still shows its way o
       addEventListener() {},
     },
   });
+  preloadFormat(ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8'), ctx);
   const provider = { id: 'qoder', type: 'qoder', name: 'Qoder', enabled: true };
   // 升级前落库的旧登记：既没有 advice，也没有 resetsAtLabel
@@ -4283,13 +4307,13 @@ test('a stuck claim stored before the advice field existed still shows its way o
   const card = (snapshot, claims, provs) => { dataHandler(payload(snapshot, claims, provs)); return query('#info').innerHTML; };
   const claimRow = (html) => (html.match(/<div class="row claim claim-stuck"[^>]*>[\s\S]*?<\/div>/) || [''])[0];
 
-  // 常规额度行在，但旧登记没有出路文案：提示行必须留下（出路信息不许净丢失）
+  // 耗尽额度行隐藏，旧登记的提示仍沿用窗口的到期文案。
   let html = card({ ok: true, windows: [{ key: 'primary', label: '套餐额度', usedPercent: 100, resetsAt: 1799337600, resetsAtLabel: '到期' }] });
   let row = claimRow(html);
   assert.ok(row, '旧登记的出路提示行还在');
   assert.match(row, /后到期/, '提示行按窗口口径写到期');
   assert.doesNotMatch(row, /后重置/);
-  assert.match(html, /已用 100%/, '常规额度行照旧在');
+  assert.doesNotMatch(html, /已用 100%/, '耗尽额度行隐藏');
 
   // 直连 API Key 的 Gemini 源没有窗口行：出路提示不许被并进不存在的行
   const gprov = { id: 'gcli', type: 'gemini', name: 'Gemini CLI', enabled: true };
@@ -4443,11 +4467,12 @@ test('character selection reports the tool and model while keeping older reasons
 test('Cursor mascot follows the active model and never borrows another host when it is unknown', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
   const slice = source.slice(source.indexOf('function charOf('), source.indexOf('function characterImages('));
-  const portraitGate = require('../src/shared/portrait-gate');
-  const info = { value: { ok: true, character: 'gemini', label: 'Gemini 4 Argon' } };
+  const { createPortraitSessions } = require('../src/main/portrait-sessions');
+  const info = { value: { ok: true, character: 'gemini', model: 'gemini-4-argon', modelFromComposer: true, label: 'Gemini 4 Argon' } };
   const agentInfo = { value: null };
   const ctx = vm.createContext({ ...capabilityStubs(true),
     cursorModel: { info: () => info.value },
+    portraitState: require('../src/shared/portrait-state'),
     agentModel: { info: () => agentInfo.value },
     config: { data: { providers: [] } },
     enabledProviders: () => [],
@@ -4456,7 +4481,7 @@ test('Cursor mascot follows the active model and never borrows another host when
       { id: 'claude', keys: ['claude'] }, { id: 'gemini', keys: ['gemini'] },
       { id: 'qwen', keys: ['qwen'] },
     ],
-    portraitGate,
+    createPortraitSessions, path, process, codexHome: () => path.join(os.homedir(), '.codex'),
     lastActivity: { details: {} },
     quotaProjectRoot: () => '', hostModel: { latest: () => null },
     harnessModel: { read: () => null },
@@ -4465,6 +4490,10 @@ test('Cursor mascot follows the active model and never borrows another host when
   });
   vm.runInContext(slice, ctx);
   assert.equal(vm.runInContext("mascotOf('cursor')", ctx), 'gemini', 'Cursor 用 Gemini 时应该显示哈基米');
+  assert.equal(vm.runInContext("mascotSelection('cursor').portraitSkin", ctx), 'gemini-argon');
+  info.value.modelFromComposer = false;
+  assert.equal(vm.runInContext("mascotSelection('cursor').portraitSkin", ctx), '', 'configured default is not an observed model');
+  assert.equal(vm.runInContext("mascotOf('antigravity')", ctx), 'antigravity');
   info.value = { ok: true, character: 'claude', label: 'Claude Opus 4.7' };
   assert.equal(vm.runInContext("mascotOf('cursor')", ctx), 'claude', 'Cursor 用 Claude 时显示 Claude');
   assert.equal(vm.runInContext("mascotOf('codex')", ctx), 'codex', '普通工具仍走原来的角色映射');
@@ -4482,91 +4511,7 @@ test('Cursor mascot follows the active model and never borrows another host when
   info.value = { ok: false, character: null, label: '' };
   assert.equal(vm.runInContext("mascotOf('cursor')", ctx), null, '读不到本机模型时不借用宿主默认角色');
 
-  // —— 立绘闸门（T-193）：在用模型 ≥ 3 个走 harness 立绘，≤ 2 个仍按模型立绘 ——
-  // 每个场景用新上下文：闸门计数有 30 秒 TTL，同一个上下文里改不动。
-  const now = Date.now();
-  const gateCtx = (details, readers = {}, { activity = {}, clock = { t: Date.now() } } = {}) => {
-    const c = vm.createContext({ ...capabilityStubs(true),
-      cursorModel: { info: () => readers.cursor || null },
-      agentModel: { info: (id) => readers[id] || null },
-      quotaProjectRoot: () => '', hostModel: { latest: () => readers.zcode || null },
-      harnessModel: { read: ({ harness }) => readers[harness] || null },
-      charRailProject: () => 'D:\\demo',
-      homeDir: () => os.homedir(),
-      lastActivity: { details },
-      portraitGate,
-      Date: { now: () => clock.t },
-      config: { data: { providers: [], agents: [], activity } },
-      enabledProviders: () => [],
-      allCharacters: () => [
-        { id: 'deepseek', keys: ['deepseek'] }, { id: 'codex', keys: ['codex'] },
-        { id: 'claude', keys: ['claude'] }, { id: 'gemini', keys: ['gemini'] },
-        { id: 'qwen', keys: ['qwen'] },
-      ],
-    });
-    vm.runInContext(slice, c);
-    return c;
-  };
-  const kimi = (model) => ({ ok: true, model, character: 'kimi', auto: false });
-  const claude = { ok: true, model: 'claude-opus-4-7', character: 'claude', auto: false };
 
-  const three = gateCtx({ cursor: now, workbuddy: now, zcode: now },
-    { cursor: claude, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", three), 'workbuddy', '3 个在用模型时改用 harness 立绘');
-  assert.equal(vm.runInContext("mascotOf('cursor')", three), 'cursor', '3 个在用模型时 Cursor 也不借模型娘');
-
-  const two = gateCtx({ cursor: now, workbuddy: now }, { cursor: claude, workbuddy: kimi('kimi-k2.5') });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", two), 'kimi', '2 个在用模型时仍按模型立绘');
-  assert.equal(vm.runInContext("mascotOf('cursor')", two), 'claude', '2 个在用模型时 Cursor 仍跟模型');
-
-  const unreadable = gateCtx({ cursor: now, workbuddy: now, qoder: now },
-    { cursor: claude, workbuddy: kimi('kimi-k2.5') });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", unreadable), 'kimi', '读不到模型的工具不计入模型数');
-
-  const same = gateCtx({ cursor: now, workbuddy: now, zcode: now },
-    { cursor: kimi('Kimi-K2.5'), workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'KIMI-K2.5', character: 'kimi' } });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", same), 'kimi', '两个工具用同一个模型只算 1 个');
-
-  const idle = gateCtx({}, { cursor: claude, workbuddy: kimi('kimi-k2.5') });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", idle), 'kimi', '没有在用工具时退化为按模型立绘');
-  assert.equal(portraitGate.useHarnessPortrait(null), false, '计数算不出来时退化为按模型立绘');
-
-  // —— T-195：activity.detect 的 DSH Desktop 工具键是 deepseek，必须走 DSH 的模型读取器（harness-model 只认 dsh）——
-  const dsh = { model: 'deepseek-v3.2' };
-  const bridged = gateCtx({ deepseek: now, claude: now, codex: now },
-    { dsh, claude: { model: 'claude-opus-4-7' }, codex: { model: 'gpt-5-codex' }, workbuddy: kimi('kimi-k2.5') });
-  assert.deepEqual(Array.from(vm.runInContext('inUseModels()', bridged)),
-    ['deepseek-v3.2', 'claude-opus-4-7', 'gpt-5-codex'], 'deepseek 键按 DSH 读取模型，不算成读不到');
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", bridged), 'workbuddy', 'deepseek 也在用时共 3 个模型，改用 harness 立绘');
-
-  const dshOnly = gateCtx({ deepseek: now }, { dsh, workbuddy: kimi('kimi-k2.5') });
-  assert.deepEqual(Array.from(vm.runInContext('inUseModels()', dshOnly)), ['deepseek-v3.2'], '只映射到 DSH 一个读取器，不凭空多算模型');
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", dshOnly), 'kimi', 'deepseek 单工具只算 1 个模型，仍按模型立绘');
-
-  // —— T-195：TTL 内不重算，过期才重算 ——
-  const clock = { t: now };
-  const ttl = gateCtx({ cursor: now, workbuddy: now },
-    { cursor: claude, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } }, { clock });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", ttl), 'kimi', '2 个在用模型时按模型立绘');
-  ttl.lastActivity.details = { cursor: now, workbuddy: now, zcode: now };
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", ttl), 'kimi', 'TTL 内不重算，新活跃的工具还不算数');
-  clock.t = now + 31000;
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", ttl), 'workbuddy', 'TTL 过期后重算，3 个模型改用 harness 立绘');
-
-  // —— T-195：超出活跃窗口（config.activity.windowMin，默认 15 分钟）的工具不计入 ——
-  const staleReaders = { cursor: claude, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } };
-  const stale = gateCtx({ cursor: now, workbuddy: now, zcode: now - 16 * 60000 }, staleReaders);
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", stale), 'kimi', '超出活跃窗口的工具不计入模型数');
-  const wide = gateCtx({ cursor: now, workbuddy: now, zcode: now - 16 * 60000 }, staleReaders, { activity: { windowMin: 30 } });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", wide), 'workbuddy', 'windowMin 放宽后同一批工具计入 3 个模型');
-
-  // —— T-195：模型为 Auto 的工具不计入 ——
-  const autoCursor = gateCtx({ cursor: now, workbuddy: now, zcode: now },
-    { cursor: { ok: true, model: 'cursor-auto', character: null, auto: true }, workbuddy: kimi('kimi-k2.5'), zcode: { modelId: 'glm-4.6', character: 'zcode' } });
-  assert.equal(vm.runInContext("mascotOf('workbuddy')", autoCursor), 'kimi', 'Cursor 是 Auto 时不计入模型数');
-  const autoAgent = gateCtx({ cursor: now, workbuddy: now, zcode: now },
-    { cursor: claude, workbuddy: { ok: true, model: 'fast-model', character: null, auto: true }, zcode: { modelId: 'glm-4.6', character: 'zcode' } });
-  assert.equal(vm.runInContext("mascotOf('cursor')", autoAgent), 'claude', 'agent 读到 Auto/档位名时不计入模型数');
 });
 
 test('T-195 额度排序用模型角色，不跟着立绘闸门走成 harness 角色', () => {
@@ -5761,8 +5706,8 @@ test('external handoff notifies only sponsor moments and dedupes the same engage
   const gate = write('HANDOFF-E-TH-gate.md', { kind: 'sponsor-gate', module: '转接', gate: 'plan', ask: '选 A 还是 B？' }, '确认计划');
   const gate2 = write('HANDOFF-E-TH-gate-2.md', { kind: 'sponsor-gate', module: '转接', gate: 'plan' }, '确认计划再写');
   const ask = write('HANDOFF-E-TH-ask.md', { kind: 'sponsor-gate', module: '转接', gate: 'ask-sponsor', ask: '额度用哪家？' }, '提问');
-  const ready = write('HANDOFF-E-TH-ready.md', { kind: 'deliverable-ready', module: '转接' }, '可验收');
-  const ready2 = write('HANDOFF-E-TH-ready-2.md', { kind: 'deliverable-ready', module: '转接' }, '可验收再写');
+  const ready = write('HANDOFF-E-TH-ready.md', { kind: 'deliverable-ready', needsHuman: true, module: '转接' }, '可验收');
+  const ready2 = write('HANDOFF-E-TH-ready-2.md', { kind: 'deliverable-ready', needsHuman: true, module: '转接' }, '可验收再写');
   const ret = write('HANDOFF-RETURN-E-TH.md', { kind: 'returned', module: '转接', returned: true }, 'return E-TH');
   const retLegacy = write('HANDOFF-RETURN-E-TH-legacy.md', { kind: 'return', returned: true }, 'return E-TH');
   try {
@@ -5794,7 +5739,7 @@ test('external handoff notifies only sponsor moments and dedupes the same engage
     mem = rememberAnnounce(mem, dReady, { file: ready, at: 6 });
     assert.equal(decideAnnounce({ file: ready2, at: 7 }, mem).channel, 'silent');
     const dRet = decideAnnounce({ file: ret, at: 8 }, mem);
-    assert.equal(dRet.channel, 'inbox');
+    assert.equal(dRet.channel, 'silent');
     assert.equal(dRet.phase, 'returned');
     mem = rememberAnnounce(mem, dRet, { file: ret, at: 8 });
     assert.equal(decideAnnounce({ file: retLegacy, at: 9 }, mem).channel, 'silent', 'legacy kind return is the same returned moment');
@@ -5931,8 +5876,9 @@ test('PM sponsor prompts show the concrete item, where to act, and stay quiet fo
       dedupeKey(metaFromHandoff(changed), changed, 'deliverable-ready'));
     const first = decideAnnounce({ file: readyFile, at: 3 }, {});
     const memory = rememberAnnounce({}, first, { file: readyFile, at: 3 });
-    assert.equal(decideAnnounce({ file: same, at: 6 }, memory).channel, 'silent');
-    assert.equal(decideAnnounce({ file: changed, at: 7 }, memory).channel, 'inbox');
+    assert.equal(first.channel, 'skip');
+    assert.equal(decideAnnounce({ file: same, at: 6 }, memory).channel, 'skip');
+    assert.equal(decideAnnounce({ file: changed, at: 7 }, memory).channel, 'skip');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
@@ -6549,7 +6495,7 @@ test('usage-rate bubble text carries value, unit, source and observation window,
   const from = pet.indexOf('// t059-format-rate:begin');
   const to = pet.indexOf('// t059-format-rate:end');
   assert.ok(from > 0 && to > from, 'formatUsageRate markers missing');
-  const ctx = vm.createContext({});
+  const ctx = preloadFormat(vm.createContext({}));
   vm.runInContext(pet.slice(from, to), ctx);
   const format = (rate, source, now, detail = '') => vm.runInContext(
     `formatUsageRate(${JSON.stringify(rate)}, ${JSON.stringify(source)}, ${now}, ${JSON.stringify(detail)})`, ctx);
@@ -6885,7 +6831,11 @@ test('exclusive harnesses keep only official sources while open hosts may use AP
 test('ZCode foreground uses the actual model portrait but keeps ZCode as the launch target', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
   const pushes = [];
+  let now = Date.now();
+  let models = [];
   const ctx = vm.createContext({
+    Date: { now: () => now },
+    createPortraitSessions: require('../src/main/portrait-sessions').createPortraitSessions,
     foreground: {}, recent: {}, currentCharacter: 'zcode', currentLaunchTarget: 'zcode',
     knownAgentWins: null, lastAgentWin: null,
     winsnap: {
@@ -6896,7 +6846,12 @@ test('ZCode foreground uses the actual model portrait but keeps ZCode as the lau
     activity: { routeForWindow: () => 'zcode', characterForWindow: () => 'zcode', isBrowserWindow: () => false },
     agents: () => [{ id: 'zcode', name: 'ZCode' }],
     agentModel: { info: () => null },
-    quotaProjectRoot: () => '', hostModel: { latest: () => ({ character: 'kimi', label: 'ZCode · Kimi K3', modelId: 'kimi-k3' }) },
+    quotaProjectRoot: () => '', homeDir: () => '',
+    hostModel: {
+      latest: () => ({ character: 'kimi', label: 'ZCode · Kimi K3', modelId: 'kimi-k3' }),
+      runningModels: () => models,
+    },
+    enabledProviders: () => [], allCharacters: () => [{ id: 'zcode', keys: ['zcode'] }],
     config: { data: {} }, quotaRoutes: {},
     observeCodexCompletion: () => 0, displayedClaudeSignin: false,
     currentPortraitState: () => null, portraitOnly: () => false,
@@ -6907,6 +6862,7 @@ test('ZCode foreground uses the actual model portrait but keeps ZCode as the lau
     log: (_tag, error) => { throw new Error(error); },
   });
   vm.runInContext(source.slice(source.indexOf('function characterFocus('), source.indexOf('function claudeCredentialRevision(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('function charOf('), source.indexOf('function characterImages(')), ctx);
   vm.runInContext(source.slice(source.indexOf('function checkWindows('), source.indexOf('// ---------- 渲染进程通信')), ctx);
   vm.runInContext('checkWindows()', ctx);
   // 立绘/标题跟随实际模型，前台工具与额度归属仍是 ZCode。
@@ -6922,6 +6878,11 @@ test('ZCode foreground uses the actual model portrait but keeps ZCode as the lau
   assert.equal(vm.runInContext('launchCharacterFor("zcode")', ctx), 'zcode');
   assert.equal(ctx.currentLaunchTarget, 'zcode');
   assert.ok(pushes.length >= 1);
+  models = ['kimi-k3', 'glm-5', 'deepseek-v4'];
+  for (let i = 0; i < 3; i++) { now += 5000; vm.runInContext('checkWindows()', ctx); }
+  assert.equal(ctx.foreground.character, 'zcode', '前台也遵循 ZCode 自身的并发立绘闸门');
+  assert.equal(ctx.foreground.label, 'ZCode · Kimi K3', '立绘切换不影响当前模型标签');
+
 });
 
 test('Kimi Work bubble shows official-only quota and never falls back to Kimi API', () => {
@@ -6942,6 +6903,7 @@ test('Kimi Work bubble shows official-only quota and never falls back to Kimi AP
       data, character: 'kimi', fmtMoney: (v) => '¥' + v, fmtLeft: () => '',
       window: { PetUsage: require('../src/shared/usage') },
     });
+    preloadFormat(ctx);
     vm.runInContext(pet.slice(pet.indexOf('  function quotaProviders('), pet.indexOf('  function updatePortrait(')), ctx);
     vm.runInContext(pet.slice(pet.indexOf('  function amountStyle('), pet.indexOf('  function randomLines(')), ctx);
     return JSON.parse(vm.runInContext('JSON.stringify(buildPages().map((p) => p.lines.map((l) => l.t)))', ctx));
@@ -8345,7 +8307,7 @@ test('T-108 MiniMax Code resolves through the existing charOf/look portrait path
     config: { data: { agents: [preset], providers: [] } },
     enabledProviders: () => [],
     agentModel: { info: () => null },
-    portraitGate: require('../src/shared/portrait-gate'),
+    createPortraitSessions: require('../src/main/portrait-sessions').createPortraitSessions,
     lastActivity: { details: {} },
   });
   vm.runInContext(slice, ctx);
@@ -8839,12 +8801,55 @@ test('T-308 构建侧：缺官方归档时拒绝使用旁边的 Schlenk 工作�
   assert.throws(() => writePmCliPayload(root, fixture, '1.2.3'), /ENOENT.*schlenk-0\.5\.1\.tgz/);
 });
 
-test('T-246 控制面文档指向 Schlenk 而非旧 project-team-pm 路径', () => {
-  const doc = fs.readFileSync(path.join(__dirname, '../docs/control-plane.md'), 'utf8');
-  assert.match(doc, /D:\/01_Projects\/Active\/schlenk/);
-  assert.match(doc, /bin\/schlenk\.mjs/);
-  assert.doesNotMatch(doc, /D:\/01_Projects\/Active\/project-team-pm/);
-  assert.doesNotMatch(doc, /D:\\01_Projects\\Active\\ai-pet/);
+test('公开文档中的 Schlenk 版本与随包 CLI 入口一致', (t) => {
+  const { writePmCliPayload, verifyPmCliPayload } = require('./schlenk-package');
+  const { installBundledPm } = require('../src/main/components');
+  const root = path.join(__dirname, '..');
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  const components = fs.readFileSync(path.join(root, 'docs/components.md'), 'utf8');
+  const settings = fs.readFileSync(path.join(root, 'src/renderer/settings.html'), 'utf8');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-schlenk-docs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const appVersion = '9.9.9';
+  const version = writePmCliPayload(root, dir, appVersion);
+  const payload = path.join(dir, 'pm-cli');
+  assert.equal(verifyPmCliPayload(root, payload, appVersion), version, '随包归档校验通过并返回发行版本');
+
+  const meta = JSON.parse(fs.readFileSync(path.join(payload, 'pm-cli.json'), 'utf8'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(payload, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, 'schlenk');
+  assert.equal(pkg.version, version, '归档 package.json 版本与随包模块一致');
+  assert.equal(meta.version, version);
+  assert.equal(meta.source, 'schlenk');
+  assert.equal(pkg.bin.schlenk, './bin/schlenk.mjs', '官方入口是 bin/schlenk.mjs');
+  assert.equal(pkg.bin.team, './bin/team.mjs');
+  for (const name of ['bin/schlenk.mjs', 'bin/team.mjs']) {
+    assert.ok(fs.statSync(path.join(payload, name)).size > 0, name);
+  }
+
+  const userData = path.join(dir, 'userData');
+  const deployed = installBundledPm({ resources: dir, userData });
+  assert.ok(deployed, '真实随包 CLI 可部署');
+  assert.equal(deployed.version, version);
+  assert.equal(deployed.cli, path.join(userData, 'pm-cli', 'bin', 'schlenk.mjs'), '部署后入口是 bin/schlenk.mjs');
+
+  const escaped = version.replace(/\./g, '\\.');
+  assert.match(readme, new RegExp('Schlenk\\s+' + escaped), 'README 写明随包 Schlenk 版本');
+  assert.match(readme, /`pm-cli`/, 'README 说明启动时部署 pm-cli');
+  assert.match(readme, /`TEAM_PM_CLI`/, 'README 说明可用 TEAM_PM_CLI 指定入口');
+  assert.match(readme, /vendor\/schlenk\//, 'README 指向随包官方归档目录');
+  assert.match(components, /`TEAM_PM_CLI`/);
+  assert.match(components, /随包 CLI/);
+  assert.match(settings, /bin\/schlenk\.mjs/, '设置页自定义路径指向当前 Schlenk 入口');
+  assert.match(settings, /自定义 Schlenk 路径/);
+
+  const publicGuide = readme + '\n' + settings;
+  assert.doesNotMatch(publicGuide, /project-team-pm/, '公开指引不再把旧 project-team-pm 当作当前入口');
+  assert.doesNotMatch(publicGuide, /[A-Z]:[\\/](?:Users|01_Projects)[\\/]/i, '公开指引不含本机私人绝对路径');
+  assert.doesNotMatch(settings, /自定义安装可选择\s*<code>bin\/team\.mjs<\/code>/, '自定义路径不再指引旧 team.mjs 入口');
+  assert.doesNotMatch(components, /全局安装的 `project-team-pm`/);
+  assert.doesNotMatch(components, /`bin\/team\.mjs` 的绝对路径/);
 });
 
 test('Gemini with no CLI foreground reports external web instead of falling back to the CLI relay', () => {
@@ -9716,7 +9721,7 @@ function idleQuotaSandbox(providers, stateData) {
   const cfg = { data: { refresh: {}, agents: [], providers } };
   const ctx = vm.createContext({
     menuCharacters: () => [],
-    resolveCharacter: () => 'grok',
+    characterSelection: () => ({ character: 'grok' }),
     currentCharacter: null, currentLaunchTarget: null,
     launchCharacterFor: () => 'cursor', currentPortraitState: () => null,
     updateTrayMenu: () => {},
@@ -10753,4 +10758,193 @@ test('Windows settings and explicit import retry after a failed config commit wi
   assert.equal(loaded.quips.apiKey, 'fixture-edit');
   assert.equal(loaded.appearance.scale, 1.5);
   assert.equal(loaded.providers.find((p) => p.id === 'fixture-import').apiKey, 'fixture-import-key');
+});
+
+test('Schlenk handoffs filter mixed reviews and restore only scoped personal notices', (t) => {
+  const handoff = require('../src/main/handoff-external');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-attention-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const team = path.join(root, '.team');
+  fs.mkdirSync(team);
+  fs.writeFileSync(path.join(team, 'modules.json'), JSON.stringify({ modules: [
+    { id: 'm-person', title: '人工复核', ticketId: 'T-003' },
+  ] }));
+  fs.writeFileSync(path.join(team, 'tickets.json'), JSON.stringify({ tickets: [
+    { id: 'T-003', status: 'ready', needsHuman: true },
+    { id: 'T-004', status: 'done', needsHuman: true },
+  ] }));
+  const managerTarget = { host: 'codex', sessionId: '01234567-1234-5678-9abc-def012345678' };
+  let at = 0;
+  function write(lines, fields = {}) {
+    const file = path.join(root, String(++at) + '.md');
+    const meta = { kind: 'deliverable-ready', host: 'sponsor', repo: root, managerTarget, ...fields };
+    fs.writeFileSync(file, '<!-- ai-pet-handoff:' + JSON.stringify(meta) + ' -->\n- ' + lines.join('\n- '));
+    return { file, at };
+  }
+  const ordinary = ['m-first done 结束', 'm-other for-review 内部检查', 'T-004 for-review 已办'];
+  const auto = write(ordinary);
+  assert.equal(handoff.decideAnnounce(auto).channel, 'skip');
+  assert.equal(handoff.decideAnnounce(write([], { kind: 'returned' })).channel, 'silent');
+  const personal = 'm-person for-review 查看实际效果';
+  const mixed = write([...ordinary, personal]);
+  const first = handoff.decideAnnounce(mixed);
+  assert.equal(first.channel, 'inbox');
+  const view = handoff.viewFromLatest(mixed, null, first);
+  assert.deepEqual(view.items.map(item => item.ticketId), ['T-003']);
+  assert.deepEqual(view.acceptance, { root, ticketId: 'T-003', managerTarget });
+  assert.doesNotMatch(handoff.notificationFromLatest(mixed, null, first).body, /内部检查|结束|已办/);
+  const gate = { kind: 'sponsor-gate', ticketId: 'T-003' };
+  const gap = ['accept-gap: 请确认缺口'];
+  const ask = write(gap, gate);
+  assert.deepEqual(handoff.viewFromLatest(ask).acceptance, view.acceptance);
+  assert.equal(handoff.viewFromLatest(write(gap, { ...gate, managerTarget: null })).canOpenPanel, true);
+  const history = [
+    { kind: 'handoff-external', phase: 'sponsor-gate', file: ask.file, engageKey: 'sponsor:old', read: false },
+    { kind: 'handoff-external', phase: first.phase, file: mixed.file, engageKey: first.key, read: false },
+    { kind: 'handoff-external', phase: first.phase, file: auto.file, read: false },
+    { kind: 'handoff-external', phase: 'returned', read: false },
+    { kind: 'session-complete', read: false },
+  ];
+  const restored = {};
+  assert.equal(handoff.restoreInbox(history, restored), true);
+  assert.deepEqual(history.map(n => n.read), [false, false, true, true, false]);
+  assert.equal(handoff.decideAnnounce(write([personal]), restored).channel, 'silent');
+  assert.equal(handoff.decideAnnounce(write(gap, gate), restored).channel, 'silent');
+  for (const change of [{ repo: path.join(root, 'other') }, { ticketId: 'T-005' }, { decisionId: 'D-4' }]) {
+    assert.equal(handoff.decideAnnounce(write(gap, { ...gate, ...change }), restored).channel, 'inbox');
+  }
+  assert.equal(handoff.decideAnnounce(write(gap, { ...gate, resolvedAt: '2026-12-14' })).channel, 'skip');
+  assert.equal(handoff.decideAnnounce(write(gap, { ...gate, waitingOn: 'manager' })).channel, 'skip');
+});
+
+function acceptanceGapFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spectretta-gap-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const team = path.join(root, '.team');
+  fs.mkdirSync(team);
+  const at = Date.parse('2025-12-14T16:49:04.799Z');
+  const target = { host: 'codex', sessionId: '01234567-1234-5678-9abc-def012345678' };
+  const meta = { kind: 'sponsor-gate', host: 'sponsor', repo: root, ticketId: 'T-256', managerTarget: target };
+  const gap = 'scratch/patrol-dock/REPORT.md,scratch/patrol-dock/evidence.json,scratch/patrol-dock/manifests.json';
+  const original = { id: 'D-220', ticketId: meta.ticketId, type: 'accept', verdict: 'gap', moduleId: 'patrol-dock',
+    at: new Date(at).toISOString(), escalated: true, gap, deliverable: gap, managerTarget: target };
+  const reached = { ...original, id: 'D-221', at: new Date(at + 106342).toISOString(), verdict: 'reached', gap: '' };
+  function decisions(...items) { fs.writeFileSync(path.join(team, 'decisions.json'), JSON.stringify({ items })); }
+  function tickets(...tickets) { fs.writeFileSync(path.join(team, 'tickets.json'), JSON.stringify({ tickets })); }
+  decisions(original);
+  tickets({ id: 'T-256', status: 'in-progress' });
+  let seq = 183;
+  const line = '- accept-gap: 验收未达预期：' + gap;
+  function write(fields = {}, text = line, time = at + 45000) {
+    const file = path.join(root, 'HANDOFF-SPONSOR-abcd-sponsor-gate-' + (++seq) + '.md');
+    fs.writeFileSync(file, '# HANDOFF — sponsor-gate\n<!-- ai-pet-handoff:' + JSON.stringify({ ...meta, ...fields }) + ' -->\n\n' + text + '\n');
+    fs.utimesSync(file, time / 1000, time / 1000);
+    return { file, at: time };
+  }
+  return { root, target, at, line, original, reached, decisions, tickets, write };
+}
+
+test('仅复核有对应验收记录的单项自动缺口，明确要求人工和不可判定的事项即时提示', t => {
+  const h = require('../src/main/handoff-external');
+  const f = acceptanceGapFixture(t);
+  const decide = latest => h.decideAnnounce(latest, {}, f.at + 45000);
+  const first = f.write();
+  const decision = decide(first);
+  assert.equal(decision.channel, 'defer');
+  assert.equal(decision.dueAt, f.at + 120000);
+  assert.deepEqual(h.rememberAnnounce({}, decision, first), {});
+  assert.equal(h.decideAnnounce(first, {}, f.at + 119999).channel, 'defer');
+  const due = h.decideAnnounce(first, {}, f.at + 120000);
+  assert.equal(due.channel, 'inbox');
+  const memory = h.rememberAnnounce({}, due, first);
+  assert.equal(h.decideAnnounce(f.write(), memory, f.at + 121000).channel, 'silent');
+  for (const fields of [{ needsHuman: true }, { waitingOn: 'sponsor' }, { ask: '请确认' }, { gate: 'plan-confirm' },
+    { interrupt: 'decision-escalation' }, { ticketId: '' }, { repo: '' }, { ticketId: 'T-257' }, { decisionId: 'D-219' }]) {
+    assert.equal(decide(f.write(fields)).channel, 'inbox', JSON.stringify(fields));
+  }
+  for (const line of ['- ask-sponsor: 确认', '- plan-confirm: 计划', '- decision-escalation: 需要你判断',
+    '- accept-gap: 请确认缺口', f.line + '\n- plan-confirm: 确认', f.line + '\n本人确认', f.line + 'X']) {
+    assert.equal(decide(f.write({}, line)).channel, 'inbox', line);
+  }
+  f.tickets({ id: 'T-256', status: 'in-progress', needsHuman: true });
+  assert.equal(decide(first).channel, 'inbox');
+  f.tickets();
+  fs.writeFileSync(path.join(f.root, '.team', 'decisions.json'), '{');
+  assert.equal(decide(first).channel, 'inbox');
+  assert.equal(h.gapResolved(decision.gap), false);
+});
+
+test('106 秒后验收通过，仅将关联的旧通知标为已读，重开同一缺口独立复核', t => {
+  const h = require('../src/main/handoff-external');
+  const f = acceptanceGapFixture(t);
+  const latest = f.write();
+  const decision = h.decideAnnounce(latest, {}, latest.at);
+  const old = { kind: 'handoff-external', phase: 'sponsor-gate', file: latest.file, ts: latest.at, read: false, engageKey: 'sponsor:old' };
+  const history = [old, { ...old, file: f.write({ needsHuman: true }).file }, { ...old, kind: 'other' }];
+  const snapshot = structuredClone(history);
+  f.decisions(f.original, { ...f.reached, ticketId: 'T-999' }, { ...f.reached, moduleId: 'other' });
+  assert.equal(h.dismissResolvedGaps(history), false);
+  f.decisions(f.original, f.reached);
+  assert.equal(h.decideAnnounce(latest, {}, f.at + 120000).channel, 'skip');
+  assert.equal(h.restoreInbox(history, {}), true);
+  snapshot[0].read = true;
+  assert.deepEqual(history, snapshot);
+  assert.equal(h.restoreInbox(history, {}), false);
+  const time = f.at + 200000;
+  f.decisions(f.original, f.reached, { ...f.original, id: 'D-222', at: new Date(time).toISOString() });
+  const reopened = h.decideAnnounce(f.write({}, f.line, time + 1000), { [decision.key]: {} }, time + 1000);
+  assert.equal(reopened.channel, 'defer');
+  assert.notEqual(reopened.key, decision.key);
+  assert.equal(h.gapResolved(reopened.gap), false);
+  assert.equal(h.gapResolved(decision.gap), true);
+  f.tickets({ id: 'T-256', status: 'done' });
+  assert.equal(h.gapResolved(reopened.gap), true);
+});
+
+test('两项目同一轮到达，重启后即使最新指针换掉仍能按原项目且只提醒一次', t => {
+  const h = require('../src/main/handoff-external');
+  const a = acceptanceGapFixture(t);
+  const b = acceptanceGapFixture(t);
+  const marker = path.join(a.root, 'latest.txt');
+  fs.writeFileSync(marker, '');
+  const start = h.sponsorChanges(null, marker).cursor;
+  const first = a.write(), second = b.write();
+  fs.appendFileSync(marker, [first.file, second.file, marker, ''].join('\n'));
+  const batch = h.sponsorChanges(start, marker);
+  assert.deepEqual(batch.events.map(e => e.file), [first.file, second.file]);
+  assert.deepEqual(h.sponsorChanges(batch.cursor, marker).events, []);
+  const main = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const fragment = main.slice(main.indexOf('function announceExternalHandoff('), main.indexOf('function pollExternalHandoff('));
+  const delivered = [];
+  function boot(data) {
+    const ctx = {
+      state: { data, saveSoon() {} }, handoffJob: null, externalHandoffMemory: {}, nextGapInboxCheck: 0,
+      handoffExternal: { ...h, isScratchHandoff: () => false }, canUsePm: () => true,
+      handoff: { workspaceOf: () => '', routerTakeoverPrompt: () => '' }, config: { data: { notify: { toast: false } } },
+      os, path, randomUUID: () => 'route', acceptanceRoutes: new Map(), validProjectRoot: () => true,
+      notifyEngine: { inQuietHours: () => false }, tray: null, updateTrayMenu() {}, sendSettings() {}, log() {},
+      setPetVisible() {}, sendPet: (_, view) => delivered.push(view), pushData() {},
+      Date: { now: () => first.at }, lastHandoffJob: null, lastSaid: '',
+    };
+    vm.runInNewContext(fragment, ctx);
+    return ctx;
+  }
+  const before = boot({ notifications: [] });
+  for (const item of [...batch.events, first]) before.announceExternalHandoff(item);
+  assert.equal(before.state.data.pendingAcceptanceGaps.length, 2);
+  fs.writeFileSync(marker, 'latest replaced');
+  fs.unlinkSync(second.file);
+  a.decisions(a.original, a.reached);
+  const after = boot(JSON.parse(JSON.stringify(before.state.data)));
+  after.reviewAcceptanceGaps(a.at + 119999);
+  assert.equal(delivered.length, 0);
+  after.reviewAcceptanceGaps(a.at + 120000);
+  after.reviewAcceptanceGaps(a.at + 120001);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(after.acceptanceRoutes.get('route'), { root: b.root, ticketId: 'T-256', managerTarget: b.target });
+  assert.equal(after.state.data.pendingAcceptanceGaps.length, 0);
+  assert.equal(after.state.data.notifications[0].read, false);
+  b.decisions(b.original, b.reached);
+  after.reviewAcceptanceGaps(a.at + 150000);
+  assert.equal(after.state.data.notifications[0].read, true);
 });

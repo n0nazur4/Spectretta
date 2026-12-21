@@ -585,7 +585,7 @@
   // ───────────── T-077：额度与转接 ─────────────
   // 纯展示：数据来自 project:read 的 quota / hosts / reroutes，不轮询，随「读取」手动更新。
   const quotaTime = (value) => { const d = new Date(value); return Number.isNaN(d.getTime()) ? '时间未知' : d.toLocaleString(); };
-  const money = (value, currency) => (value === null || value === undefined ? '余额未知' : value + (currency ? ' ' + currency : ''));
+  const money = (value, currency) => window.PetFormat.fmtMoneyRaw(value, currency); // 共享格式化在 ../shared/format.js（agentmap.html 先于本脚本加载）
   // 旧板用中文状态；新控制面用英文键。两种都要能读。
   const receptionStatusLabels = { 待认领: '待认领', 进行中: '进行中', 待验收: '待验收', 已集成: '已集成',
     已完成: '已完成', 关闭: '关闭', 阻塞: '阻塞', 等人: '等人', 待仲裁: '待仲裁', 驳回: '驳回' };

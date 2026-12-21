@@ -11,6 +11,12 @@ const vm = require('node:vm');
 const MAIN = path.join(__dirname, '..', 'src', 'main', 'main.js');
 const PETMENU_JS = path.join(__dirname, '..', 'src', 'renderer', 'petmenu.js');
 const read = (p) => fs.readFileSync(p, 'utf8');
+const FORMAT_JS = read(path.join(__dirname, '..', 'src', 'shared', 'format.js'));
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 
 /* ------------------------------------------------------------------ *
  * 模型：petMenuModel 从 petMenuTemplate 生成可序列化结构
@@ -237,7 +243,7 @@ function rendererHarness(model = RENDER_MODEL) {
       resize: (size) => resizes.push(size),
     },
   };
-  vm.runInContext(read(PETMENU_JS), vm.createContext({ window: win, document: doc, console }), { filename: 'petmenu.js' });
+  vm.runInContext(read(PETMENU_JS), preloadFormat(vm.createContext({ window: win, document: doc, console })), { filename: 'petmenu.js' });
   win.__onModel(model);
   return { menu, doc, win, runs, closes, resizes, rootStyle, q: (s) => menu.querySelector(s) };
 }

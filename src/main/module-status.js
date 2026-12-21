@@ -1,4 +1,5 @@
 'use strict';
+const { personalQueueItem } = require('./ticket-attention');
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -10,18 +11,7 @@ const cursorModel = require('./cursor-model');
 const exec = promisify(execFile);
 
 const { locateProject, samePath, cliPath, readLegacyProject } = require('./project-status');
-
-/** 宿主 → 桌宠角色（与 Schlenk 的 HOST_CHARACTER 同口径；Cursor 不给固定角色）。 */
-const HOST_CHARACTER = Object.freeze({
-  codex: 'codex',
-  zcode: 'zcode',
-  dsh: 'deepseek',
-  deepseek: 'deepseek',
-  claude: 'claude',
-  gemini: 'gemini',
-  antigravity: 'gemini',
-  kimi: 'kimi',
-});
+const { hostCharacter } = require('./pm-common');
 
 const HOST_LABELS = Object.freeze({
   codex: 'Codex',
@@ -93,10 +83,6 @@ function preferChinese(...values) {
     if (text && /[\u4e00-\u9fff]/.test(text)) return text;
   }
   return '';
-}
-
-function hostCharacter(host) {
-  return HOST_CHARACTER[host] || '';
 }
 
 function hostLabel(host, hostConfig, labels) {
@@ -247,10 +233,10 @@ function stripTicketIds(text) {
  */
 function buildBarrierView(source) {
   const rawBarrier = source && source.inbox && source.inbox.barrier;
-  let pinned = Array.isArray(rawBarrier && rawBarrier.pinned) ? rawBarrier.pinned : [];
+  let pinned = Array.isArray(rawBarrier && rawBarrier.pinned) ? rawBarrier.pinned.filter(personalQueueItem) : [];
   if (!pinned.length && Array.isArray(source && source.personQueue)) {
     pinned = source.personQueue
-      .filter((item) => item && item.waitingOn === 'sponsor')
+      .filter(personalQueueItem)
       .map((item) => ({
         interrupt: item.interrupt || item.kind || 'decision-escalation',
         title: item.title || item.from || '',

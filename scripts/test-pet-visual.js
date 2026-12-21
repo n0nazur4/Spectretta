@@ -19,6 +19,12 @@ const { keepPetPointerPassthrough } = require('../src/main/window-policy');
 
 const dir = path.join(__dirname, '..', 'src', 'renderer');
 const read = (name) => fs.readFileSync(path.join(dir, name), 'utf8');
+const FORMAT_JS = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'format.js'), 'utf8');
+function preloadFormat(sandbox) {
+  vm.runInNewContext(FORMAT_JS, sandbox);
+  if (sandbox.window) sandbox.window.PetFormat = sandbox.PetFormat;
+  return sandbox;
+}
 const tokensRaw = read('tokens.css');
 const tokens = tokensRaw.replace(/\/\*[\s\S]*?\*\//g, '');
 const pet = read('pet.css').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -256,7 +262,7 @@ test('pet samples opaque portrait pixels and open controls while passing transpa
   const targetFor = (selector) => ({ closest: (s) => selector === s ? {} : null });
   let target = background, open = false, mirrored = false, alphaError = false;
   const canvas = { width: 8, height: 8 };
-  const context = vm.createContext({
+  const context = preloadFormat(vm.createContext({
     window: { pet: { send: (channel, value) => sent.push([channel, value]), on: (name, fn) => events.set(name, fn) } },
     document: {
       documentElement: {},
@@ -273,7 +279,7 @@ test('pet samples opaque portrait pixels and open controls while passing transpa
       return { data: [0, 0, 0, x === 3 && y === 3 ? 255 : 0] };
     } },
     getComputedStyle: () => ({ getPropertyValue: () => '1' }),
-  });
+  }));
   vm.runInContext(mouseCode, context);
   function sample(x, y, ignore, sync = false) {
     events.get('mouse:sample')({ point: { x, y }, sync });

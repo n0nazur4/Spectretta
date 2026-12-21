@@ -4,10 +4,9 @@
 //   ~/.gemini/.env            GOOGLE_GEMINI_BASE_URL / GEMINI_API_KEY（走中转站时）
 //   ~/.gemini/oauth_creds.json 官方登录凭据（oauth-personal）
 //   ~/.gemini/settings.json    security.auth.selectedType（用于给出更准的错误提示）
-const fs = require('fs');
 const path = require('path');
 const { request } = require('../http');
-const { base, readJson, num, pick, toEpochSec, fmtMoney, fmtCountdown } = require('./util');
+const { base, readJson, num, pick, toEpochSec, fmtMoney, fmtCountdown, readEnvFile } = require('./util');
 const newapi = require('./newapi');
 
 const HOME = process.env.USERPROFILE || process.env.HOME || '';
@@ -18,21 +17,6 @@ const OFFICIAL_RE = /(^|\.)googleapis\.com$/i;
 const LABELS = { pro: 'Pro 模型', flash: 'Flash 模型', other: '其他模型' };
 
 function hostOf(u) { try { return new URL(u).hostname; } catch (_) { return ''; } }
-
-// .env 是 KEY=VALUE 明文，允许注释、空行、引号
-function readEnvFile(file) {
-  const out = {};
-  let text = '';
-  try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return out; }
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!m || line.trim().startsWith('#')) continue;
-    let v = m[2].trim();
-    if (v.length >= 2 && ((v[0] === '"' && v[v.length - 1] === '"') || (v[0] === "'" && v[v.length - 1] === "'"))) v = v.slice(1, -1);
-    out[m[1]] = v;
-  }
-  return out;
-}
 
 function detect(p) {
   const dir = p.geminiDir || GEMINI_DIR;

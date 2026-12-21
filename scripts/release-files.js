@@ -5,16 +5,21 @@ const { dotSourceFiles } = require('./dot-package');
 const FILES = ['package.json', 'package-lock.json', '.npmrc', '.gitignore', 'start.cmd', 'README.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md',
   'scripts/start.ps1', 'scripts/pack.js', 'scripts/release-files.js', 'scripts/install-shortcuts.ps1',
   'scripts/test-behavior.js', 'scripts/test-data.js', 'scripts/test-release.js', 'scripts/test-geometry.js', 'scripts/test-skills.js', 'scripts/test-module-tree.js',
-  'scripts/test-pet-visual.js', 'scripts/test-panel-visual.js', 'scripts/test-panel-motion.js', 'scripts/test-transfer-ui.js', 'scripts/test-portrait-tier.js', 'scripts/test-portrait-state.js', 'scripts/test-panel-incremental.js', 'scripts/test-panel-project-binding.js', 'scripts/test-settings-visual.js', 'scripts/test-pet-window.js', 'scripts/test-pet-bubble.js', 'scripts/test-agentmap-git.js', 'scripts/test-charrail-tip.js', 'scripts/test-host-execution.js', 'scripts/test-project-status-trees.js', 'scripts/test-agentmap-quota.js', 'scripts/test-pet-menu.js', 'scripts/test-update.js',
+  'scripts/test-pet-visual.js', 'scripts/test-pet-display-recovery.js', 'scripts/test-panel-visual.js', 'scripts/test-panel-motion.js', 'scripts/test-transfer-ui.js', 'scripts/test-portrait-tier.js', 'scripts/test-portrait-state.js', 'scripts/test-panel-incremental.js', 'scripts/test-panel-project-binding.js', 'scripts/test-settings-visual.js', 'scripts/test-pet-window.js', 'scripts/test-pet-bubble.js', 'scripts/test-agentmap-git.js', 'scripts/test-charrail-tip.js', 'scripts/test-host-execution.js', 'scripts/test-project-status-trees.js', 'scripts/test-agentmap-quota.js', 'scripts/test-pet-menu.js', 'scripts/test-update.js',
+  'scripts/test-portrait-gate.js', 'scripts/test-portrait-sessions.js',
   'scripts/test-relay-discovery.js', 'scripts/test-harness-quota.js', 'scripts/test-session-context.js', 'scripts/test-codex-sessions.js',
   'scripts/test-antigravity-quota.js', 'scripts/test-antigravity-routing.js', 'scripts/test-antigravity-handoff.js',
+  'scripts/test-quota-domain.js', 'scripts/test-host-common.js', 'scripts/test-renderer-boundary.js', 'scripts/test-shared-format.js', 'scripts/test-pm-common.js',
+  'scripts/test-cc-switch-metrics.js', 'scripts/test-cc-switch-accounts.js', 'scripts/test-call-quality.js', 'scripts/test-call-quality-watch.js', 'scripts/test-call-quality-ui.js',
+  'scripts/test-skill-ui.js',
   'scripts/measure-pet-visual.js', 'scripts/measure-panel-visual.js',
   'build/installer.nsh', 'build/component-setup.ps1', 'scripts/installer-latest.js', 'scripts/build-editions.js',
   'scripts/schlenk-package.js', 'scripts/test-schlenk-package.js', 'scripts/test-schlenk-runtime.js',
   'scripts/schlenk-install.cjs', 'scripts/test-schlenk-install.cjs',
   'scripts/dot-package.js', 'scripts/test-dot-package.js', 'scripts/test-dot-runtime.js', 'scripts/test-dot-guide.js',
   'vendor/schlenk/schlenk-0.5.1.tgz', 'vendor/schlenk/SHA256SUMS.txt',
-  'scripts/build-components.js', 'docs/components.md', 'docs/agent-guide.json'];
+  'scripts/build-components.js', 'docs/components.md', 'docs/agent-guide.json',
+  'docs/images/panel-cockpit.png', 'docs/images/pet-balance.png', 'docs/images/pet-rate.png', 'docs/images/pet-rest.png', 'docs/images/relay-transfer.png', 'docs/images/settings-extensions.png'];
 function filesForRelease(root) {
   const files = [...FILES, ...dotSourceFiles(root)];
   function walk(relative) {

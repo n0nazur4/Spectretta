@@ -1,7 +1,7 @@
 'use strict';
 (function () {
   const $ = (s) => document.querySelector(s);
-  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = (s) => window.PetFormat.esc(s); // 共享格式化在 ../shared/format.js（settings.html 先于本脚本加载）
   let cfg = null, baseline = null, meta = null, data = null, environment = null;
   const clone = (v) => JSON.parse(JSON.stringify(v));
   function configDiff(before, after) {
@@ -27,8 +27,11 @@
     if (state === 'ok') saveMsgTimer = setTimeout(() => { saveMsgTimer = null; if (msg.dataset.state === 'ok') setSaveState('', ''); }, 2500);
   }
   // 每一个写 cfg 的入口都显式调这里，不再靠 main 上的 input 事件去推断。
-  function markDirty() { dirty = true; setSaveState('dirty', '有未保存的更改'); }
-  function markClean() { dirty = false; }
+  function reportDirty() {
+    if (window.updates && typeof window.updates.reportDirty === 'function') window.updates.reportDirty(!!dirty);
+  }
+  function markDirty() { dirty = true; setSaveState('dirty', '有未保存的更改'); reportDirty(); }
+  function markClean() { dirty = false; reportDirty(); }
   async function persistSettings() {
     const patch = configDiff(baseline, cfg);
     cfg = await window.pet.invoke('config:set', patch);
@@ -193,9 +196,14 @@
     if (tab === 'notifications') renderNotifications();
     if (tab === 'appearance') renderPreview();
     if (tab === 'components' && cfg) renderComponents();
-    if (tab === 'takeover' && cfg) { loadSkills(); if (!environment) scanEnvironment(); }
+    if (tab === 'skills' && cfg) loadSkills();
+    if (tab === 'takeover' && cfg && !environment) scanEnvironment();
     if (tab === 'import' && cfg) {
       showDotGuide();
+      if (new URLSearchParams(query).get('section') === 'dot') {
+        $('#dot-title').focus({ preventScroll: true });
+        $('#dot-guide').scrollIntoView({ block: 'start' });
+      }
       if (!importSummary) loadImportSummary();
       if (!environment) scanEnvironment();
     }
@@ -380,75 +388,10 @@
   $('#component-pm').addEventListener('click', () => window.pet.send('open-external', SCHLENK_RELEASES_URL));
   $('#open-agent-map').addEventListener('click', () => window.pet.send('open-agent-map'));
 
-  // ---------- 接手技能：只管各工具 skills 目录下的 handoff / takeover ----------
-  let skillsState = null, skillsLoading = false;
-  const skillStatus = { missing: '未部署', current: '已部署', outdated: '可更新', incomplete: '缺少技能文件',
-    managed: '外部管理', 'broken-link': '外部链接失效', 'managed-incomplete': '外部技能缺少文件' };
-  const installable = s => ['missing', 'incomplete', 'outdated'].includes(s.status);
-  async function loadSkills() {
-    if (skillsLoading || !meta?.components?.handoff?.available) return;
-    skillsLoading = true;
-    const host = $('#skill-tools');
-    if (!skillsState) host.textContent = '正在读取本机工具…';
-    try { skillsState = await window.pet.invoke('skills:list'); renderSkills(); }
-    catch (e) { host.textContent = '读取失败：' + e.message; }
-    finally { skillsLoading = false; }
-  }
-  function renderSkills() {
-    const host = $('#skill-tools');
-    const present = skillsState.tools.filter(t => t.present);
-    const bulk = $('#skills-all');
-    bulk.textContent = '部署或更新可用技能';
-    bulk.disabled = !present.some(t => t.skills.some(installable));
-    const expanded = new Map(Array.from(host.querySelectorAll('[data-skill-tool]'), d => [d.dataset.skillTool, d.open]));
-    host.innerHTML = present.map(t => {
-      const open = expanded.get(t.id) ?? t.skills.some(s => !['current', 'managed'].includes(s.status));
-      const rows = t.skills.map(s => {
-        const action = s.status === 'broken-link' ? 'repair' : installable(s) ? 'install' : '';
-        const label = { missing: '部署', incomplete: '修复', outdated: '更新', 'broken-link': '修复链接' }[s.status];
-        const removable = ['current', 'outdated', 'incomplete'].includes(s.status);
-        return `<div class="skill-row" data-skill="${esc(t.id)}" data-name="${esc(s.name)}"><b>${esc(s.name)}</b><span class="hint" title="${esc(s.path)}">${esc(s.error || skillStatus[s.status])}</span>${action ? `<button data-skill-action="${action}">${label}</button>` : ''}${removable ? '<button data-skill-action="remove">移除</button>' : ''}</div>`;
-      });
-      return `<details data-skill-tool="${esc(t.id)}"${open ? ' open' : ''}><summary>${esc(t.name)}</summary>${rows.join('')}</details>`;
-    }).join('') || '<p class="hint">未检测到支持接手技能的工具。</p>';
-  }
-  async function applySkills(action, selections) {
-    if (skillsLoading || !selections.length) return;
-    skillsLoading = true;
-    const msg = $('#skill-msg');
-    msg.textContent = action === 'remove' ? '正在移除…' : '正在部署…';
-    const notices = [];
-    try {
-      for (const { tool, names } of selections) {
-        const result = await window.pet.invoke('skills:set', { action, tools: [tool], skills: names });
-        skillsState = { tools: result.tools };
-        for (const row of result.results) {
-          if (!row.ok) notices.push(row.name + '：' + row.error);
-          for (const skill of row.skills || []) {
-            if (skill.skipped && skill.managed && skill.ok) notices.push(row.name + ' ' + skill.name + ' 已由外部工具管理');
-          }
-          for (const backup of row.backups || []) notices.push('原技能备份：' + backup.path);
-        }
-      }
-      msg.textContent = notices.join(' · ') || '已完成';
-    } catch (e) { notices.push('操作失败：' + e.message); msg.textContent = notices.join(' · '); }
-    finally { if (skillsState) renderSkills(); skillsLoading = false; }
-  }
-  $('#skill-tools').addEventListener('click', (e) => {
-    const action = e.target.dataset.skillAction, row = e.target.closest('[data-skill]');
-    if (!action || !row || skillsLoading) return;
-    const { skill: tool, name } = row.dataset;
-    const title = skillsState.tools.find(t => t.id === tool)?.name || tool;
-    if (action === 'remove' && !confirm('从 ' + title + ' 移除 ' + name + '？移除操作无法撤销，可重新部署。')) return;
-    if (action === 'repair' && !confirm('将 ' + title + ' 的 ' + name + ' 失效链接备份并替换为随包技能？')) return;
-    applySkills(action, [{ tool, names: [name] }]);
-  });
-  $('#skills-all').addEventListener('click', () => {
-    if (!skillsState) return;
-    const selections = skillsState.tools.filter(t => t.present)
-      .map(t => ({ tool: t.id, names: t.skills.filter(installable).map(s => s.name) })).filter(s => s.names.length);
-    applySkills('install', selections);
-  });
+  const loadSkills = window.PetSkillManager.mount($, {
+    list: () => window.pet.invoke('skills:list'),
+    set: (patch) => window.pet.invoke('skills:set', patch),
+  }, esc);
   $('#takeover-check').addEventListener('click', async e=> {
     e.target.disabled=true; $('#takeover-result').textContent='正在只读校验…';
     try { const r=await window.pet.invoke('takeover:inspect',$('#takeover-ref').value.trim()); $('#takeover-result').textContent=r.ok?`${r.title || '指定会话'}\n项目：${r.project || '未识别，转接时需选择'}\n尾部可读消息：${r.messages}${r.truncated?'（有截断）':''}${r.repaired?'\n已修复缺失的路径分隔符':''}\n引用：${r.ref}`:'无法接手：'+r.error; }
@@ -842,11 +785,39 @@
     const off = Array.isArray(cfg.notify.newsPresetOff) ? cfg.notify.newsPresetOff : [];
     host.innerHTML = newsPresets.map((name) => `<label><input type="checkbox" data-news-preset="${esc(name)}" ${off.includes(name) ? '' : 'checked'}> ${esc(name)}</label>`).join('');
   }
+  function callQualityLabel(appType) {
+    return ({ codex: 'Codex', zcode: 'ZCode', mcode: 'MiniMax Code', dsh: 'DSH', agy: 'Antigravity', antigravity: 'Antigravity', claude: 'Claude', gemini: 'Gemini' })[String(appType || '').toLowerCase()] || String(appType || '');
+  }
+  function renderCallQualityStatus() {
+    const el = $('#call-quality-status');
+    if (!el) return;
+    const current = data || {};
+    const on = !!(cfg && cfg.notify && cfg.notify.callQuality);
+    const hasDetection = typeof current.callQualityDetected === 'boolean';
+    const sourceText = on && hasDetection
+      ? (current.callQualityDetected ? '已检测到' : '未检测到')
+      : '打开上面的开关后显示';
+    const map = on && current.callQuality && typeof current.callQuality === 'object' ? current.callQuality : {};
+    const keys = Object.keys(map);
+    let detail = '';
+    if (keys.length) {
+      const active = current.activity && current.activity.active;
+      const alias = { deepseek: 'dsh', 'minimax-code': 'mcode', antigravity: 'agy' };
+      const key = keys.find((k) => k === active || k === alias[active]) || keys[0];
+      const item = map[key] || {};
+      const bits = [];
+      if (Number.isFinite(item.cacheHitRate)) bits.push('缓存命中' + (item.inferred ? '约 ' : ' ') + Math.round(item.cacheHitRate * 100) + '%');
+      if (Number.isFinite(item.firstTokenP50Ms)) bits.push('首字中位数 ' + (Math.round(item.firstTokenP50Ms / 100) / 10) + ' 秒');
+      if (bits.length) detail = ' · 当前工具 ' + callQualityLabel(key) + '：' + bits.join(' · ');
+    }
+    el.textContent = '数据来源：CC Switch（' + sourceText + '）' + detail;
+  }
   function renderNotify() {
     document.querySelectorAll('[data-n]').forEach((el) => { const k = el.dataset.n; if (el.type === 'checkbox') el.checked = !!cfg.notify[k]; else el.value = cfg.notify[k] ?? ''; });
     renderNewsPresets();
     renderRss();
     renderNewsStatus(data && data.newsStatus);
+    renderCallQualityStatus();
   }
   document.querySelectorAll('[data-n]').forEach((el) => el.addEventListener('input', () => { cfg.notify[el.dataset.n] = el.type === 'checkbox' ? el.checked : el.value; markDirty(); }));
   const toolNewsInput = document.querySelector('[data-n="toolNews"]');
@@ -1268,14 +1239,16 @@
   });
 
   // ---------- Init ----------
-  const showDotGuide = window.PetOnboarding.dotGuide($, name => window.pet.invoke(name));
+  const showDotGuide = window.PetOnboarding.dotGuide($, name => (
+    name === 'dot:enable' ? window.pet.invoke('dot:enable') : window.pet.invoke('dot:status')
+  ));
   // 快速设置使用原导入页。三步向导可在「常规」中重新打开。
   const guideHooks = {
     invoke: (name, p) => window.pet.invoke(name, p),
     apply: (patch) => applyGuidePatch(patch),
     done: (openSkills) => {
       renderProviders(); window.pet.send('refresh');
-      if (openSkills) { goto('takeover'); $('#skill-tools').closest('details').open = true; }
+      if (openSkills) navigateTo('skills');
     },
   };
   function openGuide(reopen) {
@@ -1284,7 +1257,7 @@
     window.PetOnboarding.mount({ cfg, meta, reopen: !!reopen, ...guideHooks });
   }
   $('#restart-guide').addEventListener('click', () => openGuide(true));
-  window.pet.on('data', (d) => { data = d; applyTheme(d); renderProviderStatus(); renderHiddenProviders(); renderNotifications(); });
+  window.pet.on('data', (d) => { data = d; applyTheme(d); renderProviderStatus(); renderHiddenProviders(); renderNotifications(); renderCallQualityStatus(); });
   // 主进程首次启动自动导入写完盘后会发 config:changed：设置页那时可能还拿着导入前的快照（首启先开导入页、后跑自动导入）。
   // 干净时重读配置并重渲染；有未保存更改时不动 cfg，免得冲掉用户正在编辑的内容，也不弹窗打扰。
   window.pet.on('config:changed', async () => {
@@ -1328,7 +1301,7 @@
       case 'not-available': return (current ? '已是最新版本（' + current + '）' : '已是最新版本') + checked;
       case 'available': return '发现新版本 ' + (latest || '') + (current ? '（当前 ' + current + '）' : '') + checked;
       case 'downloading': return '正在下载 ' + (latest ? latest + '… ' : '') + Math.max(0, Math.min(100, Math.round(Number(st.percent) || 0))) + '%';
-      case 'downloaded': return (latest ? latest + ' ' : '') + '已下载，重启即可安装' + checked;
+      case 'downloaded': return (latest ? latest + ' ' : '') + (st.blocked === 'save' ? '已下载，配置未能保存，保存成功后可重试安装' : st.blocked ? '已下载，空闲后自动安装重启' : '已下载，正在自动安装重启') + checked;
       case 'error': return '检查失败：' + (st.error || '未知错误') + checked;
       default: return '尚未检查';
     }
@@ -1342,7 +1315,7 @@
     $('#update-versions').textContent = updateVersionsText(s);
     $('#update-status').textContent = updateStatusText(s);
     $('#update-download').classList.toggle('hidden', s.phase !== 'available');
-    $('#update-install').classList.toggle('hidden', s.phase !== 'downloaded');
+    $('#update-install').classList.toggle('hidden', s.phase !== 'downloaded' || !s.blocked);
     // 手动安装包入口始终可见；检查/安装出错时更显眼。
     $('#update-manual').classList.toggle('primary', s.phase === 'error');
     const busy = s.phase === 'checking' || s.phase === 'downloading';
@@ -1357,7 +1330,13 @@
     // 打开关于页立即回读主进程已有状态，不等下一轮自动检查或手动点「检查更新」。
     updates.state().then(renderUpdate).catch(fail);
     $('#update-check').addEventListener('click', () => { updates.check().then(renderUpdate).catch(fail); });
-    $('#update-download').addEventListener('click', () => { updates.download().then(renderUpdate).catch(fail); });
+    $('#update-download').addEventListener('click', async () => {
+      if (dirty) {
+        try { await persistSettings(); markClean(); setSaveState('ok', '✓ 已保存'); }
+        catch (error) { setSaveState('error', '保存失败：' + (error && error.message || '未知错误')); return; }
+      }
+      updates.download().then(renderUpdate).catch(fail);
+    });
     $('#update-install').addEventListener('click', () => { updates.install().then(renderUpdate).catch(fail); });
     $('#update-manual').addEventListener('click', () => window.pet.send('open-external', UPDATE_RELEASES_URL));
   }
@@ -1366,6 +1345,7 @@
     meta = await window.pet.invoke('meta');
     $('#guide-version').textContent = 'Spectretta ' + meta.version;
     cfg = await window.pet.invoke('config:get');
+    reportDirty();
     baseline = clone(cfg);
     applyTheme(data && data.colors ? data : { character: cfg.appearance.character === 'auto' ? (data && data.character) || cfg.appearance.favorite : cfg.appearance.character });
     $('#about-meta').textContent = `版本 ${meta.version} · Electron ${meta.electron} · 窗口吸附 ${meta.snapAvailable ? '可用' : '不可用（koffi 未加载）'} · 程序目录 ${meta.root}`;

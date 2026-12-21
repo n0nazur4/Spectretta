@@ -32,6 +32,7 @@ const INTERRUPT_LABELS = Object.freeze({
   irreversible: '不可逆操作待确认',
   'goal-conflict': '目标冲突待拍板',
   'acceptance-gap': '验收有缺口',
+  'accept-gap': '验收有缺口',
 });
 
 const INTERNAL_KINDS = new Set([
@@ -107,7 +108,7 @@ function moduleFacts(id, catalog) {
   const key = String(id || '').trim();
   if (!key) return null;
   const mod = catalog.modules.get(key) || null;
-  const ticket = mod && mod.ticketId ? catalog.tickets.get(String(mod.ticketId)) : null;
+  const ticket = catalog.tickets.get(String(mod?.ticketId || key));
   return {
     id: key,
     title: oneLine((mod && (mod.title || mod.sessionLabel)) || (ticket && ticket.title), 80) || key,
@@ -135,7 +136,7 @@ function parseBullet(line, kind, catalog) {
   if (kind === 'deliverable-ready') {
     // `m-release-aipet-github done 验证干净基础……`
     const m = /^([A-Za-z][\w.-]*)\s+(?:done|for-review|in-progress|working|ready|blocked|failed|ended|canceled|cancelled)?\s*(.*)$/.exec(text);
-    if (m && /^[mM]-|^[A-Za-z]+-/.test(m[1])) {
+    if (m && (/^[A-Za-z]+-/.test(m[1]) || catalog.modules.has(m[1]))) {
       const facts = moduleFacts(m[1], catalog);
       const detail = oneLine(m[2], ITEM_MAX) || (facts && facts.deliverable) || '';
       return {
@@ -159,10 +160,36 @@ function parseBullet(line, kind, catalog) {
   return { id: '', title: oneLine(text, ITEM_MAX), detail: '', label: '', gap: '' };
 }
 
-function sponsorItems(file, kind, catalog) {
+// Schlenk also emits deliverable-ready for every ordinary review and completion.
+// Select by the current ticket/module before truncating a mixed delivery.
+function personalDelivery(file, meta, root) {
+  const catalog = projectCatalog(root);
+  const lines = bulletLines(file);
+  const finished = (row) => row?.acceptedAt || row?.resolvedAt
+    || ['done', 'ended', 'closed', 'accepted', 'resolved', 'cancelled', 'canceled'].includes(row?.status);
+  const requested = (row) => row?.waitingOn ? row.waitingOn === 'sponsor' : row?.needsHuman === true;
+  const selected = [];
+  for (const line of lines.length ? lines : ['']) {
+    const [key, status] = line.split(/\s+/, 2);
+    const mod = catalog.modules.get(key);
+    const ticketId = mod?.ticketId || (/^T-\d+$/i.test(key) ? key : '') || (lines.length <= 1 ? meta.ticketId : '');
+    const ticket = catalog.tickets.get(ticketId);
+    if (finished(meta) || finished(mod) || finished(ticket) || finished({ status })) continue;
+    if ([meta, mod, ticket].some(row => row?.waitingOn && row.waitingOn !== 'sponsor')) continue;
+    const report = Array.isArray(ticket?.reports) ? ticket.reports.at(-1) : null;
+    if (finished(report)) continue;
+    if (requested(ticket) || requested(report) || requested(mod)
+      || (requested(meta) && (lines.length <= 1 || (meta.ticketId && ticketId === meta.ticketId)))) {
+      selected.push(line);
+    }
+  }
+  return selected;
+}
+
+function sponsorItems(file, kind, catalog, selected) {
   const items = [];
   const seen = new Set();
-  for (const line of bulletLines(file)) {
+  for (const line of selected || bulletLines(file)) {
     const item = parseBullet(line, kind, catalog);
     if (!item || !item.title) continue;
     const key = `${item.title}|${item.detail}`.toLowerCase();
@@ -248,7 +275,7 @@ function sponsorPrompt(input = {}) {
   const meta = asObject(input.meta) || {};
   const kind = String(input.kind || '').trim().toLowerCase();
   const catalog = projectCatalog(input.repoRoot || '');
-  const items = sponsorItems(input.file, kind, catalog);
+  const items = sponsorItems(input.file, kind, catalog, input.lines);
   if (kind === 'returned') {
     const id = oneLine(meta.engageId, 40);
     const own = meaningfulName(meta.module);
@@ -266,8 +293,9 @@ function sponsorPrompt(input = {}) {
   const gate = String(meta.gate || '').trim().toLowerCase()
     || (itemLabels.has('计划待确认') ? 'plan' : itemLabels.has('需要你拍板') ? 'ask' : '');
   const actionMeta = { ...meta, gate };
-  const action = actionOf(actionMeta, kind);
-  const title = titleOf(actionMeta, kind, gap);
+  const managerReview = itemLabels.has('验收有缺口') || ['accept-gap', 'acceptance-gap'].includes(gate);
+  const action = actionOf(actionMeta, managerReview ? 'deliverable-ready' : kind);
+  const title = managerReview ? '验收有缺口' : titleOf(actionMeta, kind, gap);
   const detail = detailOf(items, gap, action);
   return {
     kind,
@@ -280,15 +308,15 @@ function sponsorPrompt(input = {}) {
     gap,
     action,
     where: action,
-    canOpenPanel: kind === 'deliverable-ready' && !!input.repoRoot,
-    reply: kind === 'sponsor-gate' ? '可以' : '',
+    canOpenPanel: !!input.repoRoot && (kind === 'deliverable-ready' || !!managerReview),
+    reply: kind === 'sponsor-gate' && !managerReview ? '可以' : '',
   };
 }
 
 /** 通知中心/系统 toast 的一行：标题说清是什么事，正文给具体事项 + 去哪里。 */
 function notificationCopy(prompt) {
   const subject = prompt.items.length ? prompt.items[0].title : prompt.module;
-  const shortAction = prompt.kind === 'deliverable-ready'
+  const shortAction = prompt.kind === 'deliverable-ready' || prompt.canOpenPanel
     ? (prompt.managerTarget ? '去管理员会话验收' : '去项目进度验收')
     : prompt.kind === 'returned'
       ? '在 PM 会话处理交回'
@@ -306,6 +334,7 @@ module.exports = {
   oneLine,
   projectCatalog,
   moduleFacts,
+  personalDelivery,
   sponsorItems,
   sponsorPrompt,
   notificationCopy,
