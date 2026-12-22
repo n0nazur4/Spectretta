@@ -15,6 +15,7 @@
   // 不再长期驻留一张 1254² 的全尺寸 canvas；maskScaleX/Y 是蒙版坐标 → 原图坐标的放大倍数。
   let alphaCanvas = null, alphaCtx = null, alphaBox = null;
   let pages = [], pageIdx = 0, bubbleTimer = null, bubbleMode = null, noticeQueue = [], noticeLink = null, noticeId = null;
+  let bubbleAction = null;
   const seenNotices = new Set();
   let activeNotice = null;
   let handoffView = null;
@@ -323,6 +324,7 @@
       ? images[`headpat-${ch}`] : (images[ch === 'seed' ? 'nailong-seed' : `rub-${ch}`] || images[`headpat-${ch}`]);
   }
   function setLines(lines, opts = {}) {
+    setBubbleAction(opts.action);
     rollVersion++;
     textBox.classList.remove('fade');
     clearTimeout(gifTimer); gifTimer = null;
@@ -494,8 +496,28 @@
       ? item.lines.filter((line) => line && typeof line.t === 'string' && line.t.length > 0).slice(0, 3)
       : [];
     if (!source.length) return null;
-    const lines = source.map((line) => ({ ...line, t: fitQualityLine(line.t, 24) }));
+    const lines = source.map((line) => ({ ...line, t: fitQualityLine(line.t.replace(/ · 平时[^·]*/g, ''), 24) }));
     return { pid: 'call-quality', lines };
+  }
+
+  function callQualityAlertPages() {
+    const labels = { cache: '缓存命中', 'first-token': '首字', error: '错误率' };
+    const alerts = Array.isArray(data.callQualityAlerts) ? data.callQualityAlerts : [];
+    return alerts
+      .filter((alert) => alert && Object.hasOwn(labels, alert.kind) && Number.isFinite(alert.value))
+      .map(({ appType, kind, value, stale }) => {
+        const amount = kind === 'first-token' ? Math.round(value / 100) / 10 + '秒' : Math.round(value * 100) + '%';
+        const metric = labels[kind] + ' ' + amount;
+        return {
+          pid: 'call-quality-alert:' + appType + ':' + kind,
+          action: 'call-quality-trend',
+          lines: [
+            { t: fitQualityLine(qualityLabel(appType) + ' · 调用质量异常'), s: 'A' },
+            { t: metric, s: 'S', c: '#e0433f' },
+            { t: stale ? '待复测 · 查看趋势' : '查看24小时趋势', s: 'C' },
+          ],
+        };
+      });
   }
 
   // 只有已确认的同一钱包可以共享余额。比较成功观测时间，失败重试时间不代表余额更新。
@@ -673,7 +695,7 @@
       const t = failedOfficial ? '官方额度不可读' : route?.mode === 'external' && route.label ? route.label : '还没有额度记录';
       out.push({ lines: [{ t, s: 'A' }] });
     }
-    return out;
+    return out.concat(callQualityAlertPages());
   }
   // 气泡专属台词候选集：宿主 id 优先，其次宿主 look（动态工具如 minimax-code → minimax）；
   // 内置与生成两类都去重后返回。提取成纯函数便于 node 直接测。
@@ -699,7 +721,7 @@
 
   function renderPage(fade) {
     const pg = pages[pageIdx]; if (!pg) return;
-    setLines(pg.lines, { fade });
+    setLines(pg.lines, { fade, action: pg.action });
     const roll = pg.lines[1]; if (roll && roll.roll !== undefined) {
       const key = pg.pid, target = roll.roll, from = Number.isFinite(lastBalance[key]) ? lastBalance[key] : target;
       if (from !== target) {
@@ -722,7 +744,11 @@
   function refreshInfoPages(reset = false) {
     const next = buildPages();
     const previous = pages[pageIdx];
-    pageIdx = !reset && pageIdx > 0 ? findInfoPage(next, previous) : 0;
+    if (!reset && previous?.action === 'call-quality-trend') {
+      const remaining = new Set(pages.slice(pageIdx).map((page) => page.pid));
+      pageIdx = next.findIndex((page) => remaining.has(page.pid));
+      if (pageIdx < 0) { hideBubble(); return; }
+    } else pageIdx = !reset && pageIdx > 0 ? findInfoPage(next, previous) : 0;
     pages = next;
     renderPage(false);
   }
@@ -756,6 +782,7 @@
     rollVersion++;
     bubble.classList.remove('open', 'compact', 'notice', 'handoff');
     bubbleMode = null; noticeLink = null; noticeId = null;
+    setBubbleAction();
     bubble.title = ''; l2.title = ''; l3.title = '';
     activeNotice = null;
   }
@@ -800,8 +827,10 @@
     if (!ap.bubbleOn) { pendingSay = null; return; }
     if (pendingSay) {
       const sayArgs = pendingSay; pendingSay = null;
-      say(sayArgs.lines, sayArgs.seconds, sayArgs.restoreInfo, sayArgs.compact);
-      return;
+      if (sayArgs.action !== 'call-quality-trend' || callQualityAlertPages().length) {
+        say(sayArgs.lines, sayArgs.seconds, sayArgs.restoreInfo, sayArgs.compact, sayArgs.action);
+        return;
+      }
     }
     if (!before) return;
     if (before.mode === 'usage-rate') { syncUsageBubble(); return; }
@@ -914,7 +943,26 @@
     if (gifTimer || bubbleMode === 'usage-rate') return;
     if (readingBubble) return;
     const ap = data.config.appearance;
-    bubbleTimer = setTimeout(hideBubble, bubbleMode === 'notice' ? 15000 : (Number(ap.bubbleSeconds) || 5) * 1000);
+    bubbleTimer = setTimeout(finishBubblePage, bubbleMode === 'notice' ? 15000 : (Number(ap.bubbleSeconds) || 5) * 1000);
+  }
+  function advanceInfoPage() {
+    if (bubbleMode !== 'info' || pageIdx >= pages.length - 1) return false;
+    pageIdx++;
+    renderPage(true);
+    armBubbleTimer();
+    return true;
+  }
+  function finishBubblePage() {
+    if (!noticeQueue.length && advanceInfoPage()) return;
+    if (!noticeQueue.length && bubbleMode === 'random') {
+      const alerts = callQualityAlertPages();
+      if (alerts.length) {
+        pages = alerts; pageIdx = 0; bubbleMode = 'info';
+        renderPage(true); armBubbleTimer();
+        return;
+      }
+    }
+    hideBubble();
   }
   function hideBubble() {
     // 让位兜底硬隐藏时不能把正在显示的事件气泡吞掉：插回队首，卡片收起后补显。
@@ -928,10 +976,25 @@
     rollVersion++;
     bubble.classList.remove('open', 'compact');
     bubbleMode = null; noticeLink = null; noticeId = null;
+    setBubbleAction();
     bubble.title = ''; l2.title = ''; l3.title = '';
     activeNotice = null;
     reportBubbleState();
     setTimeout(drainNotices, 400);
+  }
+  function setBubbleAction(action) {
+    const next = action === 'call-quality-trend' ? action : null;
+    if (bubbleAction === next) return;
+    bubbleAction = next;
+    if (next) {
+      textBox.setAttribute('role', 'button');
+      textBox.tabIndex = 0;
+      textBox.title = '查看24小时调用质量趋势';
+    } else {
+      textBox.removeAttribute('role');
+      textBox.removeAttribute('tabindex');
+      textBox.removeAttribute('title');
+    }
   }
   function bubbleClick() {
     if (handoffView) {
@@ -944,7 +1007,12 @@
       if (activeNotice && activeNotice.claimKey) { window.pet.send('gift:claim', activeNotice.claimKey); hideBubble(); return; }
       if (noticeLink) window.pet.send('open-external', noticeLink); if (noticeId) window.pet.send('notification:read', noticeId); hideBubble(); return;
     }
-    if (bubbleMode === 'info' && pageIdx < pages.length - 1) { pageIdx++; renderPage(true); armBubbleTimer(); return; }
+    if (bubbleAction) {
+      window.pet.send('open-settings', 'notifications?view=call-quality-trend');
+      hideBubble();
+      return;
+    }
+    if (advanceInfoPage()) return;
     if (bubbleMode === 'info' && data.config.appearance.quipsOn) { bubbleMode = 'random'; setLines(randomLines(), { fade: true }); armBubbleTimer(); return; }
     pages = buildPages(); pageIdx = 0; bubbleMode = 'info'; renderPage(true); armBubbleTimer();
   }
@@ -1116,7 +1184,10 @@
     if (e.button === 2) { if (!e.target.closest('#bubble') && hitTest(e)) { rpress = true; pressAt = Date.now(); e.target.setPointerCapture(e.pointerId); body.classList.add('pressed'); root.classList.remove('idle'); playSound('press'); window.pet.send('menu:prepare'); } return; }
     if (e.target.closest('#menu-btn')) return;
     if (e.target.closest('#handoff-content')) return;
-    if (e.target.closest('#bubble') && bubble.classList.contains('open')) { if (!(bubbleMode === 'notice' && e.target.closest('#text'))) bubbleClick(); return; }
+    if (e.target.closest('#bubble') && bubble.classList.contains('open')) {
+      if (!((bubbleMode === 'notice' || bubbleAction) && e.target.closest('#text'))) bubbleClick();
+      return;
+    }
     if (!hitTest(e)) return;
     window.pet.send('charrail:summon');
     // 新一次按压开始：上一轮延后的单击动作作废。
@@ -1250,7 +1321,12 @@
   bubble.addEventListener('pointerenter', () => { readingBubble = true; if (bubbleMode !== 'status') clearTimeout(bubbleTimer); });
   bubble.addEventListener('pointerleave', () => { readingBubble = false; if (bubbleMode !== 'status' && bubble.classList.contains('open')) armBubbleTimer(); });
   // 额度页的 30 秒刷新已并入 refreshPowerState（F：两个 30 秒定时器合并成一个）。
-  textBox.addEventListener('click', () => { if (bubbleMode === 'notice') bubbleClick(); });
+  textBox.addEventListener('click', () => { if (bubbleMode === 'notice' || bubbleAction) bubbleClick(); });
+  textBox.addEventListener('keydown', (event) => {
+    if (!bubbleAction || (event.key !== 'Enter' && event.key !== ' ')) return;
+    event.preventDefault();
+    bubbleClick();
+  });
   window.pet.on('snap', (s) => setFlip(!!s.flip));
   // compact：交接进度。第一行进左上角小云朵，其余两行进大气泡
   function fitCompact() {
@@ -1258,11 +1334,11 @@
     const unit = root.offsetWidth / 1026;
     if (textBox.offsetHeight > unit * 260) bubble.classList.add('dense');
   }
-  function say(lines, seconds, restoreInfo = false, compact = false) {
+  function say(lines, seconds, restoreInfo = false, compact = false, action = null) {
     if (overlayOpen) {
       // 让位期间到达的状态提示先存着；卡片收起后若没有未读事件再补显。
       if (!handoffView && !(compact && bubbleMode === 'notice' && activeNotice)) {
-        pendingSay = { lines, seconds, restoreInfo, compact };
+        pendingSay = { lines, seconds, restoreInfo, compact, action };
       }
       return;
     }
@@ -1272,7 +1348,8 @@
     }
     clearTimeout(bubbleTimer); bubble.classList.remove('notice'); bubble.classList.toggle('compact', !!compact);
     if (compact) { puffText.textContent = lines[0] ? lines[0].t : ''; puffText.title = puffText.textContent; lines = [null, lines[1], lines[2]]; }
-    setLines(lines, { fade: bubble.classList.contains('open') }); bubbleMode = 'status'; bubble.classList.add('open');
+    if (action === 'call-quality-trend' && !lines[2]) lines = [lines[0], lines[1], { t: '查看24小时趋势', s: 'C' }];
+    setLines(lines, { fade: bubble.classList.contains('open'), action }); bubbleMode = 'status'; bubble.classList.add('open');
     reportBubbleState();
     if (compact) { l2.title = l2.textContent; l3.title = l3.textContent; bubble.title = [puffText.textContent, l2.textContent, l3.textContent].join('\n'); fitCompact(); }
     bubbleTimer = setTimeout(() => {
@@ -1291,6 +1368,7 @@
     if (activeNotice) { noticeQueue.unshift(activeNotice); activeNotice = null; noticeId = null; noticeLink = null; }
     const changed = !handoffView || handoffView.heading !== view.heading;
     handoffView = view;
+    setBubbleAction();
     clearTimeout(bubbleTimer); clearTimeout(gifTimer); gifTimer = null;
     gif.style.display = 'none'; gif.removeAttribute('src');
     bubble.classList.remove('notice', 'compact'); bubble.classList.add('handoff', 'open');
@@ -1497,7 +1575,7 @@
     const wait = (min > 0 ? min : 6) * 60000 * (0.7 + Math.random() * 0.8);
     setTimeout(() => { const a = data.config && data.config.appearance; if (a && a.quipsOn && Number(a.idleQuipMin) > 0 && !bubble.classList.contains('open') && !pressing) showBubble({ random: true }); idleLoop(); }, wait);
   })();
-  window.pet.on('cmd', (c) => { if (c.name === 'say') say(c.lines, c.seconds, c.restoreInfo, c.compact); else if (c.name === 'bubble') showBubble(); else if (c.name === 'headpat') showBubble({ headpat: true }); else if (c.name === 'random') showBubble({ random: true }); else if (c.name === 'page') bubbleClick(); else if (c.name === 'hide') hideBubble(); else if (c.name === 'menu-open') root.classList.toggle('menu-open', !!c.on); });
+  window.pet.on('cmd', (c) => { if (c.name === 'say') say(c.lines, c.seconds, c.restoreInfo, c.compact, c.action); else if (c.name === 'bubble') showBubble(); else if (c.name === 'headpat') showBubble({ headpat: true }); else if (c.name === 'random') showBubble({ random: true }); else if (c.name === 'page') bubbleClick(); else if (c.name === 'hide') hideBubble(); else if (c.name === 'menu-open') root.classList.toggle('menu-open', !!c.on); });
   window.addEventListener('resize', () => {
     // 窗口尺寸变化（换屏 / dpr 变化）后重新解析档位，再重算吸附框。
     reapplyPortraitTier();

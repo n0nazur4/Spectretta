@@ -8,6 +8,7 @@ const path = require('node:path');
 
 const {
   readRequestLogs,
+  readCallQualityTrend,
   summarize,
   sessionMetrics,
   rollingWindow,
@@ -364,4 +365,86 @@ test('percentile uses nearest-rank and handles empty input', () => {
   assert.equal(percentile([1, 2, 3, 4], 90), 4);
   assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90), 9);
   assert.equal(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 99), 10);
+});
+
+
+test('过去 24 小时趋势按小时与工具聚合，只读白名单列，空值不伪造', () => {
+  const home = makeHome();
+  const { db } = openDb(home);
+  const endMs = Date.UTC(2026, 11, 22, 12);
+  const hour = 60 * 60 * 1000;
+  const end = endMs / 1000;
+  try {
+    createFullTable(db);
+    const row = {
+      app_type: 'codex', input_tokens: 100, output_tokens: 20, cache_read_tokens: 50,
+      input_token_semantics: 1, first_token_ms: 1300, status_code: 200, total_cost_usd: 0,
+      model: 'private-model', error_message: 'private-error', provider_id: 'private-provider',
+      session_id: 'private-session',
+    };
+    insertRow(db, { ...row, created_at: end });
+    insertRow(db, { ...row, created_at: end - 24 * 3600, status_code: 503, total_cost_usd: 0.19 });
+    insertRow(db, { ...row, created_at: end - 24 * 3600 - 1 });
+    insertRow(db, { ...row, created_at: end + 1 });
+    insertRow(db, { ...row, created_at: end - 1, app_type: 'https://private-host' });
+    insertRow(db, { app_type: 'zcode', created_at: end - 1 });
+  } finally {
+    db.close();
+  }
+  try {
+    const payload = readCallQualityTrend({
+      home, now: endMs,
+      readLogs(options) {
+        const rows = readRequestLogs(options);
+        assert.ok(rows.every((row) => !JSON.stringify(row).includes('private')));
+        return rows;
+      },
+    });
+    assert.equal(payload.detected, true);
+    assert.equal(payload.startMs, endMs - 24 * hour);
+    assert.equal(payload.endMs, endMs);
+    assert.equal(payload.bucketMs, hour);
+    assert.deepEqual(payload.series.map((row) => row.appType), ['codex', 'zcode']);
+    const [codex, zcode] = payload.series;
+    assert.equal(codex.buckets.length, 24);
+    assert.equal(codex.buckets.reduce((sum, item) => sum + item.requests, 0), 2);
+    assert.deepEqual(codex.buckets[0], {
+      startMs: endMs - 24 * hour, endMs: endMs - 23 * hour, requests: 1,
+      cacheHitRate: 0.5, firstTokenP50Ms: 1300, errorRate: 1, totalTokens: 120, totalCostUsd: 0.19,
+    });
+    assert.equal(codex.buckets.at(-1).errorRate, 0);
+    assert.equal(codex.buckets.at(-1).totalCostUsd, 0);
+    const noMetrics = { cacheHitRate: null, firstTokenP50Ms: null, errorRate: null, totalTokens: null, totalCostUsd: null };
+    assert.deepEqual(codex.buckets[1], {
+      startMs: endMs - 23 * hour, endMs: endMs - 22 * hour, requests: 0, ...noMetrics,
+    });
+    assert.deepEqual(zcode.buckets.at(-1), {
+      startMs: endMs - hour, endMs, requests: 1, ...noMetrics,
+    });
+    assert.ok(!JSON.stringify(payload).includes('private'));
+  } finally {
+    cleanup(home);
+  }
+});
+
+test('过去 24 小时趋势兼容缺少指标列的旧请求日志', () => {
+  const home = makeHome();
+  const { db } = openDb(home);
+  try {
+    db.exec(`CREATE TABLE proxy_request_logs (app_type TEXT, created_at INTEGER, status_code INTEGER);
+      INSERT INTO proxy_request_logs VALUES ('codex', 6000, 200);`);
+  } finally {
+    db.close();
+  }
+  try {
+    const trend = readCallQualityTrend({ home, now: 6_000_000 });
+    const bucket = trend.series[0].buckets.at(-1);
+    assert.equal(bucket.requests, 1);
+    assert.equal(bucket.errorRate, 0);
+    assert.equal(bucket.cacheHitRate, null);
+    assert.equal(bucket.totalCostUsd, null);
+    assert.equal(bucket.totalTokens, null);
+  } finally {
+    cleanup(home);
+  }
 });

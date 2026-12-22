@@ -38,7 +38,7 @@
  *     cacheCreationTokens: number,   // 可选，仅透传
  *     inputTokenSemantics: 0 | 1 | 2,
  *     cacheSamples: number,          // 有有效缓存口径的请求数；缺省时按 requests 计
- *     cacheHitRate: number | null,   // 可选预计算命中率（0..1；>1 按百分数容错）；有 token 字段时以 token 为准
+ *     cacheHitRate: number | null,   // 可选预计算命中率（0..1；>1 按百分数容错）；优先采用逐请求汇总的命中率
  *     totalTokens: number,           // 可选；缺省按口径：semantics=1 为 inputTokens，否则 inputTokens + cacheReadTokens
  *     firstTokenSamples: number,     // 有首字采样的请求数
  *     firstTokenP50Ms: number | null,
@@ -82,6 +82,14 @@ const WARN_COLOR = '#e0433f';
 const KIND_CACHE = 'cache-hit-low';
 const KIND_FIRST = 'first-token-slow';
 const KIND_ERROR = 'error-rate-high';
+const ALERT_METRICS = Object.freeze({
+  [KIND_CACHE]: { kind: 'cache', valueKey: 'sessionRate', label: '缓存命中', status: '偏低', style: 'A' },
+  [KIND_FIRST]: { kind: 'first-token', valueKey: 'sessionP50Ms', label: '首字', status: '偏慢', style: 'P' },
+  [KIND_ERROR]: { kind: 'error', valueKey: 'errorRate', label: '错误率', status: '偏高', style: 'C' },
+});
+const REPORT_COOLDOWN_MS = 30 * 60 * 1000;
+const REPORT_DAY_MS = 24 * 60 * 60 * 1000;
+const REPORT_DAILY_LIMIT = 4;
 
 const APP_NAMES = Object.freeze({
   codex: 'Codex',
@@ -355,7 +363,7 @@ function resolveBaseline(baselineObj, appType, model) {
 }
 
 /**
- * 判定一个会话/时间窗，返回 { alerts, metrics }。
+ * 判定一个会话/时间窗，返回 { alerts, metrics, eligible }。
  * alerts 按规则顺序（缓存偏低、首字偏慢、错误率偏高）排列，不截断。
  */
 function evaluate(session, baselineObj, opts) {
@@ -370,8 +378,8 @@ function evaluate(session, baselineObj, opts) {
   const cacheReadTokens = toNonNeg(firstDefined(source, ['cacheReadTokens', 'cache_read_tokens']));
   const semantics = normalizeSemantics(firstDefined(source, ['inputTokenSemantics', 'input_token_semantics']));
 
-  let hitRate = cacheRateFor(semantics, inputTokens, cacheReadTokens);
-  if (hitRate === null) hitRate = normalizeRate(firstDefined(source, ['cacheHitRate', 'cache_hit_rate']));
+  const hitRate = normalizeRate(firstDefined(source, ['cacheHitRate', 'cache_hit_rate']))
+    ?? cacheRateFor(semantics, inputTokens, cacheReadTokens);
   const inferred = (semantics === 0 && hitRate !== null) || source.inferred === true;
 
   const cacheSamplesRaw = toNonNeg(firstDefined(source, ['cacheSamples', 'cache_samples', 'cacheRequestCount', 'cache_request_count']));
@@ -386,12 +394,14 @@ function evaluate(session, baselineObj, opts) {
     totalTokens = explicitTotal !== null ? explicitTotal : (inputTokens || 0) + (cacheReadTokens || 0);
   }
 
+  totalTokens = toNonNeg(source.cacheTokenTotal) ?? totalTokens;
   const firstTokenSamples = toNonNeg(firstDefined(source, ['firstTokenSamples', 'first_token_samples', 'firstTokenCount', 'first_token_count'])) || 0;
   const firstTokenP50Ms = toPositive(firstDefined(source, ['firstTokenP50Ms', 'first_token_p50_ms', 'first_token_ms_p50']));
 
+  const errorSamples = toNonNeg(source.errorSamples) ?? requests;
   let errorRate = null;
   let errors = errorsRaw;
-  if (requests !== null && requests > 0 && errors !== null) errorRate = clamp(errors / requests, 0, 1);
+  if (errorSamples !== null && errorSamples > 0 && errors !== null) errorRate = clamp(errors / errorSamples, 0, 1);
   if (errorRate === null) errorRate = normalizeRate(firstDefined(source, ['errorRate', 'error_rate']));
   if (errors === null && errorRate !== null && requests !== null) errors = Math.round(errorRate * requests);
 
@@ -455,7 +465,7 @@ function evaluate(session, baselineObj, opts) {
   }
 
   // 规则 3：错误率高。
-  const errorEligible = requests !== null && requests >= config.minErrorRequests && errorRate !== null;
+  const errorEligible = errorSamples !== null && errorSamples >= config.minErrorRequests && errorRate !== null;
   if (errorEligible && errorRate > config.errorRateLimit + 1e-9) {
     alerts.push({
       kind: KIND_ERROR,
@@ -494,7 +504,11 @@ function evaluate(session, baselineObj, opts) {
     },
   };
 
-  return { alerts, metrics };
+  return {
+    alerts,
+    metrics,
+    eligible: { [KIND_CACHE]: cacheEligible, [KIND_FIRST]: firstTokenEligible, [KIND_ERROR]: errorEligible },
+  };
 }
 
 /* ── 展示 ───────────────────────────────────────────────────────────── */
@@ -562,7 +576,7 @@ function fitWithSuffix(base, suffix, maxWidth = 24) {
 /**
  * 把一轮的评估结果变成三行纯数据展示：
  *   1. {工具} 缓存命中 [约 ]{rate}%（偏低追加「 · 偏低」并标红）
- *   2. 首字 {p50}秒 · 平时 {基线 p50}秒（偏慢追加「 · 偏慢」并标红；无采样写「首字 无采样」）
+ *   2. 首字 {p50}秒（偏慢追加「 · 偏慢」并标红；无采样写「首字 无采样」）
  *   3. 错误率 {rate}%[ · 偏高] · 这轮 {n} 次[ · 约 $cost]（放不下从后往前省略；偏高整行标红）
  * 每行不超过 24 个汉字宽度；正常时不加任何评价词。
  * ctx: { appType, relay }；evaluation 为 evaluate() 的返回值（metrics 可带 costUsd/totalCostUsd）。
@@ -585,31 +599,16 @@ function dataLines(evaluation, ctx) {
   const label = appLabel(appType);
   const inferred = metrics.inferred === true;
 
-  // 第一行：缓存命中率与平时基线（缺失时只写「—」，没有百分号）。
-  // 推断值（口径未知）时当轮与平时都带「约」，「约」紧跟在 命中/平时 后面。
   const hitRate = toNum(firstDefined(metrics, ['cacheHitRate', 'cache_hit_rate']));
   const firstCurrent = hitRate === null
     ? label + ' 缓存命中 —'
     : label + ' 缓存命中' + (inferred ? '约 ' : ' ') + fmtPercent(hitRate) + '%';
-  const baselineRate = toNum(firstDefined(metrics, ['baselineCacheHitRate', 'baseline_cache_hit_rate']));
-  const baselineSegment = baselineRate === null
-    ? ''
-    : ' · 平时' + (inferred ? '约 ' : ' ') + fmtPercent(baselineRate) + '%';
-  const flagSuffix = cacheLow ? ' · 偏低' : '';
-  const fullFirst = firstCurrent + baselineSegment + flagSuffix;
-  // 放不下时先整段省略「 · 平时 …」，还放不下再用 fitWidth 截断；不能把「平时」截成半截。
-  const firstText = displayWidth(fullFirst) <= 24
-    ? fullFirst
-    : fitWithSuffix(firstCurrent, flagSuffix, 24);
+  const firstText = fitWithSuffix(firstCurrent, cacheLow ? ' · 偏低' : '', 24);
   const line1 = { t: firstText, s: 'A' };
   if (cacheLow) line1.c = WARN_COLOR;
 
-  // 第二行：首字 p50 与平时基线。
   const p50 = toPositive(firstDefined(metrics, ['firstTokenP50Ms', 'first_token_p50_ms']));
-  const baseP50 = toPositive(firstDefined(metrics, ['baselineFirstTokenP50Ms', 'baseline_first_token_p50_ms']));
-  let secondBase;
-  if (p50 === null) secondBase = '首字 无采样';
-  else secondBase = '首字 ' + fmtSeconds(p50) + '秒' + (baseP50 !== null ? ' · 平时 ' + fmtSeconds(baseP50) + '秒' : '');
+  const secondBase = p50 === null ? '首字 无采样' : '首字 ' + fmtSeconds(p50) + '秒';
   const line2 = { t: fitWithSuffix(secondBase, firstSlow && p50 !== null ? ' · 偏慢' : '', 24), s: 'P' };
   if (firstSlow && p50 !== null) line2.c = WARN_COLOR;
 
@@ -633,4 +632,32 @@ function dataLines(evaluation, ctx) {
   return [line1, line2, line3];
 }
 
-module.exports = { baseline, evaluate, dataLines };
+function alertLines(appType, alerts) {
+  return alerts.flatMap((alert, index) => {
+    const metric = ALERT_METRICS[alert.kind];
+    const value = metric && alert[metric.valueKey];
+    if (!Number.isFinite(value)) return [];
+    const measured = metric.kind === 'first-token' ? fmtSeconds(value) + '秒' : fmtPercent(value) + '%';
+    const tool = index === 0 ? appLabel(appType) + ' ' : '';
+    return [{
+      t: fitWithSuffix(tool + metric.label + ' ' + measured, ' · ' + metric.status),
+      s: metric.style,
+      c: WARN_COLOR,
+    }];
+  });
+}
+
+function recentReports(history, now) {
+  return (Array.isArray(history) ? history : [])
+    .filter((entry) => entry && entry.at > now - REPORT_DAY_MS && entry.at <= now &&
+      (Array.isArray(entry.kinds) || Object.hasOwn(ALERT_METRICS, entry.kind)));
+}
+
+function reportableAlerts(appType, alerts, history, now) {
+  const byApp = recentReports(history, now).filter((entry) => entry.appType === appType);
+  if (new Set(byApp.map((entry) => entry.at)).size >= REPORT_DAILY_LIMIT) return [];
+  return alerts.filter(({ kind }) => Object.hasOwn(ALERT_METRICS, kind) && !byApp.some((entry) =>
+    now - entry.at < REPORT_COOLDOWN_MS && (entry.kinds || [entry.kind]).includes(kind)));
+}
+
+module.exports = { baseline, evaluate, dataLines, alertLines, ALERT_METRICS, recentReports, reportableAlerts };

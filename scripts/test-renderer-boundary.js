@@ -39,7 +39,7 @@ function collectRendererChannels() {
   return channels;
 }
 
-function loadPetBridge() {
+function loadPetBridge(file, isMainFrame = true) {
   const preloadSource = fs.readFileSync(path.join(ROOT, 'src', 'main', 'preload.js'), 'utf8');
   const calls = { send: [], invoke: [], on: [], removed: [] };
   const exposed = {};
@@ -57,8 +57,8 @@ function loadPetBridge() {
     require: (id) => (id === 'electron' ? electron : require(id)),
     path,
     pathToFileURL,
-    process: { isMainFrame: false, platform: process.platform },
-    window: {},
+    process: { isMainFrame: file ? isMainFrame : false, platform: process.platform },
+    window: file ? { location: { href: pathToFileURL(path.join(ROOT, 'src', 'renderer', file)).href } } : {},
     __dirname: path.join(ROOT, 'src', 'main'),
     console,
   };
@@ -70,7 +70,7 @@ function loadPetBridge() {
 test('renderer 的 pet.send / pet.invoke / pet.on 字面量全部在 preload 白名单内', async () => {
   const channels = collectRendererChannels();
   assert.ok(channels.send.size > 0 && channels.invoke.size > 0 && channels.on.size > 0, '应从 renderer 源码扫描到通道字面量');
-  const { pet, calls } = loadPetBridge();
+  const { pet, calls } = loadPetBridge('settings.html');
   assert.equal(typeof pet.assetsDir, 'string');
 
   for (const ch of [...channels.send].sort()) {
@@ -159,4 +159,40 @@ test('publicConfig 的输出不含任何明文密钥，且保留是否已配置�
   const cleared = context.__restoreMaskedConfig({ providers: [{ id: 'relay', apiKey: '' }], quips: { apiKey: '' } }, config.data);
   assert.equal(cleared.providers[0].apiKey, '', '显式清空密钥仍然生效');
   assert.equal(cleared.quips.apiKey, '', '显式清空台词密钥仍然生效');
+});
+
+
+test('调用质量趋势桥只允许设置主框架调用且不透传参数', async () => {
+  for (const bridge of [loadPetBridge('pet.html'), loadPetBridge('settings.html', false)]) {
+    assert.throws(() => bridge.pet.invoke('call-quality:trend'), /仅设置窗口/);
+    assert.deepEqual(bridge.calls.invoke, []);
+  }
+  const { pet, calls } = loadPetBridge('settings.html');
+  await pet.invoke('call-quality:trend', { home: 'selection from renderer' });
+  assert.deepEqual(calls.invoke, [{ ch: 'call-quality:trend', payload: undefined }]);
+});
+
+test('主进程趋势读取独立于开关并仅允许设置窗口的主框架', () => {
+  const mainSource = fs.readFileSync(path.join(ROOT, 'src', 'main', 'main.js'), 'utf8');
+  const marker = "ipcMain.handle('call-quality:trend'";
+  const start = mainSource.indexOf(marker);
+  assert.ok(start >= 0);
+  const end = mainSource.indexOf('\n});', start) + '\n});'.length;
+  assert.ok(end > start);
+  const webContents = { mainFrame: {} };
+  const fixture = { detected: false, series: [] };
+  let registered;
+  let readCount = 0;
+  vm.runInNewContext(mainSource.slice(start, end), {
+    ipcMain: { handle(channel, callback) { registered = callback; } },
+    settingsWin: { webContents, isDestroyed: () => false },
+    isTrustedIpcSender: (event) => event.trusted,
+    readCallQualityTrend() { readCount += 1; return fixture; },
+  });
+  assert.throws(() => registered({ sender: {}, trusted: true }), /仅设置窗口/);
+  assert.throws(() => registered({ sender: webContents, trusted: false }), /仅设置窗口/);
+  assert.throws(() => registered({ sender: webContents, senderFrame: {}, trusted: true }), /仅设置窗口/);
+  assert.equal(readCount, 0);
+  assert.equal(registered({ sender: webContents, senderFrame: webContents.mainFrame, trusted: true }), fixture);
+  assert.equal(readCount, 1);
 });

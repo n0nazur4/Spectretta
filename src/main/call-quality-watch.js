@@ -1,8 +1,8 @@
 'use strict';
 
 /*
- * 调用质量观察器：把 CC Switch 的请求日志按「一轮对话」汇总，并在每轮结束后
- * 直接给出三行数据（缓存命中率 / 首字延迟 / 错误率与次数），判定结果只做标记。
+ * 调用质量观察器：把 CC Switch 的请求日志按「一轮对话」汇总，并在每轮结束后更新
+ * 每个工具、每个指标的异常状态。恢复要求同一指标有足量的正常新样本。
  *
  * 全部逻辑放在这个文件里，main.js 只做接线与气泡/消息中心投递。默认全部关闭，
  * 由 main.js 在 notify.callQuality 打开时才创建并使用本模块。
@@ -26,7 +26,7 @@
  *   - relay：用 cc-switch-accounts.activeProviders(home) 找该工具当前生效的供应商，
  *     存在且 isOfficial === false 且 host 非空视为第三方中转；providers 表最多每 5 分钟读一次。
  *   - 只对 activeApps 里的工具调用 onReport（不论是否被标记）；其它工具静默统计。
- *     无冷却、无每日上限、无历史记录。
+ *     持续异常状态不受主进程主动提醒限频影响。
  *
  * 可选注入（测试与 main.js 用）：
  *   summarize、dataLines、detect、requestBaseline、fork、baselineTimeoutMs、home
@@ -166,7 +166,11 @@ function sessionFromMetrics(appType, metricsEntry, roundRows) {
     cacheCreationTokens: metricsEntry.cacheCreationTokens,
     inputTokenSemantics: semantics === null || semantics === undefined ? 0 : semantics,
     cacheHitRate: metricsEntry.cacheHitRate,
-    errorRate: metricsEntry.errorRate,
+    cacheSamples: metricsEntry.cacheSamples,
+    cacheTokenTotal: metricsEntry.cacheTokenTotal,
+    inferred: metricsEntry.inferredCache === true,
+    errorRate: metricsEntry.errorSamples > 0 ? metricsEntry.errors / metricsEntry.errorSamples : null,
+    errorSamples: metricsEntry.errorSamples,
     firstTokenP50Ms: Number.isFinite(firstToken.p50) ? firstToken.p50 : null,
     firstTokenSamples: Number.isFinite(firstToken.samples) ? firstToken.samples : 0,
   };
@@ -174,13 +178,14 @@ function sessionFromMetrics(appType, metricsEntry, roundRows) {
 
 function createCallQualityWatch(options = {}) {
   const {
-    readLogs = (opts) => metrics.readRequestLogs(opts),
+    readLogs = metrics.readRequestLogs,
     accounts = defaultAccounts,
     summarize = metrics.summarize,
     evaluate = callQuality.evaluate,
     dataLines = callQuality.dataLines,
     now: nowOption = Date.now,
     onReport = () => {},
+    previousAlerts = [],
     detect,
     requestBaseline = null,
     fork = defaultBaselineFork,
@@ -198,9 +203,19 @@ function createCallQualityWatch(options = {}) {
   let relaysByApp = {};
   let relaySeen = false;
   let relaysLoadedAt = null;
-  let qualityByApp = {};
-  let lastRoundByApp = new Map();
+  const qualityByApp = new Map();
+  const alertsByApp = new Map();
+  const lastRoundByApp = new Map();
   let lastActiveApps = null;
+  for (const saved of Array.isArray(previousAlerts) ? previousAlerts : []) {
+    if (!saved || !metrics.QUALITY_APPS.has(saved.appType) ||
+        !Number.isFinite(saved.value) || !Number.isFinite(saved.observedAt)) continue;
+    const match = Object.entries(callQuality.ALERT_METRICS).find(([, metric]) => metric.kind === saved.kind);
+    if (!match) continue;
+    if (!alertsByApp.has(saved.appType)) alertsByApp.set(saved.appType, new Map());
+    const { appType, kind, value, observedAt } = saved;
+    alertsByApp.get(appType).set(match[0], { appType, kind, value, observedAt });
+  }
 
   function resolveNow(arg) {
     const fromArg = toMs(arg, null);
@@ -332,7 +347,10 @@ function createCallQualityWatch(options = {}) {
     const base = baseState.baseline;
 
     const windowStartSec = Math.floor((nowMs - WINDOW_MS) / 1000);
-    const recentRows = safeRead({ sinceSec: windowStartSec }).filter((row) => {
+    const recentRows = safeRead({
+      home, sinceSec: windowStartSec, untilSec: nowSec,
+      columns: metrics.ROUND_COLUMNS, allowMissingColumns: true,
+    }).filter((row) => {
       if (!row || typeof row !== 'object') return false;
       const at = toEpochSec(row.created_at);
       return at !== null && at >= windowStartSec && at <= nowSec;
@@ -353,7 +371,7 @@ function createCallQualityWatch(options = {}) {
       const roundRows = currentRound(rows, nowSec);
       if (!roundRows || !roundRows.length) continue;
       const fingerprint = roundFingerprint(roundRows);
-      if (lastRoundByApp.get(appType) === fingerprint) continue;
+      if (lastRoundByApp.has(appType) && Number(fingerprint) <= Number(lastRoundByApp.get(appType))) continue;
       // 请求数不足 5 的碎片轮次不显示、也不更新 detail。
       if (roundRows.length < MIN_ROUND_REQUESTS) {
         lastRoundByApp.set(appType, fingerprint);
@@ -392,33 +410,53 @@ function createCallQualityWatch(options = {}) {
       }
       if (!Array.isArray(lineRows)) lineRows = [];
 
-      qualityByApp[appType] = {
+      updateAlerts(appType, alerts, evaluation.eligible, Number(fingerprint) * 1000);
+      qualityByApp.set(appType, {
         cacheHitRate: Number.isFinite(em.cacheHitRate) ? em.cacheHitRate : (Number.isFinite(metricsEntry.cacheHitRate) ? metricsEntry.cacheHitRate : null),
         firstTokenP50Ms: Number.isFinite(em.firstTokenP50Ms) ? em.firstTokenP50Ms : (Number.isFinite(metricsEntry.firstTokenMs?.p50) ? metricsEntry.firstTokenMs.p50 : null),
         requests: Number.isFinite(em.requests) ? em.requests : metricsEntry.requests,
         errorRate: Number.isFinite(em.errorRate) ? em.errorRate : metricsEntry.errorRate,
         costUsd,
+        totalTokens: metricsEntry.usageTokens ?? null,
         inferred: em.inferred === true || metricsEntry.inferredCache === true,
         relay,
         flagged: alerts.length > 0,
         lines: lineRows,
         at: nowMs,
-      };
+      });
 
       if (!activeSet.has(appType)) continue;
       reported.push(appType);
       try {
-        onReport({ appType, alerts, lines: lineRows, flagged: alerts.length > 0 });
+        onReport({ appType, alerts, lines: lineRows, flagged: alerts.length > 0, observedAt: Number(fingerprint) * 1000 });
       } catch (_) { /* UI/report failures must not break the watcher */ }
     }
 
     return { skipped: false, evaluated, reported };
   }
 
+  function updateAlerts(appType, alerts, eligible, observedAt) {
+    if (!metrics.QUALITY_APPS.has(appType)) return;
+    const outstanding = alertsByApp.get(appType) || new Map();
+    const byKind = new Map(alerts.map((alert) => [alert.kind, alert]));
+    for (const [alertKind, metric] of Object.entries(callQuality.ALERT_METRICS)) {
+      const previous = outstanding.get(alertKind);
+      if (previous && observedAt <= previous.observedAt) continue;
+      const value = byKind.get(alertKind)?.[metric.valueKey];
+      if (Number.isFinite(value)) {
+        outstanding.set(alertKind, { appType, kind: metric.kind, value, observedAt, checkedAt: lastWorkAt });
+      } else if (eligible?.[alertKind]) {
+        outstanding.delete(alertKind);
+      }
+    }
+    if (outstanding.size) alertsByApp.set(appType, outstanding);
+    else alertsByApp.delete(appType);
+  }
+
   function detail() {
     const callQuality = {};
     const activeSet = Array.isArray(lastActiveApps) ? new Set(lastActiveApps) : null;
-    for (const [appType, entry] of Object.entries(qualityByApp)) {
+    for (const [appType, entry] of qualityByApp) {
       if (activeSet && !activeSet.has(appType)) continue;
       callQuality[appType] = { ...entry, relay: relayFor(appType) };
     }
@@ -432,10 +470,14 @@ function createCallQualityWatch(options = {}) {
         detected = false;
       }
     }
-    return { callQuality, activeRelays, detected: !!detected };
+    const callQualityAlerts = [...alertsByApp.values()].flatMap((app) => [...app.values()].map(
+      ({ checkedAt, ...alert }) => ({ ...alert, stale: checkedAt !== lastWorkAt }),
+    ));
+    return { callQuality, callQualityAlerts, activeRelays, detected: !!detected };
   }
 
   function close() {
+    baselinePending = null;
     if (baselinePool) {
       try { baselinePool.close(); } catch (_) { /* already gone */ }
       baselinePool = null;

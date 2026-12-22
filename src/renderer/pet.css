@@ -55,6 +55,8 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 /* 正文不做位移：字号适配按屏幕矩形回算 SVG 坐标，位移中的文字会让拟合偏小 */
 .root.left .text { transform: translate(-50%, -50%) scaleX(-1); }
 .text.fade { animation: tfade var(--dur-base) ease; }
+.bubble.open .text[role=button] { pointer-events: auto; cursor: pointer; }
+.text[role=button]:focus-visible { outline: 2px solid var(--line); border-radius: var(--radius-md); }
 @keyframes tfade { from { opacity: 0 } to { opacity: 1 } }
 .label { color: var(--pet-ink); font-size: calc(var(--u) * 68); font-weight: 700; letter-spacing: 0; line-height: 1.35; }
 .label.tight { font-size: calc(var(--u) * 58); }

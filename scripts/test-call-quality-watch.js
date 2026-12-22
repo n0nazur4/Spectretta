@@ -193,7 +193,11 @@ test('字段映射：cacheSemantics / firstTokenMs / model 正确映射给 evalu
     cacheCreationTokens: 5,
     inputTokenSemantics: 2,
     cacheHitRate: 0.5,
+    cacheSamples: 5,
+    cacheTokenTotal: 100000,
+    inferred: false,
     errorRate: 1 / 5,
+    errorSamples: 5,
     firstTokenP50Ms: 6000,
     firstTokenSamples: 5,
   });
@@ -208,6 +212,7 @@ test('字段映射：cacheSemantics / firstTokenMs / model 正确映射给 evalu
     requests: 5,
     errorRate: 1 / 5,
     costUsd: 0.01,
+    totalTokens: 100005,
     inferred: false,
     relay: false,
     flagged: false,
@@ -215,7 +220,7 @@ test('字段映射：cacheSemantics / firstTokenMs / model 正确映射给 evalu
   });
   assert.equal(lines.length, 3);
   assert.equal(lines[0].t, 'Codex 缓存命中 50%');
-  assert.equal(lines[1].t, '首字 6秒 · 平时 1秒');
+  assert.equal(lines[1].t, '首字 6秒');
   assert.equal(lines[2].t, '错误率 20% · 这轮 5 次');
 });
 
@@ -235,7 +240,7 @@ test('每轮结束后直接显示：请求数 >= 5 每轮显示一次，碎片 <
   assert.equal(made.reports.length, 1, '有标记的轮次也显示数据');
   assert.equal(made.reports[0].flagged, true);
   assert.equal(made.reports[0].alerts[0].kind, 'cache-hit-low');
-  assert.equal(made.reports[0].lines[0].t, 'Codex 缓存命中 60% · 平时 95% · 偏低');
+  assert.equal(made.reports[0].lines[0].t, 'Codex 缓存命中 60% · 偏低');
   assert.equal(made.reports[0].lines[0].c, '#e0433f');
   const firstDetail = made.watch.detail().callQuality.codex;
   assert.equal(firstDetail.flagged, true);
@@ -255,7 +260,7 @@ test('每轮结束后直接显示：请求数 >= 5 每轮显示一次，碎片 <
   assert.equal(made.reports.length, 2);
   assert.equal(made.reports[1].flagged, false);
   assert.deepEqual(made.reports[1].alerts, []);
-  assert.equal(made.reports[1].lines[0].t, 'Codex 缓存命中 95% · 平时 95%');
+  assert.equal(made.reports[1].lines[0].t, 'Codex 缓存命中 95%');
   assert.equal(made.reports[1].lines[0].c, undefined, '正常轮次不加评价词也不标红');
   const normalAt = NOW + 34 * MIN;
   assert.equal(made.watch.detail().callQuality.codex.flagged, false);
@@ -319,7 +324,9 @@ test('基线异步：首次请求近 14 天、未就绪时跳过评估、6 小�
   watch.observe({ now: NOW + MIN, activeApps: ['codex'] });
   assert.equal(evaluated.length, 1, '基线就绪后下一次工作正常评估');
   assert.equal(reads.length, 1);
-  assert.deepEqual(reads[0], { sinceSec: Math.floor((NOW + MIN - 35 * MIN) / 1000) }, '只读最近 35 分钟，不读全量日志');
+  assert.equal(reads[0].sinceSec, Math.floor((NOW + MIN - 35 * MIN) / 1000));
+  assert.equal(reads[0].untilSec, Math.floor((NOW + MIN) / 1000));
+  assert.ok(!reads[0].columns.some((column) => ['error_message', 'session_id', 'provider_id'].includes(column)));
   assert.equal(baselineRequests.length, 1, '缓存期内不重读基线');
 
   watch.observe({ now: NOW + 2 * MIN, activeApps: ['codex'] });
@@ -519,4 +526,155 @@ test('detail 的 detected 与真实读取失败兜底：读日志抛错不崩溃
   assert.deepEqual(detail.callQuality, {});
   assert.deepEqual(detail.activeRelays, {});
   assert.equal(detail.detected, true);
+});
+
+function mainQualityFixture() {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/main.js'), 'utf8');
+  const binding = source.split('\n').find(line => line.includes("require('./call-quality-watch')"));
+  const begin = source.indexOf('let callQualityWatch =');
+  const end = source.indexOf('function pushData()', begin);
+  assert.ok(binding && begin >= 0 && end > begin);
+  const notify = { callQuality: false, quietHours: '' };
+  const messages = [];
+  const bubbles = [];
+  const timers = [];
+  let now = BEFORE;
+  let creations = 0;
+  const reader = makeReader(() => alertRound(now));
+  const sandbox = {
+    ...require('../src/main/call-quality'),
+    QUALITY_APPS: require('../src/main/cc-switch-metrics').QUALITY_APPS,
+    require(id) {
+      assert.equal(id, './call-quality-watch');
+      const quality = require('../src/main/call-quality-watch');
+      return { ...quality, createCallQualityWatch(options) {
+        creations++;
+        return quality.createCallQualityWatch({
+          ...options, readLogs: reader.readLogs, requestBaseline: async () => BASE,
+          accounts: { activeProviders: () => [] }, detect: () => false,
+        });
+      } };
+    },
+    config: { data: { notify } }, Date: { now: () => now },
+    foreground: { tool: 'codex' }, lastActivity: {}, recent: null,
+    handoffJob: null, lastHandoffJob: null,
+    notifyEngine: { inQuietHours: hours => Boolean(hours) },
+    pushNotification(message) { messages.push(message); return message; },
+    sendPet(channel, command) { bubbles.push(command); },
+    setTimeout(callback) { timers.push(callback); },
+    state: { data: {}, saveSoon() {} }, sendSettings() {}, updateTrayMenu() {}, pushData() {},
+  };
+  const api = require('node:vm').runInNewContext(
+    binding + '\n' + source.slice(begin, end) +
+    '\n({ tick: callQualityTick, report: callQualityReport, detail: () => callQualityWatch.detail() })', sandbox);
+  return { api, notify, messages, bubbles, timers, sandbox, reader,
+    creations: () => creations, advance: () => { now += MIN; } };
+}
+
+test('主进程接线从关闭到开启，读取模拟指标并投递异常', async () => {
+  const f = mainQualityFixture();
+  f.api.tick();
+  assert.equal(f.creations(), 0);
+  assert.equal(f.reader.reads.length, 0);
+  f.notify.callQuality = true;
+  f.api.tick();
+  await flush();
+  f.advance();
+  f.api.tick();
+  assert.equal(f.creations(), 1);
+  assert.equal(f.reader.reads.length, 1);
+  assert.equal(f.api.detail().callQuality.codex.cacheHitRate, 0.6);
+  assert.equal(f.messages[0].kind, 'quality');
+  assert.equal(f.bubbles[0].name, 'say');
+  assert.equal(f.bubbles[0].action, 'call-quality-trend');
+  assert.deepEqual(f.bubbles[0].lines.map((line) => line.t), ['Codex 缓存命中 60% · 偏低']);
+  f.notify.callQuality = false;
+  f.advance();
+  f.api.tick();
+  assert.equal(f.reader.reads.length, 1);
+});
+
+for (const gate of ['quietHours', 'handoff', 'disabled']) {
+  test('排队的调用质量气泡在显示时复核 ' + gate, () => {
+    const f = mainQualityFixture();
+    f.notify.callQuality = true;
+    const report = { appType: 'codex', alerts: [{ kind: 'cache-hit-low', sessionRate: 0.25 }] };
+    f.api.report(report);
+    f.api.report({ ...report, appType: 'zcode' });
+    assert.equal(f.messages.length, 2);
+    assert.equal(f.bubbles.length, 1);
+    assert.equal(f.timers.length, 1);
+    if (gate === 'quietHours') f.notify.quietHours = '00:00-23:59';
+    if (gate === 'handoff') f.sandbox.handoffJob = {};
+    if (gate === 'disabled') f.notify.callQuality = false;
+    f.timers[0]();
+    assert.equal(f.bubbles.length, 1);
+    assert.ok(!f.messages[1].read);
+  });
+}
+
+
+test('连续异常更新数值，同轮不重复，缺样本待复测，恢复按工具和指标隔离', async () => {
+  const many = (now, appType, patch) => [
+    ...roundAt(now, appType, patch),
+    ...[200, 220, 240].map((secondsAgo) => baseRow(appType, secondsAgo, {
+      created_at: (now / 1000) - secondsAgo, ...patch,
+    })),
+  ];
+  const abnormal = { cache_read_tokens: 60_000, first_token_ms: 20_000, status_code: 500 };
+  let rows = [...many(NOW, 'codex', abnormal), ...alertRound(NOW, 'zcode')];
+  const { watch, reports } = await readyWatch({ readLogs: () => rows }, ['codex', 'zcode']);
+  const observe = (now) => watch.observe({ now, activeApps: ['codex', 'zcode'] });
+  const alerts = (app) => watch.detail().callQualityAlerts.filter((item) => item.appType === app);
+
+  observe(NOW);
+  assert.deepEqual(alerts('codex').map(({ kind, value, stale }) => ({ kind, value, stale })), [
+    { kind: 'cache', value: 0.6, stale: false },
+    { kind: 'first-token', value: 20_000, stale: false },
+    { kind: 'error', value: 1, stale: false },
+  ]);
+  assert.equal(reports.length, 2);
+  assert.deepEqual(observe(NOW + MIN).evaluated, []);
+  assert.equal(reports.length, 2);
+  assert.ok(alerts('codex').every((item) => item.stale));
+
+  rows = many(NOW + 6 * MIN, 'codex', { ...abnormal, cache_read_tokens: 50_000 });
+  observe(NOW + 6 * MIN);
+  assert.equal(alerts('codex')[0].value, 0.5);
+  assert.equal(alerts('codex')[0].stale, false);
+
+  rows = [];
+  observe(NOW + 7 * MIN);
+  assert.ok(alerts('codex').every((item) => item.stale));
+
+  rows = many(NOW + 12 * MIN, 'codex', { first_token_ms: null, status_code: null });
+  observe(NOW + 12 * MIN);
+  assert.deepEqual(alerts('codex').map((alert) => alert.kind), ['first-token', 'error']);
+  assert.ok(alerts('codex').every((item) => item.stale));
+  assert.equal(alerts('zcode').length, 1);
+
+  rows = roundAt(NOW + 18 * MIN, 'codex');
+  observe(NOW + 18 * MIN);
+  assert.deepEqual(alerts('codex').map((alert) => alert.kind), ['first-token']);
+
+  rows = many(NOW + 24 * MIN, 'codex', {});
+  observe(NOW + 24 * MIN);
+  assert.equal(alerts('codex').length, 0);
+  assert.equal(alerts('zcode').length, 1);
+});
+
+test('恢复观察后旧异常待复测，重放旧轮不能覆盖数值或清除异常', async () => {
+  let rows = roundAt(NOW, 'codex');
+  const observedAt = NOW - 100_000;
+  const { watch } = await readyWatch({
+    readLogs: () => rows,
+    previousAlerts: [{ appType: 'codex', kind: 'cache', value: 0.5, observedAt, private: 'secret' }],
+  });
+  watch.observe({ now: NOW, activeApps: ['codex'] });
+  assert.deepEqual(watch.detail().callQualityAlerts, [
+    { appType: 'codex', kind: 'cache', value: 0.5, observedAt, stale: true },
+  ]);
+  rows = roundAt(NOW + 6 * MIN, 'codex');
+  watch.observe({ now: NOW + 6 * MIN, activeApps: ['codex'] });
+  assert.deepEqual(watch.detail().callQualityAlerts, []);
 });

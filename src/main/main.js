@@ -54,7 +54,9 @@ const EDITION = require('./edition');
 const components = require('./components');
 const { createUpdater, scheduleUpdateChecks } = require('./updater');
 const updateLifecycle = require('./update-lifecycle');
-const createCallQualityWatch = require('./call-quality-watch');
+const { createCallQualityWatch } = require('./call-quality-watch');
+const { alertLines, ALERT_METRICS, recentReports, reportableAlerts } = require('./call-quality');
+const { readCallQualityTrend, QUALITY_APPS } = require('./cc-switch-metrics');
 const projectStatus = require('./project-status');
 const claudeSessions = require('./claude-sessions');
 const codexSessions = require('./codex-sessions');
@@ -1093,6 +1095,9 @@ function publicConfig() { return redactConfigForRenderer(config.data); }
 // ---------- T-347 调用质量观察（默认关闭；仅 notify.callQuality 打开时创建） ----------
 let callQualityWatch = null;
 let callQualityBubbleFreeAt = 0;
+let lastCallQualityDisplayAllowed = false;
+const callQualityReports = [];
+const CALL_QUALITY_ACTION = 'call-quality-trend';
 const QUALITY_TOOL_APP = Object.freeze({ codex: 'codex', zcode: 'zcode', claude: 'claude', gemini: 'gemini', antigravity: 'agy', deepseek: 'dsh', dsh: 'dsh', 'minimax-code': 'mcode', mcode: 'mcode' });
 const QUALITY_APP_LABEL = Object.freeze({ codex: 'Codex', zcode: 'ZCode', claude: 'Claude', gemini: 'Gemini', agy: 'Antigravity', antigravity: 'Antigravity', mcode: 'MiniMax Code', dsh: 'DSH', deepseek: 'DeepSeek' });
 function callQualityEnabled() {
@@ -1111,44 +1116,56 @@ function activeCallQualityApps(nowMs) {
   return [...apps];
 }
 function callQualityAppLabel(appType) { return QUALITY_APP_LABEL[String(appType || '').toLowerCase()] || String(appType || ''); }
-function callQualityReport({ appType, alerts, lines, flagged }) {
-  if (!Array.isArray(lines) || !lines.length) return;
+function callQualityDisplayAllowed() {
   const notify = config.data.notify || {};
-  if (!notify.callQuality) return;
-  const isFlagged = flagged === true || (Array.isArray(alerts) && alerts.length > 0);
-  // 没有标记的轮次：信息页数据由观察器 detail 更新，这里不弹气泡、不进消息中心。
-  if (!isFlagged) return;
+  return callQualityEnabled() && notify.bubble !== false && !notifyEngine.inQuietHours(notify.quietHours);
+}
+function callQualityReport({ appType, alerts, observedAt }) {
+  if (!callQualityEnabled() || !QUALITY_APPS.has(appType) || !alerts?.length) return;
   const now = Date.now();
-  const kinds = [...new Set((alerts || []).map((alert) => alert && alert.kind).filter(Boolean))];
-  // 消息中心只记被标记过的轮次；记录不受气泡排队影响。
+  const history = recentReports(state.data.callQualityHistory, now);
+  const allowed = reportableAlerts(appType, alerts, history, now);
+  const lines = alertLines(appType, allowed);
+  if (!lines.length) return;
+  const kinds = allowed.map((alert) => alert.kind);
   const notification = pushNotification({
     kind: 'quality',
     title: '调用质量 · ' + callQualityAppLabel(appType),
     body: lines.map((line) => line.t).join(' / '),
-    eventKey: 'quality:' + appType + ':' + (kinds.join('+') || 'flagged') + ':' + now,
+    eventKey: 'quality:' + appType + ':' + kinds.join('+') + ':' + (observedAt ?? now),
   }, null, { silent: true });
-  const quiet = notifyEngine.inQuietHours(notify.quietHours);
-  const handoffOpen = !!(handoffJob || (lastHandoffJob && !lastHandoffJob.closed));
-  if (quiet || handoffOpen) return;
+  if (!notification) return;
+  state.data.callQualityHistory = [...history, { appType, kinds, at: now }];
+  state.saveSoon();
+
+  const watch = callQualityWatch;
+  const canShowBubble = () => callQualityDisplayAllowed() && callQualityWatch === watch &&
+    !handoffJob && !(lastHandoffJob && !lastHandoffJob.closed);
+  if (!canShowBubble()) return;
   const seconds = 8;
   const showBubble = () => {
-    sendPet('cmd', { name: 'say', seconds, restoreInfo: true, lines });
-    if (notification) {
-      notification.read = true;
-      state.saveSoon();
-      sendSettings('notification', notification);
-      updateTrayMenu();
-    }
+    const current = watch?.detail().callQualityAlerts;
+    const outstanding = current ? allowed.filter((alert) => current.some((entry) =>
+      entry.appType === appType && entry.kind === ALERT_METRICS[alert.kind].kind && entry.observedAt === observedAt
+    )) : allowed;
+    if (!outstanding.length) return;
+    sendPet('cmd', { name: 'say', seconds, restoreInfo: true, lines: alertLines(appType, outstanding), action: CALL_QUALITY_ACTION });
+    notification.read = true;
+    state.saveSoon();
+    sendSettings('notification', notification);
+    updateTrayMenu();
   };
-  // 同一拍多个工具同时被标记：按上一个气泡结束时刻排队，每个占 8 秒 + 0.8 秒间隔。
   const startAt = Math.max(now, callQualityBubbleFreeAt);
   callQualityBubbleFreeAt = startAt + seconds * 1000 + 800;
   if (startAt <= now) showBubble();
-  else setTimeout(showBubble, startAt - now);
+  else setTimeout(() => { if (canShowBubble()) showBubble(); }, startAt - now);
 }
 function ensureCallQualityWatch() {
   if (!callQualityWatch) {
-    callQualityWatch = createCallQualityWatch({ onReport: callQualityReport });
+    callQualityWatch = createCallQualityWatch({
+      onReport: (report) => callQualityReports.push(report),
+      previousAlerts: state.data.callQualityOutstanding,
+    });
   }
   return callQualityWatch;
 }
@@ -1158,7 +1175,14 @@ function callQualityTick() {
   const before = JSON.stringify(watch.detail());
   const now = Date.now();
   watch.observe({ now, activeApps: activeCallQualityApps(now) });
-  if (JSON.stringify(watch.detail()) !== before) pushData();
+  const detail = watch.detail();
+  const outstanding = detail.callQualityAlerts.map(({ stale, ...alert }) => alert);
+  if (JSON.stringify(state.data.callQualityOutstanding || []) !== JSON.stringify(outstanding)) {
+    state.data.callQualityOutstanding = outstanding;
+    state.saveSoon();
+  }
+  if (JSON.stringify(detail) !== before || lastCallQualityDisplayAllowed !== callQualityDisplayAllowed()) pushData();
+  for (const report of callQualityReports.splice(0)) callQualityReport(report);
 }
 function pushData() {
   const menuChars = menuCharacters(); // 面板「角色」下拉同口径清单；隐藏选中的安全回退在这里先行生效
@@ -1235,12 +1259,13 @@ function pushData() {
     providerFamilies, providerFamilyById, currentModelLabel, harnessKinds, currentHarness,
     quips: canUseModelApi() ? state.data.quips?.byCharacter || {} : {},
   };
-  // T-347：信息页与中转标注仅在 callQuality 打开时下发；关闭时不读 CC Switch、不带新字段。
   if (config.data.notify && config.data.notify.callQuality) {
-    const detail = typeof callQualityWatch !== 'undefined' && callQualityWatch ? callQualityWatch.detail() : null;
+    const detail = callQualityWatch?.detail();
     payload.callQuality = detail && detail.callQuality ? detail.callQuality : {};
     payload.activeRelays = detail && detail.activeRelays ? detail.activeRelays : {};
     payload.callQualityDetected = !!(detail && detail.detected);
+    lastCallQualityDisplayAllowed = callQualityDisplayAllowed();
+    if (lastCallQualityDisplayAllowed) payload.callQualityAlerts = detail?.callQualityAlerts ?? [];
   }
   sendPet('data', payload);
   sendSettings('data', payload);
@@ -4830,6 +4855,13 @@ ipcMain.handle('project:lock', (e, payload) => {
 });
 ipcMain.on('cmd:pet', (e, c) => sendPet('cmd', c));
 ipcMain.on('open-settings', (e, tab) => openSettings(tab));
+ipcMain.handle('call-quality:trend', (event) => {
+  if (!settingsWin || settingsWin.isDestroyed() || event.sender !== settingsWin.webContents ||
+      !isTrustedIpcSender(event) || (event.senderFrame && event.senderFrame !== event.sender.mainFrame)) {
+    throw new Error('仅设置窗口可读取调用质量趋势');
+  }
+  return readCallQualityTrend();
+});
 // 渲染进程走完三选一（干净 / 保存 / 放弃）后带放行标记请求真正关闭。
 ipcMain.on('settings:close-confirm', (e) => {
   if (!settingsWin || settingsWin.isDestroyed() || e.sender !== settingsWin.webContents) return;
@@ -5098,6 +5130,8 @@ ipcMain.handle('config:set', (e, next) => {
     else if (wasCallQualityOn && callQualityWatch) {
       try { callQualityWatch.close(); } catch (_) { /* already gone */ }
       callQualityWatch = null;
+      callQualityBubbleFreeAt = 0;
+      callQualityReports.length = 0;
     }
     if (charRailBubbles.length) { clearCharRailConversation(); sendCharRailData(); }
   }

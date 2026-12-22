@@ -168,20 +168,26 @@
   function goto(destination) {
     if (!providersReady) pendingDestination = destination;
     const [name, query] = String(destination || '').split('?', 2);
-    let tab = name;
+    const qualityTrend = name === 'notifications' && new URLSearchParams(query).get('view') === 'call-quality-trend';
+    let tab = qualityTrend ? 'notify' : name;
     // 旧地址 #activity / #launch 进「AI 工具」页并展开对应折叠区（安装位置 / 启动方式）。
     if (tab === 'activity' || tab === 'launch') tab = 'tools';
     if (!document.getElementById('tab-' + tab)) tab = 'providers';
     if (tab === 'takeover' && !meta?.components?.handoff?.available) tab = 'components';
     // 进 tab 把 main 的滚动位置归零，不残留上一页的滚动位置（滚动容器是 main 不是 window）。
     const mainEl = document.querySelector('main');
-    if (mainEl) mainEl.scrollTop = 0;
+    if (mainEl && !qualityTrend && !(tab === 'notify' && trendOpen)) mainEl.scrollTop = 0;
     document.querySelectorAll('#nav a').forEach((a) => {
       const on = a.dataset.tab === tab;
       a.classList.toggle('active', on);
       a.setAttribute('aria-selected', String(on));
     });
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== 'tab-' + tab));
+    if (providersReady) {
+      const closingTrend = tab === 'notify' && trendOpen && !qualityTrend;
+      showCallQualityTrend(qualityTrend);
+      if (closingTrend) $('#call-quality-open').focus();
+    }
     if (tab === 'providers' && query && cfg) {
       const id = new URLSearchParams(query).get('source');
       const index = cfg.providers.findIndex((provider) => provider.id === id);
@@ -793,11 +799,15 @@
     if (!el) return;
     const current = data || {};
     const on = !!(cfg && cfg.notify && cfg.notify.callQuality);
+    if (!on) {
+      el.textContent = 'CC Switch · 可随时手动查看趋势，开启后显示气泡数据和异常提醒';
+      return;
+    }
     const hasDetection = typeof current.callQualityDetected === 'boolean';
-    const sourceText = on && hasDetection
+    const sourceText = hasDetection
       ? (current.callQualityDetected ? '已检测到' : '未检测到')
-      : '打开上面的开关后显示';
-    const map = on && current.callQuality && typeof current.callQuality === 'object' ? current.callQuality : {};
+      : '等待检测';
+    const map = current.callQuality && typeof current.callQuality === 'object' ? current.callQuality : {};
     const keys = Object.keys(map);
     let detail = '';
     if (keys.length) {
@@ -812,6 +822,119 @@
     }
     el.textContent = '数据来源：CC Switch（' + sourceText + '）' + detail;
   }
+
+  const trendTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  const trendDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const trendNumber = new Intl.NumberFormat('zh-CN', { maximumSignificantDigits: 4 });
+  const trendPercent = (n) => trendNumber.format(n * 100) + '%';
+  const trendMetrics = [
+    ['cacheHitRate', '缓存命中率', trendPercent, 1],
+    ['firstTokenP50Ms', '首字延迟中位数', (n) => trendNumber.format(n / 1000) + ' 秒'],
+    ['errorRate', '错误率', trendPercent, 1],
+    ['requests', '请求量', (n) => trendNumber.format(n) + ' 次'],
+    ['totalTokens', '用量', (n) => trendNumber.format(n) + ' tokens'],
+    ['totalCostUsd', '费用', (n) => '$' + trendNumber.format(n)],
+  ];
+  let trendOpen = false;
+  let trendLoad = 0;
+  let trendData = null;
+
+  function trendPeriod(bucket) {
+    return trendDate.format(bucket.startMs) + '–' + trendTime.format(bucket.endMs);
+  }
+
+  function trendChart(buckets, start, end, [key, label, format, fixedMax]) {
+    const points = buckets.filter((b) => Number.isFinite(b.startMs) && Number.isFinite(b.endMs));
+    const hasValue = (b) => b.requests > 0 && Number.isFinite(b[key]);
+    const samples = points.filter(hasValue);
+    if (!samples.length) {
+      return `<figure class="quality-chart"><figcaption>${label}</figcaption><p class="hint">这段时间没有样本</p></figure>`;
+    }
+    const latest = samples.at(-1);
+    const max = fixedMax || Math.max(...samples.map((b) => b[key]));
+    const plotX = (time) => 5 + 350 * (time - start) / (end - start);
+    let path = '';
+    let previousEnd = null;
+    const marks = [];
+    for (const b of points) {
+      if (!hasValue(b)) { previousEnd = null; continue; }
+      const x = plotX((b.startMs + b.endMs) / 2).toFixed(2);
+      const y = (67 - 62 * (max ? b[key] / max : 0)).toFixed(2);
+      path += (previousEnd === b.startMs ? 'L' : 'M') + x + ' ' + y;
+      previousEnd = b.endMs;
+      marks.push(`<circle cx="${x}" cy="${y}" r="3"></circle>`);
+    }
+    const hitAreas = points.map((b) =>
+      `<rect class="quality-hour" x="${plotX(b.startMs).toFixed(2)}" y="0" width="${(plotX(b.endMs) - plotX(b.startMs)).toFixed(2)}" height="72">
+        <title>${trendPeriod(b)} · ${hasValue(b) ? format(b[key]) : '无样本'}</title>
+      </rect>`);
+    const value = format(latest[key]);
+    return `<figure class="quality-chart">
+      <figcaption><span>${label}</span><strong>${value}</strong></figcaption>
+      <p class="quality-latest">最近样本 ${trendPeriod(latest)}</p>
+      <div class="quality-plot">
+        <span class="quality-scale"><span>${max ? format(max) : ''}</span><span>0</span></span>
+        <div class="quality-plot-area">
+          <svg viewBox="0 0 360 72" preserveAspectRatio="none" role="img" aria-label="${label}，${trendPeriod(latest)}，${value}">
+            <path class="quality-gridlines" d="M5 5H355 M5 36H355 M5 67H355"></path>
+            <path class="quality-line" d="${path}"></path>${marks.join('')}${hitAreas.join('')}
+          </svg>
+          <div class="quality-axis"><span>${trendTime.format(start)}</span><span>${trendTime.format(end)}</span></div>
+        </div>
+      </div>
+    </figure>`;
+  }
+
+  function renderTrendTool() {
+    const { startMs, endMs, series } = trendData;
+    const tool = series[Number($('#call-quality-tool').value)];
+    $('#call-quality-trend-status').textContent = callQualityLabel(tool.appType) + ' · ' +
+      trendDate.format(startMs) + ' 至 ' + trendDate.format(endMs);
+    const buckets = [...tool.buckets].sort((a, b) => a.startMs - b.startMs);
+    $('#call-quality-charts').innerHTML = trendMetrics.map((metric) => trendChart(buckets, startMs, endMs, metric)).join('');
+  }
+
+  async function showCallQualityTrend(open) {
+    const section = $('#call-quality-trend');
+    if (open && trendOpen) {
+      section.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (!open && !trendOpen) return;
+    trendOpen = open;
+    const request = ++trendLoad;
+    const tool = $('#call-quality-tool');
+    const status = $('#call-quality-trend-status');
+    $('#call-quality-open').setAttribute('aria-expanded', String(open));
+    section.hidden = !open;
+    trendData = null;
+    tool.hidden = true;
+    $('#call-quality-charts').replaceChildren();
+    if (!open) return;
+    $('#call-quality-title').focus({ preventScroll: true });
+    section.scrollIntoView({ block: 'start' });
+    status.textContent = '正在读取趋势…';
+    try {
+      const result = await window.pet.invoke('call-quality:trend');
+      if (request !== trendLoad) return;
+      if (!result?.detected) { status.textContent = '未检测到 CC Switch 调用记录来源'; return; }
+      const series = (result.series || []).filter((entry) => entry.buckets.some((bucket) => bucket.requests > 0));
+      if (!series.length) { status.textContent = '最近24小时没有调用记录'; return; }
+      trendData = { ...result, series };
+      tool.replaceChildren(...series.map((entry, i) => new Option(callQualityLabel(entry.appType), String(i))));
+      tool.hidden = series.length < 2;
+      renderTrendTool();
+    } catch (_) {
+      if (request === trendLoad) status.textContent = '趋势读取失败，重新打开可重试';
+    }
+  }
+
+  $('#call-quality-open').addEventListener('click', () => {
+    if (trendOpen) $('#call-quality-title').focus();
+    else navigateTo('notifications?view=call-quality-trend');
+  });
+  $('#call-quality-close').addEventListener('click', () => navigateTo('notify'));
+  $('#call-quality-tool').addEventListener('change', renderTrendTool);
   function renderNotify() {
     document.querySelectorAll('[data-n]').forEach((el) => { const k = el.dataset.n; if (el.type === 'checkbox') el.checked = !!cfg.notify[k]; else el.value = cfg.notify[k] ?? ''; });
     renderNewsPresets();

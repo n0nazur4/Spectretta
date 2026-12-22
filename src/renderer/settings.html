@@ -173,8 +173,25 @@
       <label title="模型 / 工具更新及额度预告"><input type="checkbox" data-n="toolNews"> 工具更新与额度预告</label>
       <div id="news-presets" class="hidden" style="margin-left:1.6em" aria-label="工具更新预设源"></div>
       <label>赠送额度隔多久再提醒 <input type="number" data-n="giftRemindMin" min="0" max="1440" step="5" style="width:64px"> 分钟（0 = 只提醒一次）</label>
-      <label title="读 CC Switch 的请求日志（只读）"><input type="checkbox" data-n="callQuality"> 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡</label>
-      <p id="call-quality-status" class="hint" aria-live="polite">数据来源：CC Switch（打开上面的开关后显示）</p>
+      <div class="quality-setting">
+        <label title="读 CC Switch 的请求日志（只读）"><input type="checkbox" data-n="callQuality"> 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡</label>
+        <button id="call-quality-open" type="button" aria-controls="call-quality-trend" aria-expanded="false">查看24小时趋势</button>
+      </div>
+      <p id="call-quality-status" class="hint" aria-live="polite">CC Switch · 可随时手动查看趋势，开启后显示气泡数据和异常提醒</p>
+      <div id="call-quality-trend" role="region" aria-labelledby="call-quality-title" hidden>
+        <div class="quality-trend-heading">
+          <div>
+            <h3 id="call-quality-title" tabindex="-1">24小时调用质量趋势</h3>
+            <p class="hint">每小时一组 · 悬停查看该时段 · 本地时间</p>
+          </div>
+          <div class="quality-trend-controls">
+            <select id="call-quality-tool" aria-label="工具" hidden></select>
+            <button id="call-quality-close" type="button">收起</button>
+          </div>
+        </div>
+        <p id="call-quality-trend-status" class="hint" role="status"></p>
+        <div id="call-quality-charts" class="quality-charts"></div>
+      </div>
     </div>
     <div class="card">
       <h3>消息来源</h3>

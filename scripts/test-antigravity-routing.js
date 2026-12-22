@@ -120,7 +120,7 @@ test('remaining 1% blocks only its pool; unknown or historical readings cannot d
     data: { quotaRoute: { tool: 'antigravity', mode: 'matched', id: host.id }, activeProviders: [host.id],
       snapshots: { [host.id]: snapshot }, ledgers: {} },
     quotaProviders: () => [host], activePortrait: () => null, currentHarness: () => ({ host: 'antigravity', label: 'Antigravity' }),
-    sourceName: () => 'Antigravity', bubbleStaleNote: () => '', minimaxWeeklyOnly: () => false };
+    sourceName: () => 'Antigravity', bubbleStaleNote: () => '', minimaxWeeklyOnly: () => false, callQualityAlertPages: () => [] };
   const pages = evaluate(pet, 'buildPages', env, []);
   assert.deepEqual([...pages].map(page => page.lines[1].t), ['不可用', '剩 55%', '剩 84%']);
   const panel = fs.readFileSync(path.join(__dirname, '../src/renderer/panel.js'), 'utf8');

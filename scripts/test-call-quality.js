@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { baseline, evaluate, dataLines } = require('../src/main/call-quality');
+const { baseline, evaluate, dataLines, alertLines, reportableAlerts } = require('../src/main/call-quality');
 
 const STYLE_SET = new Set(['A', 'B', 'C', 'P', 'S']);
 
@@ -425,7 +425,7 @@ test('evaluate: 三条规则同时命中时全部标出，按规则顺序（缓�
     firstTokenP50Ms: 40000,
   }, makeBaseline());
   assert.deepEqual(all.alerts.map((alert) => alert.kind), ['cache-hit-low', 'first-token-slow', 'error-rate-high']);
-  assert.deepEqual(Object.keys(all).sort(), ['alerts', 'metrics'], 'evaluate 只返回 alerts 与 metrics');
+  assert.deepEqual(Object.values(all.eligible), [true, true, true]);
   for (const alert of all.alerts) assert.equal(Object.hasOwn(alert, 'severity'), false, '告警不再带 severity');
 
   const normal = evaluate({
@@ -439,7 +439,7 @@ test('evaluate: 三条规则同时命中时全部标出，按规则顺序（缓�
     firstTokenP50Ms: 7500,
   }, makeBaseline());
   assert.deepEqual(normal.alerts, []);
-  assert.deepEqual(Object.keys(normal).sort(), ['alerts', 'metrics']);
+  assert.deepEqual(Object.keys(normal).sort(), ['alerts', 'eligible', 'metrics']);
 
   const cacheOnly = evaluate({
     appType: 'codex',
@@ -473,8 +473,8 @@ test('dataLines: 正常轮次三行纯数据、无评价词与宽度限制', () 
     firstTokenSamples: 10, firstTokenP50Ms: 5000, errorRate: 0,
   });
   assert.deepEqual(out, [
-    { t: 'Codex 缓存命中 95% · 平时 95%', s: 'A' },
-    { t: '首字 5秒 · 平时 7.5秒', s: 'P' },
+    { t: 'Codex 缓存命中 95%', s: 'A' },
+    { t: '首字 5秒', s: 'P' },
     { t: '错误率 0% · 这轮 10 次', s: 'C' },
   ]);
   for (const line of out) {
@@ -491,7 +491,7 @@ test('dataLines: 推断命中率写「约」且不判偏低；没有首字采样
     inputTokens: 40000, cacheReadTokens: 20000, inputTokenSemantics: 0,
     firstTokenSamples: 0, firstTokenP50Ms: null, errorRate: 0,
   });
-  assert.equal(inferred[0].t, 'Codex 缓存命中约 33% · 平时约 95%');
+  assert.equal(inferred[0].t, 'Codex 缓存命中约 33%');
   assert.equal(inferred[0].c, undefined);
   assert.equal(inferred[1].t, '首字 无采样');
   assert.equal(inferred[1].c, undefined);
@@ -503,7 +503,7 @@ test('dataLines: 三种标记（偏低 / 偏慢 / 偏高）有无与警示色', 
     inputTokens: 100000, cacheReadTokens: 50000, inputTokenSemantics: 1,
     firstTokenSamples: 10, firstTokenP50Ms: 5000, errorRate: 0,
   });
-  assert.equal(cacheLow[0].t, 'Codex 缓存命中 50% · 平时 95% · 偏低');
+  assert.equal(cacheLow[0].t, 'Codex 缓存命中 50% · 偏低');
   assert.equal(cacheLow[0].c, '#e0433f');
   assert.equal(cacheLow[1].c, undefined);
   assert.equal(cacheLow[2].c, undefined);
@@ -513,7 +513,7 @@ test('dataLines: 三种标记（偏低 / 偏慢 / 偏高）有无与警示色', 
     inputTokens: 100000, cacheReadTokens: 95000, inputTokenSemantics: 1,
     firstTokenSamples: 10, firstTokenP50Ms: 40000, errorRate: 0,
   });
-  assert.equal(firstSlow[1].t, '首字 40秒 · 平时 7.5秒 · 偏慢');
+  assert.equal(firstSlow[1].t, '首字 40秒 · 偏慢');
   assert.equal(firstSlow[1].c, '#e0433f');
   assert.equal(firstSlow[0].c, undefined);
   assert.equal(firstSlow[2].c, undefined);
@@ -566,7 +566,7 @@ test('dataLines: 第三行放不下从后往前省略；超长工具名仍保留
   }, { global: { cacheHitRate: 0.95, firstTokenP50Ms: 7500 }, byApp: {}, byModel: {} });
   for (const line of longName) assert.ok(charWidth(line.t) <= 24, `${line.t} 宽度 ${charWidth(line.t)}`);
   assert.match(longName[0].t, / · 偏低$/);
-  assert.doesNotMatch(longName[0].t, /平时/, '放不下时整段省略平时值，不截成半截');
+  assert.doesNotMatch(longName[0].t, /平时/, '即使提供基线也不展示历史对照');
   assert.equal(longName[0].c, '#e0433f');
   assert.match(longName[1].t, / · 偏慢$/);
   assert.equal(longName[1].c, '#e0433f');
@@ -582,13 +582,13 @@ test('dataLines: 命中率或错误率缺失时不带百分号', () => {
   assert.equal(out[2].t, '错误率 — · 这轮 7 次');
 });
 
-test('dataLines: 第一行带平时基线且偏低，顺序为当轮 · 平时 · 标记', () => {
+test('dataLines: 已有基线时也只展示当轮数值与标记', () => {
   const out = dataFor({
     appType: 'codex', requests: 10, errors: 0,
     inputTokens: 100000, cacheReadTokens: 50000, inputTokenSemantics: 1,
     firstTokenSamples: 10, firstTokenP50Ms: 5000, errorRate: 0,
   });
-  assert.equal(out[0].t, 'Codex 缓存命中 50% · 平时 95% · 偏低');
+  assert.equal(out[0].t, 'Codex 缓存命中 50% · 偏低');
   assert.equal(out[0].c, '#e0433f');
   assert.ok(charWidth(out[0].t) <= 24);
 });
@@ -619,4 +619,23 @@ test('dataLines: 最宽第一行 MiniMax Code + 约 + 100% + 平时 100% + 偏�
   assert.ok(charWidth(out[0].t) <= 24, '宽度 ' + charWidth(out[0].t));
   assert.equal(out[0].c, '#e0433f');
   assert.doesNotMatch(out[0].t, /平时|平…|…/);
+});
+
+
+test('主动提醒只列当轮异常，同工具同类冷却 30 分钟，每工具 24 小时最多四次', () => {
+  const now = Date.UTC(2026, 11, 22, 12);
+  const minute = 60_000;
+  const cache = { kind: 'cache-hit-low', sessionRate: 0.6, baselineRate: 0.95 };
+  const slow = { kind: 'first-token-slow', sessionP50Ms: 20_000, baselineP50Ms: 1000 };
+  const error = { kind: 'error-rate-high', errorRate: 0.4 };
+  assert.deepEqual(alertLines('codex', [cache, slow, error]).map((line) => line.t), [
+    'Codex 缓存命中 60% · 偏低', '首字 20秒 · 偏慢', '错误率 40% · 偏高',
+  ]);
+  const last = { appType: 'codex', kinds: [cache.kind, slow.kind], at: now - 29 * minute };
+  assert.deepEqual(reportableAlerts('codex', [cache, slow, error], [last], now), [error]);
+  assert.deepEqual(reportableAlerts('zcode', [cache], [last], now), [cache]);
+  assert.deepEqual(reportableAlerts('codex', [cache], [last], now + minute), [cache]);
+  const history = [31, 70, 420, 1420].map((ago) => ({ ...last, at: now - ago * minute }));
+  assert.deepEqual(reportableAlerts('codex', [error], history, now), []);
+  assert.deepEqual(reportableAlerts('codex', [error], history, now + 20 * minute), [error]);
 });

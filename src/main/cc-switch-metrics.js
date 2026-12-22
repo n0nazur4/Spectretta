@@ -13,6 +13,17 @@ const path = require('node:path');
 
 const DB_RELATIVE = path.join('.cc-switch', 'cc-switch.db');
 const LOG_TABLE = 'proxy_request_logs';
+const HOUR_MS = 60 * 60 * 1000;
+const TREND_BUCKETS = 24;
+const QUALITY_APPS = new Set([
+  'agy', 'antigravity', 'claude', 'codex', 'cursor', 'deepseek', 'dsh', 'gemini',
+  'kimi', 'mcode', 'minimax-code', 'openclaw', 'opencode', 'qoder', 'zcode',
+]);
+const QUALITY_COLUMNS = [
+  'app_type', 'created_at', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+  'cache_creation_tokens', 'input_token_semantics', 'first_token_ms', 'status_code', 'total_cost_usd',
+];
+const ROUND_COLUMNS = [...QUALITY_COLUMNS, 'model'];
 
 function toFiniteNumber(value) {
   if (typeof value === 'bigint') {
@@ -90,11 +101,11 @@ function percentile(values, p) {
  * given appTypes. Any failure (missing database, missing table, locked
  * database, malformed data) yields an empty array instead of throwing.
  *
- * @param {{ home?: string, sinceSec?: number, appTypes?: string[], columns?: string[] }} [options]
+ * @param {{ home?: string, sinceSec?: number, untilSec?: number, appTypes?: string[], columns?: string[], allowMissingColumns?: boolean }} [options]
  * @returns {object[]}
  */
 function readRequestLogs(options = {}) {
-  const { home, sinceSec, appTypes, columns } = options || {};
+  const { home, sinceSec, untilSec, appTypes, columns, allowMissingColumns } = options || {};
   let db = null;
   try {
     const baseDir = home || os.homedir();
@@ -113,6 +124,11 @@ function readRequestLogs(options = {}) {
         params.push(since);
       }
     }
+    const until = optionalNumber(untilSec);
+    if (until !== null) {
+      where.push('created_at <= ?');
+      params.push(until);
+    }
     const types = Array.isArray(appTypes)
       ? appTypes.filter((value) => typeof value === 'string' && value !== '')
       : [];
@@ -121,9 +137,14 @@ function readRequestLogs(options = {}) {
       params.push(...types);
     }
 
-    const selected = Array.isArray(columns)
+    let selected = Array.isArray(columns)
       ? columns.filter((name) => typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
       : [];
+    if (allowMissingColumns && selected.length > 0) {
+      const available = new Set(db.prepare(`PRAGMA table_info(${LOG_TABLE})`).all().map((column) => column.name));
+      selected = selected.filter((column) => available.has(column));
+      if (selected.length === 0) return [];
+    }
     let sql = `SELECT ${selected.length > 0 ? selected.join(', ') : '*'} FROM ${LOG_TABLE}`;
     if (where.length > 0) sql += ` WHERE ${where.join(' AND ')}`;
     sql += ' ORDER BY created_at ASC';
@@ -148,6 +169,11 @@ function metricsForRows(rows) {
   const list = Array.isArray(rows) ? rows : [];
   const requests = list.length;
   let errors = 0;
+  let errorSamples = 0;
+  let cacheSamples = 0;
+  let usageTokens = 0;
+  let hasUsage = false;
+  let hasCost = false;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -167,7 +193,10 @@ function metricsForRows(rows) {
     if (!row || typeof row !== 'object') continue;
 
     const status = optionalNumber(row.status_code);
-    if (status !== null && status >= 400) errors += 1;
+    if (status !== null && status >= 100) {
+      errorSamples += 1;
+      if (status >= 400) errors += 1;
+    }
 
     const input = toFiniteNumber(row.input_tokens);
     const output = toFiniteNumber(row.output_tokens);
@@ -178,7 +207,11 @@ function metricsForRows(rows) {
     outputTokens += output;
     cacheReadTokens += cacheRead;
     cacheCreationTokens += cacheCreation;
-    totalCostUsd += toFiniteNumber(row.total_cost_usd);
+    const cost = optionalNumber(row.total_cost_usd);
+    if (cost !== null) {
+      hasCost = true;
+      totalCostUsd += cost;
+    }
 
     const sem = rowSemantics(row);
     if (sem.reported !== null) {
@@ -189,7 +222,13 @@ function metricsForRows(rows) {
     // Semantics 1: input already contains the cached portion.
     // Semantics 2 / unknown: input excludes the cached portion.
     const denom = sem.inclusive ? input : input + cacheRead;
-    if (denom > 0) {
+    if ([row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_creation_tokens]
+      .some((value) => optionalNumber(value) !== null)) {
+      hasUsage = true;
+      usageTokens += denom + output + (sem.inclusive ? 0 : cacheCreation);
+    }
+    if (denom > 0 && optionalNumber(row.cache_read_tokens) !== null) {
+      cacheSamples += 1;
       rateNumerator += cacheRead;
       rateDenominator += denom;
     }
@@ -218,6 +257,11 @@ function metricsForRows(rows) {
     requests,
     errors,
     errorRate: requests > 0 ? errors / requests : null,
+    errorSamples,
+    cacheSamples,
+    cacheTokenTotal: rateDenominator,
+    usageTokens: hasUsage ? usageTokens : null,
+    reportedCostUsd: hasCost ? totalCostUsd : null,
     inputTokens,
     outputTokens,
     cacheReadTokens,
@@ -325,7 +369,57 @@ function rollingWindow(rows, options = {}) {
   });
 }
 
+function readCallQualityTrend({ now = Date.now(), home = os.homedir(), readLogs = readRequestLogs } = {}) {
+  const endMs = now;
+  const startMs = endMs - TREND_BUCKETS * HOUR_MS;
+  const rows = readLogs({
+    home,
+    sinceSec: Math.ceil(startMs / 1000),
+    untilSec: Math.floor(endMs / 1000),
+    appTypes: [...QUALITY_APPS],
+    columns: QUALITY_COLUMNS,
+    allowMissingColumns: true,
+  });
+  const tools = new Map();
+  for (const row of rows) {
+    const seconds = optionalNumber(row?.created_at);
+    if (seconds === null || !QUALITY_APPS.has(row.app_type)) continue;
+    const at = seconds * 1000;
+    if (at < startMs || at > endMs) continue;
+    let buckets = tools.get(row.app_type);
+    if (!buckets) {
+      buckets = Array.from({ length: TREND_BUCKETS }, () => []);
+      tools.set(row.app_type, buckets);
+    }
+    const index = Math.min(TREND_BUCKETS - 1, Math.floor((at - startMs) / HOUR_MS));
+    buckets[index].push(row);
+  }
+  const series = [...tools.keys()].sort().map((appType) => ({
+    appType,
+    buckets: tools.get(appType).map((bucket, index) => {
+      const summary = metricsForRows(bucket);
+      return {
+        startMs: startMs + index * HOUR_MS,
+        endMs: startMs + (index + 1) * HOUR_MS,
+        requests: summary.requests,
+        cacheHitRate: summary.cacheHitRate,
+        firstTokenP50Ms: summary.firstTokenMs.p50,
+        errorRate: summary.errorSamples ? summary.errors / summary.errorSamples : null,
+        totalTokens: summary.usageTokens,
+        totalCostUsd: summary.reportedCostUsd,
+      };
+    }),
+  }));
+  return {
+    detected: series.length > 0 || fs.existsSync(path.join(home, DB_RELATIVE)),
+    startMs, endMs, bucketMs: HOUR_MS, series,
+  };
+}
+
 module.exports = {
+  QUALITY_APPS,
+  ROUND_COLUMNS,
+  readCallQualityTrend,
   readRequestLogs,
   summarize,
   sessionMetrics,

@@ -97,8 +97,8 @@ test('气泡信息页：在额度页之后，三行来自 dataLines 并保留标
   const page = list[1];
   assert.equal(page.pid, 'call-quality');
   assert.deepEqual(page.lines.map((line) => line.t), [
-    'Codex 缓存命中 95% · 平时 95%',
-    '首字 5秒 · 平时 7.5秒',
+    'Codex 缓存命中 95%',
+    '首字 5秒',
     '错误率 0% · 这轮 10 次 · 约 $0.0123',
   ]);
   assert.deepEqual(page.lines.map((line) => line.s), ['A', 'P', 'C']);
@@ -122,6 +122,66 @@ test('气泡信息页：没有数据（或开关关闭未下发）就不加这�
   assert.equal(petContext({}).pages().length, 1);
   const empty = petContext({ callQuality: { codex: { lines: [] } } }).pages();
   assert.ok(empty.every((page) => page.pid !== 'call-quality'));
+});
+
+test('持续异常排在日常页和费用后，每次打开都追加，恢复后对应页消失', () => {
+  const data = {
+    callQuality: { codex: { lines: [{ t: '错误率 0% · 这轮 10 次 · 约 $0.0123', s: 'C' }] } },
+    callQualityAlerts: [
+      { appType: 'codex', kind: 'cache', value: 0.63, stale: false },
+      { appType: 'claude', kind: 'first-token', value: 32320, stale: true },
+    ],
+  };
+  const { ctx, pages } = petContext(data);
+  const first = pages();
+  assert.deepEqual(pages(), first);
+  assert.deepEqual(first.map((page) => page.pid), [
+    'codex', 'call-quality', 'call-quality-alert:codex:cache', 'call-quality-alert:claude:first-token',
+  ]);
+  assert.match(first[1].lines[0].t, /\$0\.0123/);
+  assert.deepEqual(first[2].lines.map((line) => line.t), ['Codex · 调用质量异常', '缓存命中 63%', '查看24小时趋势']);
+  assert.deepEqual(first[3].lines.map((line) => line.t), ['Claude · 调用质量异常', '首字 32.3秒', '待复测 · 查看趋势']);
+  assert.equal(first[3].action, 'call-quality-trend');
+  ctx.data.callQualityAlerts = [data.callQualityAlerts[1]];
+  assert.deepEqual(pages(), [first[0], first[1], first[3]]);
+  ctx.data.callQualityAlerts = [];
+  assert.deepEqual(pages(), first.slice(0, 2));
+});
+
+test('气泡停留后连续翻页，悬停暂停，异常页可以打开趋势', () => {
+  const start = petSource.indexOf('  function armBubbleTimer()');
+  const end = petSource.indexOf('  function quotaResetText(');
+  let timer;
+  let delay;
+  let hidden = 0;
+  const rendered = [];
+  const sent = [];
+  const ctx = vm.createContext({
+    bubbleTimer: null, gifTimer: null, readingBubble: false, noticeQueue: [], bubbleAction: null, handoffView: null,
+    bubbleMode: 'info', pageIdx: 0, pages: [{}, {}, { action: 'call-quality-trend' }],
+    data: { config: { appearance: { bubbleSeconds: 2 } } },
+    window: { pet: { send: (...args) => sent.push(args) } },
+    setTimeout: (fn, ms) => { timer = fn; delay = ms; return fn; },
+    clearTimeout: () => { timer = null; },
+    renderPage: () => rendered.push(ctx.pageIdx),
+  });
+  vm.runInContext(petSource.slice(start, end), ctx);
+  ctx.hideBubble = () => { hidden++; };
+  ctx.armBubbleTimer();
+  assert.equal(delay, 2000);
+  timer();
+  assert.deepEqual(rendered, [1]);
+  ctx.readingBubble = true;
+  ctx.armBubbleTimer();
+  assert.equal(timer, null);
+  ctx.readingBubble = false;
+  ctx.armBubbleTimer();
+  timer();
+  assert.deepEqual(rendered, [1, 2]);
+  ctx.bubbleAction = 'call-quality-trend';
+  ctx.bubbleClick();
+  assert.deepEqual(sent, [['open-settings', 'notifications?view=call-quality-trend']]);
+  assert.equal(hidden, 1);
 });
 
 test('额度页标题中转后缀：第三方追加主机名，官方 / host 为空 / 无对应项不追加', () => {
@@ -203,7 +263,7 @@ test('设置开关默认值：只有 callQuality 开关（默认 false），不�
   assert.equal(config.notify.quietHours, '');
   assert.match(settingsHtml, /title="读 CC Switch 的请求日志（只读）"><input type="checkbox" data-n="callQuality"> 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡/);
   assert.doesNotMatch(settingsHtml, /callQualityOnlyFlagged|callQualityDetail/);
-  assert.match(settingsHtml, /id="call-quality-status"[^>]*>数据来源：CC Switch（打开上面的开关后显示）<\/p>/);
+  assert.match(settingsHtml, /id="call-quality-status"[^>]*>CC Switch · 可随时手动查看趋势，开启后显示气泡数据和异常提醒<\/p>/);
 });
 
 function pushDataSandbox(notify, callQualityWatch) {
@@ -247,7 +307,8 @@ function pushDataSandbox(notify, callQualityWatch) {
     AGENT_PRESETS: require('../src/main/config').AGENT_PRESETS,
     providerTool: require('../src/main/quota-route').providerTool,
     CHARACTERS: [{ id: 'grok', colors: {} }],
-    callQualityWatch,
+    callQualityWatch, lastCallQualityDisplayAllowed: false,
+    callQualityDisplayAllowed: () => notify.callQuality && notify.bubble !== false && !notify.quietHours,
   });
   vm.runInContext(helper + '\n' + push, ctx);
   vm.runInContext('pushData()', ctx);
@@ -262,24 +323,33 @@ test('pushData 开关关闭时不带新字段、不读取 call quality watch', (
     assert.equal(Object.hasOwn(payload, 'callQuality'), false, JSON.stringify(notify));
     assert.equal(Object.hasOwn(payload, 'activeRelays'), false, JSON.stringify(notify));
     assert.equal(Object.hasOwn(payload, 'callQualityDetected'), false, JSON.stringify(notify));
+    assert.equal(Object.hasOwn(payload, 'callQualityAlerts'), false, JSON.stringify(notify));
   }
   assert.equal(touched, 0, '关闭时 pushData 不取信息页/中转字段');
 });
 
 test('pushData 打开 callQuality 时下发 callQuality / activeRelays / detected', () => {
+  const alerts = [{ appType: 'codex', kind: 'cache', value: 0.6, observedAt: 100000, stale: true }];
   const detail = {
     callQuality: { codex: { lines: [{ t: 'Codex 缓存命中 95%', s: 'A' }], relay: false } },
     activeRelays: { codex: { host: 'relay.example', isOfficial: false } },
     detected: true,
+    callQualityAlerts: alerts,
   };
   const payload = pushDataSandbox({ callQuality: true }, { detail: () => detail });
   assert.deepEqual(payload.callQuality, detail.callQuality);
   assert.deepEqual(payload.activeRelays, detail.activeRelays);
   assert.equal(payload.callQualityDetected, true);
+  assert.deepEqual(payload.callQualityAlerts, alerts);
+  for (const notify of [{ bubble: false }, { quietHours: '23:00-08:00' }]) {
+    const muted = pushDataSandbox({ callQuality: true, ...notify }, { detail: () => detail });
+    assert.equal(Object.hasOwn(muted, 'callQualityAlerts'), false);
+    assert.deepEqual(muted.callQuality, detail.callQuality);
+  }
 });
 
-test('设置页状态行：开关打开显示来源与指标，关闭显示打开上面的开关后显示', () => {
-  const source = settingsSource.slice(settingsSource.indexOf('  function callQualityLabel('), settingsSource.indexOf('  function renderNotify() {'));
+test('设置页状态行：打开时显示来源与指标，关闭时说明仍可手动读趋势', () => {
+  const source = settingsSource.slice(settingsSource.indexOf('  function callQualityLabel('), settingsSource.indexOf('  const trendTime'));
   const el = { textContent: '' };
   const sandbox = {
     cfg: { notify: { callQuality: true } },
@@ -301,17 +371,44 @@ test('设置页状态行：开关打开显示来源与指标，关闭显示打�
   sandbox.cfg = { notify: { callQuality: false } };
   sandbox.data = { callQualityDetected: false, callQuality: { codex: { cacheHitRate: 0.62, firstTokenP50Ms: 7520 } } };
   vm.runInNewContext('renderCallQualityStatus()', sandbox);
-  assert.equal(el.textContent, '数据来源：CC Switch（打开上面的开关后显示）');
+  assert.equal(el.textContent, 'CC Switch · 可随时手动查看趋势，开启后显示气泡数据和异常提醒');
   sandbox.cfg = { notify: { callQuality: true } };
   sandbox.data = {};
   vm.runInNewContext('renderCallQualityStatus()', sandbox);
-  assert.equal(el.textContent, '数据来源：CC Switch（打开上面的开关后显示）');
+  assert.equal(el.textContent, '数据来源：CC Switch（等待检测）');
+});
+
+test('趋势六图按真实样本断线绘制，保留真实的零值', () => {
+  const ctx = vm.createContext({});
+  const start = settingsSource.indexOf('  const trendTime');
+  const end = settingsSource.indexOf('  function renderTrendTool(');
+  vm.runInContext(settingsSource.slice(start, end), ctx);
+  const hour = 3600000;
+  const from = Date.UTC(2026, 11, 22);
+  ctx.from = from;
+  ctx.to = from + 24 * hour;
+  const samples = { cacheHitRate: 0.95, firstTokenP50Ms: 7500, errorRate: 0, requests: 3, totalTokens: 250000, totalCostUsd: 0 };
+  const bucket = (i, metrics) => ({ startMs: from + i * hour, endMs: from + (i + 1) * hour, ...metrics });
+  ctx.buckets = [bucket(0, samples), bucket(1, { requests: 0 }), bucket(2, samples), bucket(3, samples)];
+  const charts = vm.runInContext('trendMetrics.map((metric) => trendChart(buckets, from, to, metric))', ctx);
+  assert.equal(charts.length, 6);
+  for (const chart of charts) {
+    assert.equal((chart.match(/<circle /g) || []).length, 3);
+    assert.match(chart, /class="quality-line" d="M[\d. ]+M[\d. ]+L[\d. ]+"/);
+    assert.equal((chart.match(/class="quality-hour"/g) || []).length, 4);
+    assert.match(chart, /<title>[^<]* · 无样本<\/title>/);
+    assert.match(chart, /class="quality-latest">最近样本 /);
+  }
+  assert.match(charts[2], />0%<\/strong>/);
+  assert.match(charts[5], />\$0<\/strong>/);
+  ctx.buckets = [bucket(0, { requests: 3, firstTokenP50Ms: null })];
+  assert.match(vm.runInContext('trendChart(buckets, from, to, trendMetrics[1])', ctx), /这段时间没有样本/);
 });
 
 test('主进程投递：正常轮次不弹不进消息中心；被标记轮次 8 秒并记消息中心；免打扰/交接卡片只记不弹', () => {
   const slice = mainSource.slice(mainSource.indexOf('let callQualityWatch = null;'), mainSource.indexOf('function ensureCallQualityWatch('));
-  const normalLines = [{ t: 'Codex 缓存命中 95% · 平时 95%', s: 'A' }, { t: '首字 5秒 · 平时 7.5秒', s: 'P' }, { t: '错误率 0% · 这轮 10 次', s: 'C' }];
-  const flaggedLines = [{ t: 'Codex 缓存命中 60% · 平时 95% · 偏低', s: 'A', c: '#e0433f' }, normalLines[1], normalLines[2]];
+  const normal = { appType: 'codex', alerts: [] };
+  const flagged = { appType: 'codex', alerts: [{ kind: 'cache-hit-low', sessionRate: 0.6 }], observedAt: 100000 };
   const makeReporter = () => {
     const sent = [];
     const notifications = [];
@@ -328,44 +425,43 @@ test('主进程投递：正常轮次不弹不进消息中心；被标记轮次 8
         return n;
       },
       sendPet: (ch, payload) => sent.push({ ch, payload }),
-      state: { saveSoon() {} }, sendSettings() {}, updateTrayMenu() {},
+      state: { data: {}, saveSoon() {} }, sendSettings() {}, updateTrayMenu() {},
       Date: { now: () => clock },
       setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     };
+    Object.assign(sandbox, require('../src/main/call-quality'), { QUALITY_APPS: require('../src/main/cc-switch-metrics').QUALITY_APPS });
     vm.createContext(sandbox);
     vm.runInContext(slice, sandbox);
     const report = vm.runInContext('callQualityReport', sandbox);
     return { sandbox, report, sent, notifications, timers };
   };
 
-  const normal = makeReporter();
-  normal.report({ appType: 'codex', alerts: [], flagged: false, lines: normalLines });
-  assert.equal(normal.sent.length, 0, '正常轮次不弹气泡（数据只在信息页显示）');
-  assert.equal(normal.notifications.length, 0, '正常轮次不进消息中心');
-  assert.equal(normal.timers.length, 0);
-
-  const flagged = makeReporter();
-  flagged.report({ appType: 'codex', alerts: [{ kind: 'cache-hit-low' }], flagged: true, lines: flaggedLines });
-  assert.equal(flagged.notifications.length, 1, '被标记轮次记进消息中心');
-  assert.equal(flagged.notifications[0].ev.kind, 'quality');
-  assert.equal(flagged.notifications[0].providerId, null);
-  assert.match(flagged.notifications[0].ev.eventKey, /codex/);
-  assert.match(flagged.notifications[0].ev.eventKey, /cache-hit-low/);
-  assert.equal(flagged.notifications[0].options.silent, true);
-  assert.equal(flagged.notifications[0].ev.body,
-    'Codex 缓存命中 60% · 平时 95% · 偏低 / 首字 5秒 · 平时 7.5秒 / 错误率 0% · 这轮 10 次', '消息正文三行用 / 连接');
-  assert.equal(flagged.sent.length, 1);
-  assert.equal(flagged.sent[0].payload.seconds, 8, '有指标被标时显示 8 秒');
-  assert.equal(flagged.sent[0].payload.restoreInfo, true);
-  assert.equal(flagged.notifications[0].n.read, true);
+  const reporter = makeReporter();
+  reporter.report(normal);
+  assert.equal(reporter.sent.length, 0, '正常轮次不弹气泡（数据只在信息页显示）');
+  assert.equal(reporter.notifications.length, 0, '正常轮次不进消息中心');
+  assert.equal(reporter.timers.length, 0);
+  reporter.report(flagged);
+  assert.equal(reporter.notifications.length, 1, '被标记轮次记进消息中心');
+  assert.equal(reporter.notifications[0].ev.kind, 'quality');
+  assert.equal(reporter.notifications[0].providerId, null);
+  assert.match(reporter.notifications[0].ev.eventKey, /codex/);
+  assert.match(reporter.notifications[0].ev.eventKey, /cache-hit-low/);
+  assert.equal(reporter.notifications[0].options.silent, true);
+  assert.equal(reporter.notifications[0].ev.body, 'Codex 缓存命中 60% · 偏低');
+  assert.equal(reporter.sent.length, 1);
+  assert.equal(reporter.sent[0].payload.seconds, 8);
+  assert.equal(reporter.sent[0].payload.restoreInfo, true);
+  assert.equal(reporter.sent[0].payload.action, 'call-quality-trend');
+  assert.equal(reporter.notifications[0].n.read, true);
 
   // 免打扰时段：正常不弹不记，标记轮次只记消息中心。
   const quiet = makeReporter();
   quiet.sandbox.quiet = true;
-  quiet.report({ appType: 'codex', alerts: [], flagged: false, lines: normalLines });
+  quiet.report(normal);
   assert.equal(quiet.notifications.length, 0);
   assert.equal(quiet.sent.length, 0);
-  quiet.report({ appType: 'codex', alerts: [{ kind: 'error-rate-high' }], flagged: true, lines: flaggedLines });
+  quiet.report(flagged);
   assert.equal(quiet.notifications.length, 1);
   assert.equal(quiet.sent.length, 0, '免打扰不弹气泡');
   assert.equal(quiet.notifications[0].n.read, false);
@@ -373,34 +469,34 @@ test('主进程投递：正常轮次不弹不进消息中心；被标记轮次 8
   // 交接卡片展开：规则相同。
   const handoff = makeReporter();
   handoff.sandbox.handoffJob = { id: 1 };
-  handoff.report({ appType: 'codex', alerts: [], flagged: false, lines: normalLines });
+  handoff.report(normal);
   assert.equal(handoff.notifications.length, 0);
   assert.equal(handoff.sent.length, 0);
-  handoff.report({ appType: 'codex', alerts: [{ kind: 'first-token-slow' }], flagged: true, lines: flaggedLines });
+  handoff.report(flagged);
   assert.equal(handoff.notifications.length, 1);
   assert.equal(handoff.sent.length, 0, '交接卡片展开只进消息中心');
 
   // callQuality 关闭时没有投递。
   const off = makeReporter();
   off.sandbox.config.data.notify.callQuality = false;
-  off.report({ appType: 'codex', alerts: [{ kind: 'error-rate-high' }], flagged: true, lines: flaggedLines });
+  off.report(flagged);
   assert.equal(off.notifications.length, 0);
   assert.equal(off.sent.length, 0);
 
   // 同一拍多个工具同时被标记：后一个气泡排队，消息中心记录不受影响；正常轮次不占队列。
   const queued = makeReporter();
-  queued.report({ appType: 'codex', alerts: [{ kind: 'cache-hit-low' }], flagged: true, lines: flaggedLines });
+  queued.report(flagged);
   assert.equal(queued.sent.length, 1);
   assert.equal(queued.timers.length, 0);
-  queued.report({ appType: 'dsh', alerts: [], flagged: false, lines: normalLines });
+  queued.report({ ...normal, appType: 'dsh' });
   assert.equal(queued.sent.length, 1, '正常轮次不弹也不占队列');
   assert.equal(queued.timers.length, 0);
-  queued.report({ appType: 'dsh', alerts: [{ kind: 'error-rate-high' }], flagged: true, lines: flaggedLines });
+  queued.report({ appType: 'dsh', alerts: [{ kind: 'error-rate-high', errorRate: 0.24 }] });
   assert.equal(queued.notifications.length, 2, '排队不影响消息中心立即记录');
   assert.equal(queued.sent.length, 1, '第二个被标记气泡要等前一个结束');
   assert.equal(queued.timers.length, 1);
   assert.equal(queued.timers[0].ms, 8000 + 800, '每个气泡占 8 秒 + 0.8 秒间隔');
-  queued.report({ appType: 'zcode', alerts: [{ kind: 'first-token-slow' }], flagged: true, lines: flaggedLines });
+  queued.report({ appType: 'zcode', alerts: [{ kind: 'first-token-slow', sessionP50Ms: 32000 }] });
   assert.equal(queued.notifications.length, 3);
   assert.equal(queued.timers.length, 2);
   assert.equal(queued.timers[1].ms, 8000 + 800 + 8000 + 800);

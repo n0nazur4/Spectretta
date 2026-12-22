@@ -60,6 +60,33 @@ button.danger:hover { background: var(--panel-danger-soft); border-color: color-
 .pill { background: var(--color-danger-strong); color: var(--color-surface); border-radius: var(--radius-pill); font-size: var(--font-size-2xs); line-height: 16px; padding: 0 6px; margin-left: auto; }
 .hidden { display: none !important; }
 
+.quality-setting, .quality-trend-heading, .quality-trend-controls {
+  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap;
+}
+.quality-setting > label { flex: 1 1 300px; }
+#call-quality-trend { border-top: 1px solid var(--border); padding-top: 14px; }
+.quality-trend-heading { justify-content: space-between; align-items: flex-start; margin-bottom: 8px; }
+.quality-trend-heading h3, .quality-trend-heading .hint { margin-bottom: 3px; }
+#call-quality-trend-status { margin-bottom: 10px; }
+.quality-charts { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); }
+.quality-chart { margin: 0; min-height: 112px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.quality-chart figcaption { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; font-size: var(--font-size-sm); }
+.quality-chart strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.quality-chart .hint { margin: 20px 0 0; }
+.quality-plot { display: flex; align-items: flex-start; gap: 3px; margin-top: 4px; }
+.quality-plot-area { flex: 1; min-width: 0; }
+.quality-plot svg { display: block; width: 100%; height: 60px; overflow: visible; }
+.quality-plot path { fill: none; vector-effect: non-scaling-stroke; }
+.quality-gridlines { stroke: var(--border); }
+.quality-line { stroke: var(--text); stroke-width: 1.75; }
+.quality-plot circle { fill: var(--text); }
+.quality-hour { fill: transparent; }
+.quality-hour:hover { fill: color-mix(in srgb, var(--text) 12%, transparent); }
+.quality-scale, .quality-axis, .quality-latest { color: var(--muted); font-size: var(--font-size-2xs); font-variant-numeric: tabular-nums; }
+.quality-scale, .quality-axis { display: flex; justify-content: space-between; }
+.quality-scale { flex-direction: column; align-items: flex-end; height: 60px; white-space: nowrap; }
+.quality-latest { margin: 3px 0 0; }
+
 /* 数据源卡片 */
 .prov.off { background: var(--color-soft); opacity: .75; }
 .prov .head { display: flex; align-items: center; gap: 10px; margin-bottom: 2px; }

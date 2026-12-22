@@ -13,7 +13,7 @@ const PET_SEND_CHANNELS = new Set([
   'transfer:open', 'transfer:size',
 ]);
 const PET_INVOKE_CHANNELS = new Set([
-  'activity:now', 'agents:presets', 'config:get', 'config:set', 'dot:enable', 'dot:status',
+  'activity:now', 'agents:presets', 'call-quality:trend', 'config:get', 'config:set', 'dot:enable', 'dot:status',
   'environment:scan', 'import:run',
   'import:summary', 'launch:defaults', 'launch:find', 'launch:test', 'meta', 'module-tree:open',
   'module-tree:read', 'news:check', 'news:presets', 'notifications:list', 'pick-directory', 'pick-file',
@@ -33,7 +33,14 @@ function assertPetChannel(allowed, kind, channel) {
 contextBridge.exposeInMainWorld('pet', {
   assetsDir: path.resolve(__dirname, '..', '..', 'assets').replace(/\\/g, '/'),
   send: (ch, payload) => { assertPetChannel(PET_SEND_CHANNELS, 'send', ch); ipcRenderer.send(ch, payload); },
-  invoke: (ch, payload) => { assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', ch); return ipcRenderer.invoke(ch, payload); },
+  invoke: (ch, payload) => {
+    assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', ch);
+    if (ch === 'call-quality:trend') {
+      if (!isAppPage('settings.html')) throw new Error('仅设置窗口可读取调用质量趋势');
+      return ipcRenderer.invoke(ch);
+    }
+    return ipcRenderer.invoke(ch, payload);
+  },
   dotStatus: () => { assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', 'dot:status'); return ipcRenderer.invoke('dot:status'); },
   dotEnable: () => { assertPetChannel(PET_INVOKE_CHANNELS, 'invoke', 'dot:enable'); return ipcRenderer.invoke('dot:enable'); },
   on: (ch, fn) => {
