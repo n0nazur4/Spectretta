@@ -63,8 +63,7 @@ function loadPetBridge(file, isMainFrame = true) {
     console,
   };
   vm.runInNewContext(preloadSource, context);
-  assert.ok(exposed.pet, 'preload 应暴露 pet 桥');
-  return { pet: exposed.pet, calls };
+  return { ...exposed, calls };
 }
 
 test('renderer 的 pet.send / pet.invoke / pet.on 字面量全部在 preload 白名单内', async () => {
@@ -195,4 +194,37 @@ test('主进程趋势读取独立于开关并仅允许设置窗口的主框架',
   assert.equal(readCount, 0);
   assert.equal(registered({ sender: webContents, senderFrame: webContents.mainFrame, trusted: true }), fixture);
   assert.equal(readCount, 1);
+});
+
+test('监测 preload 只给监测主帧，气泡打开 IPC 接受桥传递的空参数并拒绝其它载荷', async () => {
+  const bridge = loadPetBridge('monitor.html');
+  assert.equal(bridge.pet, undefined);
+  assert.equal(bridge.charRail, undefined);
+  assert.deepEqual(Object.keys(bridge.monitor).sort(), ['close', 'network', 'onView', 'palette', 'quality']);
+  await bridge.monitor.network({ probe: true, appType: 'agy' });
+  await bridge.monitor.quality(); bridge.monitor.close();
+  await bridge.monitor.palette({ ignored: true });
+  assert.deepEqual(bridge.calls.invoke[2], { ch: 'monitor:palette', payload: undefined });
+  assert.equal(bridge.calls.invoke[0].ch, 'monitor:network');
+  assert.equal(bridge.calls.invoke[1].ch, 'monitor:quality');
+  assert.equal(bridge.calls.send[0].ch, 'monitor:close');
+  assert.throws(() => bridge.monitor.onView(null));
+  bridge.monitor.onView(() => {})();
+  assert.deepEqual(bridge.calls.removed, ['monitor:view']);
+  for (const file of ['pet.html', 'settings.html', 'monitor.html.copy']) assert.equal(loadPetBridge(file).monitor, undefined);
+  assert.equal(loadPetBridge('monitor.html', false).monitor, undefined);
+  const source = fs.readFileSync(path.join(ROOT, 'src/main/main.js'), 'utf8');
+  const start = source.indexOf("ipcMain.on('monitor:open-network'");
+  const end = source.indexOf('\n});', start) + 4;
+  let callback, opened = 0;
+  const sender = { mainFrame: {} };
+  vm.runInNewContext(source.slice(start, end), {
+    ipcMain: { on(ch, fn) { callback = fn; } }, petWin: { isDestroyed: () => false, webContents: sender },
+    isTrustedIpcSender: event => event.trusted, monitorWindow: { open(view) { assert.equal(view, 'network'); opened++; } },
+  });
+  const event = { sender, senderFrame: sender.mainFrame, trusted: true };
+  callback(event, undefined); assert.equal(opened, 1);
+  callback(event, {}); callback(event, undefined, undefined);
+  callback({ ...event, senderFrame: {} }); callback({ ...event, trusted: false });
+  assert.equal(opened, 1);
 });

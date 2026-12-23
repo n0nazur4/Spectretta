@@ -983,13 +983,13 @@
     setTimeout(drainNotices, 400);
   }
   function setBubbleAction(action) {
-    const next = action === 'call-quality-trend' ? action : null;
+    const next = action === 'call-quality-trend' || action === 'network-health' ? action : null;
     if (bubbleAction === next) return;
     bubbleAction = next;
     if (next) {
       textBox.setAttribute('role', 'button');
       textBox.tabIndex = 0;
-      textBox.title = '查看24小时调用质量趋势';
+      textBox.title = next === 'network-health' ? '查看网络诊断' : '查看24小时调用质量趋势';
     } else {
       textBox.removeAttribute('role');
       textBox.removeAttribute('tabindex');
@@ -1008,7 +1008,8 @@
       if (noticeLink) window.pet.send('open-external', noticeLink); if (noticeId) window.pet.send('notification:read', noticeId); hideBubble(); return;
     }
     if (bubbleAction) {
-      window.pet.send('open-settings', 'notifications?view=call-quality-trend');
+      if (bubbleAction === 'network-health') window.pet.send('monitor:open-network');
+      else window.pet.send('open-settings', 'notifications?view=call-quality-trend');
       hideBubble();
       return;
     }
@@ -1306,7 +1307,9 @@
     // --base 变了（缩放）→ 档位要重新解析，不能一直用首次算出的档。
     reapplyPortraitTier();
     if (prevCharacter !== character) dismissedRate = null;
-    if (!ap.bubbleOn && bubble.classList.contains('open')) hideBubble();
+    const networkAllowed = d.config.notify?.networkHealth && d.config.notify.bubble !== false;
+    if (!networkAllowed && pendingSay?.action === 'network-health') pendingSay = null;
+    if ((!ap.bubbleOn || (!networkAllowed && bubbleAction === 'network-health')) && bubble.classList.contains('open')) hideBubble();
     else if (bubbleMode === 'info') refreshInfoPages(prevCharacter !== character);
     if (bubble.classList.contains('compact')) fitCompact();
     syncUsageBubble();

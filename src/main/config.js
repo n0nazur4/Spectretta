@@ -89,6 +89,7 @@ function defaultConfig() {
       toolNews: false, toolNewsIntervalMin: 10,
       giftRemindMin: 30,        // 送额度待领取的重复提醒间隔（分钟，0 = 只提醒一次）
       stuckTips: true,          // 额度用完时提示出路（ZCode 重置机会 / Codex credits / 等自动重置）
+      networkHealth: false,
       callQuality: false,       // 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡
       quietHours: '',            // 例如 "23:00-08:00"
       rssFeeds: [],              // { name, url, enabled }

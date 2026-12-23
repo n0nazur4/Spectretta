@@ -11,6 +11,7 @@ const FILES = ['package.json', 'package-lock.json', '.npmrc', '.gitignore', 'sta
   'scripts/test-antigravity-quota.js', 'scripts/test-antigravity-routing.js', 'scripts/test-antigravity-handoff.js',
   'scripts/test-quota-domain.js', 'scripts/test-host-common.js', 'scripts/test-renderer-boundary.js', 'scripts/test-shared-format.js', 'scripts/test-pm-common.js',
   'scripts/test-cc-switch-metrics.js', 'scripts/test-cc-switch-accounts.js', 'scripts/test-call-quality.js', 'scripts/test-call-quality-watch.js', 'scripts/test-call-quality-ui.js',
+  'scripts/test-monitor-window.js', 'scripts/test-network-watch.js', 'scripts/test-network-compare.js', 'scripts/test-network-health.js', 'scripts/test-monitor-ui.js',
   'scripts/test-skill-ui.js',
   'scripts/measure-pet-visual.js', 'scripts/measure-panel-visual.js',
   'build/installer.nsh', 'build/component-setup.ps1', 'scripts/installer-latest.js', 'scripts/build-editions.js',

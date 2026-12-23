@@ -182,6 +182,10 @@ test('气泡停留后连续翻页，悬停暂停，异常页可以打开趋势',
   ctx.bubbleClick();
   assert.deepEqual(sent, [['open-settings', 'notifications?view=call-quality-trend']]);
   assert.equal(hidden, 1);
+  ctx.bubbleAction = 'network-health';
+  ctx.bubbleClick();
+  assert.deepEqual(sent[1], ['monitor:open-network']);
+  assert.equal(hidden, 2);
 });
 
 test('额度页标题中转后缀：第三方追加主机名，官方 / host 为空 / 无对应项不追加', () => {

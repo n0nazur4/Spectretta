@@ -26,6 +26,8 @@ const FULL_BUILD = [
   { id: 'launch-current', label: '打开 Codex', click: () => {} },
   { id: 'handoff', label: '转接到其他工具…', click: () => {} },
   { id: 'notifications', label: '消息记录（2 条未读）', click: () => {} },
+  { id: 'monitor-network', label: '网络诊断', click: () => {} },
+  { id: 'monitor-quality', label: '调用质量', click: () => {} },
   { id: 'project-menu', label: '项目与架构', submenu: [
     { id: 'project-progress', label: '项目进度…', click: () => {} },
     { id: 'project-modules', label: '模块进度…', click: () => {} },
@@ -93,6 +95,11 @@ test('模型：交接进行中 + 有来源，出现交接组 / 动作组 / 项�
   assert.equal(all.find((i) => i.id === 'notifications').icon, '📨');
   assert.equal(all.find((i) => i.id === 'project-menu').icon, '📊');
   assert.equal(all.find((i) => i.id === 'settings').icon, '⚙️');
+  const { groups: basicGroups, clicks: basicClicks } = loadModel({ build: FULL_BUILD.filter(item => item.id !== 'project-menu'), pm: false, handoff: false });
+  for (const id of ['monitor-network', 'monitor-quality']) {
+    assert.ok(basicGroups.some(group => group.items.some(item => item.id === id && item.icon)));
+    assert.equal(typeof basicClicks.get(id), 'function');
+  }
   assert.equal(all.find((i) => i.id === 'pet-hide').icon, '🙈');
   assert.equal(new Set(ids).size, ids.length, 'id 全局唯一');
   assert.equal(typeof clicks.get('handoff-copy'), 'function', '交接动作进 Map');

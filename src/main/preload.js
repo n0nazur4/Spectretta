@@ -6,7 +6,7 @@ const { pathToFileURL } = require('node:url');
 const PET_SEND_CHANNELS = new Set([
   'appearance:set', 'charrail:leave', 'charrail:summon', 'context-menu',
   'drag:end', 'drag:move', 'drag:start', 'gift:claim', 'handoff:action', 'launch',
-  'menu:prepare', 'mouse:ignore', 'notification:read', 'notifications:clear', 'notifications:read',
+  'menu:prepare', 'monitor:open-network', 'mouse:ignore', 'notification:read', 'notifications:clear', 'notifications:read',
   'open-agent-map', 'open-external', 'open-settings', 'panel:close', 'panel:project', 'panel:ready',
   'panel:size', 'panel:toggle', 'pet:box', 'pet:bubble', 'pet:frame-pending', 'pet:frame-ready',
   'pet:ready', 'pet:recover', 'quit', 'refresh', 'settings:close-confirm', 'transfer:close',
@@ -30,7 +30,10 @@ const PET_EVENTS = new Set([
 function assertPetChannel(allowed, kind, channel) {
   if (typeof channel !== 'string' || !allowed.has(channel)) throw new Error(`pet.${kind} 未放行的通道: ${String(channel)}`);
 }
-contextBridge.exposeInMainWorld('pet', {
+const isAppPage = (file) => process.isMainFrame
+  && window.location.href.split(/[?#]/, 1)[0] === pathToFileURL(path.resolve(__dirname, '..', 'renderer', file)).href;
+const monitorPage = isAppPage('monitor.html');
+if (!monitorPage) contextBridge.exposeInMainWorld('pet', {
   assetsDir: path.resolve(__dirname, '..', '..', 'assets').replace(/\\/g, '/'),
   send: (ch, payload) => { assertPetChannel(PET_SEND_CHANNELS, 'send', ch); ipcRenderer.send(ch, payload); },
   invoke: (ch, payload) => {
@@ -52,9 +55,7 @@ contextBridge.exposeInMainWorld('pet', {
 });
 
 // 面板与 Agent 架构窗口共用同一套只读项目状态读取器；其他窗口不暴露。
-// 页面地址可能带 hash/查询，用前缀匹配而不是全等。
-const isAppPage = (file) => process.isMainFrame
-  && window.location.href.startsWith(pathToFileURL(path.resolve(__dirname, '..', 'renderer', file)).href);
+
 if (isAppPage('panel.html') || isAppPage('agentmap.html')) {
   contextBridge.exposeInMainWorld('projectPanel', {
     read: (directory, options) => ipcRenderer.invoke('project:read', directory, options),
@@ -63,6 +64,21 @@ if (isAppPage('panel.html') || isAppPage('agentmap.html')) {
       if (typeof id !== 'string' || !/^[TE]-[a-z0-9-]{1,48}$/i.test(id)) return false;
       clipboard.writeText(id);
       return true;
+    },
+  });
+}
+
+if (monitorPage) {
+  contextBridge.exposeInMainWorld('monitor', {
+    network: (options) => ipcRenderer.invoke('monitor:network', options),
+    quality: () => ipcRenderer.invoke('monitor:quality'),
+    palette: () => ipcRenderer.invoke('monitor:palette'),
+    close: () => ipcRenderer.send('monitor:close'),
+    onView(fn) {
+      if (typeof fn !== 'function') throw new TypeError('请选择视图回调');
+      const listener = (_event, view) => { if (view === 'network' || view === 'quality') fn(view); };
+      ipcRenderer.on('monitor:view', listener);
+      return () => ipcRenderer.removeListener('monitor:view', listener);
     },
   });
 }
@@ -121,7 +137,7 @@ const charRailOn = (ch, fn) => {
   ipcRenderer.on(ch, handler);
   return () => ipcRenderer.removeListener(ch, handler);
 };
-contextBridge.exposeInMainWorld('charRail', {
+if (!monitorPage) contextBridge.exposeInMainWorld('charRail', {
   ready: () => ipcRenderer.send('charrail:ready'),
   resize: (size) => ipcRenderer.send('charrail:resize', {
     width: Math.max(1, Math.round(Number(size && size.width) || 0)),

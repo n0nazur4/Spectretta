@@ -54,6 +54,8 @@ const EDITION = require('./edition');
 const components = require('./components');
 const { createUpdater, scheduleUpdateChecks } = require('./updater');
 const updateLifecycle = require('./update-lifecycle');
+const { createMonitorWindow, monitorBounds } = require('./monitor-window');
+const { createNetworkWatch } = require('./network-watch');
 const { createCallQualityWatch } = require('./call-quality-watch');
 const { alertLines, ALERT_METRICS, recentReports, reportableAlerts } = require('./call-quality');
 const { readCallQualityTrend, QUALITY_APPS } = require('./cc-switch-metrics');
@@ -1092,6 +1094,65 @@ function checkUpdatesOnResume() {
   }
 }
 function publicConfig() { return redactConfigForRenderer(config.data); }
+let networkHealth = null;
+let networkShutdown = null, networkShutdownDone = false;
+let networkWatch = null;
+let networkTimer = null;
+function readNetwork(options) {
+  networkHealth ??= require('./network-health').createNetworkHealth({ userData: resolvedUserData });
+  return networkHealth.read(options);
+}
+const monitorWindow = createMonitorWindow({
+  BrowserWindow, ipcMain, readNetwork, readQuality: readCallQualityTrend,
+  readPalette: () => Object.fromEntries(CHARACTERS.map(({ id, colors }) => [id, colors.slice()])),
+  getBounds() {
+    if (petWin && !petWin.isDestroyed()) {
+      return monitorBounds(screen.getDisplayMatching(petWin.getBounds()).workArea, panelPlace);
+    }
+    const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    return monitorBounds(area, (w, h) => ({ x: area.x + area.width - w, y: area.y + area.height - h }));
+  },
+});
+ipcMain.on('monitor:open-network', (event, ...args) => {
+  if (args.length > 1 || args[0] !== undefined || !petWin || petWin.isDestroyed() || event.sender !== petWin.webContents ||
+      !event.senderFrame || event.senderFrame !== event.sender.mainFrame || !isTrustedIpcSender(event)) return;
+  monitorWindow.open('network');
+});
+function networkAlertAllowed() {
+  const nc = config.data.notify;
+  return !quitting && nc.networkHealth === true && nc.bubble !== false && config.data.appearance.bubbleOn &&
+    !notifyEngine.inQuietHours(nc.quietHours) && petReady && petWin && !petWin.isDestroyed() && petWin.isVisible() &&
+    !handoffJob && !(lastHandoffJob && !lastHandoffJob.closed) && !transferDialog &&
+    !charRailOverlay.open && !pendingNotices.length && (!petBubbleState.open || petBubbleState.mode === 'usage-rate');
+}
+function showNetworkAlert({ failures, recoveries }) {
+  const names = list => list.map(row => row.label || callQualityAppLabel(row.appType)).join('、');
+  const summary = failures.length ? names(failures) + ' 连续报错' : names(recoveries) + ' 已恢复';
+  const detail = failures.length ? (failures[0].reason || '请求失败') +
+    (recoveries.length ? ' · ' + names(recoveries) + ' 已恢复' : '') : '已收到成功的模型输出';
+  sendPet('cmd', { name: 'say', seconds: 8, action: 'network-health', lines: [
+    { t: summary, s: 'A' }, { t: detail, s: 'C' }, { t: '查看网络诊断', s: 'C' },
+  ] });
+}
+function stopNetworkWatch() {
+  clearInterval(networkTimer);
+  networkTimer = null;
+  networkWatch?.close();
+  networkWatch = null;
+}
+function syncNetworkWatch() {
+  if (config.data.notify.networkHealth !== true) { stopNetworkWatch(); return; }
+  if (networkWatch) return;
+  networkWatch = createNetworkWatch({
+    read: readNetwork, activeApps: activeCallQualityApps, canAlert: networkAlertAllowed, notify: showNetworkAlert,
+    history: state.data.networkAlertHistory,
+    persist(history) { state.data.networkAlertHistory = history; state.saveSoon(); },
+  });
+  const watch = networkWatch;
+  const tick = () => watch.tick().catch(e => log('network-watch', e.message));
+  networkTimer = setInterval(tick, 60000);
+  tick();
+}
 // ---------- T-347 调用质量观察（默认关闭；仅 notify.callQuality 打开时创建） ----------
 let callQualityWatch = null;
 let callQualityBubbleFreeAt = 0;
@@ -3073,6 +3134,8 @@ function buildMenuTemplate() {
     ],
     [{ id: 'appearance', label: '外观与开关', submenu: appearanceItems }],
     [
+      { id: 'monitor-network', label: '网络诊断', click: () => monitorWindow.open('network') },
+      { id: 'monitor-quality', label: '调用质量', click: () => monitorWindow.open('quality') },
       // 项目相关入口收进一个子菜单：托盘和右键都只占一行，三处入口按固定顺序排列
       ...(canUsePm() ? [{ id: 'project-menu', label: '项目与架构', submenu: [
         { id: 'project-progress', label: '项目进度…', click: () => openProjectPanel() },
@@ -3144,7 +3207,7 @@ function petMenuTemplate() {
       ...(typeof currentHandoffSource === 'function' && currentHandoffSource() && handoffEntry ? [handoffEntry] : []), // 🔁 转接到其他工具…
       pick('notifications'), // 📨 消息记录
     ].filter(Boolean),
-    [pick('project-menu')].filter(Boolean), // 📊 项目与架构（无 PM 时整组不出现）
+    [pick('monitor-network'), pick('monitor-quality'), pick('project-menu')].filter(Boolean),
     [
       pick('settings'), // ⚙️ 设置…
       { id: 'pet-hide', label: '隐藏桌宠', click: () => setPetVisible(false) }, // 🙈 隐藏桌宠
@@ -3165,7 +3228,7 @@ function joinMenuGroups(groups) {
 const PET_MENU_ICONS = {
   'handoff-copy': '📋', 'handoff-returned': '✅', 'handoff-close': '⏹', 'handoff-cancel': '❌',
   headpat: '✋', 'pet-say': '💬', 'launch-current': '🚀', handoff: '🔁', notifications: '📨',
-  'project-menu': '📊', settings: '⚙️', 'pet-hide': '🙈',
+  'monitor-network': '🌐', 'monitor-quality': '📈', 'project-menu': '📊', settings: '⚙️', 'pet-hide': '🙈',
 };
 // 自绘右键菜单模型：从 petMenuTemplate() 生成可序列化结构 { groups:[{ items:[...] }] }，
 // 并把 id -> click 收进一个 Map（每次打开重建，动作函数留在主进程，不进渲染端）。
@@ -4557,9 +4620,11 @@ ipcMain.on('petmenu:resize', (e, size) => {
   const height = Math.max(1, Math.round(Number(size && size.height) || 0));
   if (petMenuFallbackTimer) { clearTimeout(petMenuFallbackTimer); petMenuFallbackTimer = null; }
   const pet = petRect();
-  const place = geometry.petMenuPlace({ anchor: petMenuAnchor, size: { width, height }, workArea: areaFor(displayFor(pet)), pet });
+  const workArea = areaFor(displayFor(pet));
+  const sizeClamped = { width: Math.min(width, workArea.width), height: Math.min(height, workArea.height) };
+  const place = geometry.petMenuPlace({ anchor: petMenuAnchor, size: sizeClamped, workArea, pet });
   const wasShown = petMenuWin.isVisible();
-  petMenuWin.setBounds({ x: place.x, y: place.y, width, height });
+  petMenuWin.setBounds({ x: place.x, y: place.y, ...sizeClamped });
   if (!wasShown) { petMenuWin.show(); petMenuWin.focus(); }
 });
 ipcMain.on('petmenu:run', (e, id) => {
@@ -5125,6 +5190,7 @@ ipcMain.handle('config:set', (e, next) => {
   if (next.autostart !== undefined && !dataDirArg) setAutostart(next.autostart);
   if (next.refresh) scheduleRefresh();
   if (next.notify) {
+    if (previous.notify?.networkHealth !== config.data.notify.networkHealth) syncNetworkWatch();
     const wasCallQualityOn = !!(previous.notify && previous.notify.callQuality);
     if (callQualityEnabled()) ensureCallQualityWatch();
     else if (wasCallQualityOn && callQualityWatch) {
@@ -5594,6 +5660,23 @@ app.on('before-quit', (event) => {
   }
   quitting = true;
   stopUpdateChecks?.();
+  stopNetworkWatch();
+  // Keep Electron alive until comparison child processes and temporary files are released.
+  if (networkHealth && !networkShutdownDone) {
+    event.preventDefault();
+    if (!networkShutdown) {
+      let timeout;
+      networkShutdown = Promise.race([
+        Promise.resolve().then(() => networkHealth.close()).catch(() => {}),
+        new Promise(resolve => { timeout = setTimeout(resolve, 8000); }),
+      ]).finally(() => {
+        clearTimeout(timeout);
+        networkShutdownDone = true;
+        app.quit();
+      });
+    }
+  }
+  monitorWindow.close();
   closePanel();
   try { windowScan.close(); } catch (_) { /* 已退出 */ }
   try { sessionScan.close(); } catch (_) { /* 已退出 */ }
@@ -5716,6 +5799,7 @@ app.whenReady().then(() => {
   setInterval(updateScreenAreas, 5000);
   setInterval(checkQuotaResets, 15000);
   setInterval(checkGiftReminders, 60000);
+  syncNetworkWatch();
   if (callQualityEnabled()) ensureCallQualityWatch();
   setInterval(() => { try { callQualityTick(); } catch (e) { log('call-quality error', e.message); } }, 60000);
   powerMonitor.on('resume', () => setTimeout(() => refreshAll({ force: true, reason: 'resume' }), 5000));

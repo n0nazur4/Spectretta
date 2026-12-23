@@ -1,7 +1,7 @@
 {
   "name": "ai-pet",
   "productName": "Spectretta",
-  "version": "2.0.49",
+  "version": "2.0.50",
   "description": "Spectretta: Windows desktop quota monitor with optional extensions",
   "main": "src/main/main.js",
   "private": true,
@@ -12,7 +12,7 @@
   "scripts": {
     "start": "electron .",
     "pack": "node scripts/pack.js",
-    "test": "node --test scripts/test-behavior.js scripts/test-data.js scripts/test-release.js scripts/test-geometry.js scripts/test-skills.js scripts/test-module-tree.js scripts/test-pet-visual.js scripts/test-panel-visual.js scripts/test-panel-motion.js scripts/test-transfer-ui.js scripts/test-portrait-tier.js scripts/test-portrait-state.js scripts/test-portrait-gate.js scripts/test-portrait-sessions.js scripts/test-panel-incremental.js scripts/test-settings-visual.js scripts/test-pet-window.js scripts/test-pet-bubble.js scripts/test-agentmap-git.js scripts/test-charrail-tip.js scripts/test-host-execution.js scripts/test-project-status-trees.js scripts/test-agentmap-quota.js scripts/test-pet-menu.js scripts/test-update.js scripts/test-schlenk-package.js scripts/test-dot-package.js scripts/test-dot-runtime.js scripts/test-dot-guide.js scripts/test-schlenk-install.cjs scripts/test-schlenk-runtime.js scripts/test-relay-discovery.js scripts/test-harness-quota.js scripts/test-antigravity-quota.js scripts/test-antigravity-routing.js scripts/test-antigravity-handoff.js scripts/test-session-context.js scripts/test-codex-sessions.js scripts/test-pet-display-recovery.js scripts/test-panel-project-binding.js scripts/test-quota-domain.js scripts/test-host-common.js scripts/test-renderer-boundary.js scripts/test-shared-format.js scripts/test-pm-common.js scripts/test-cc-switch-metrics.js scripts/test-cc-switch-accounts.js scripts/test-call-quality.js scripts/test-call-quality-watch.js scripts/test-call-quality-ui.js",
+    "test": "node --test scripts/test-behavior.js scripts/test-data.js scripts/test-release.js scripts/test-geometry.js scripts/test-skills.js scripts/test-module-tree.js scripts/test-pet-visual.js scripts/test-panel-visual.js scripts/test-panel-motion.js scripts/test-transfer-ui.js scripts/test-portrait-tier.js scripts/test-portrait-state.js scripts/test-portrait-gate.js scripts/test-portrait-sessions.js scripts/test-panel-incremental.js scripts/test-settings-visual.js scripts/test-pet-window.js scripts/test-pet-bubble.js scripts/test-agentmap-git.js scripts/test-charrail-tip.js scripts/test-host-execution.js scripts/test-project-status-trees.js scripts/test-agentmap-quota.js scripts/test-pet-menu.js scripts/test-update.js scripts/test-schlenk-package.js scripts/test-dot-package.js scripts/test-dot-runtime.js scripts/test-dot-guide.js scripts/test-schlenk-install.cjs scripts/test-schlenk-runtime.js scripts/test-relay-discovery.js scripts/test-harness-quota.js scripts/test-antigravity-quota.js scripts/test-antigravity-routing.js scripts/test-antigravity-handoff.js scripts/test-session-context.js scripts/test-codex-sessions.js scripts/test-pet-display-recovery.js scripts/test-panel-project-binding.js scripts/test-quota-domain.js scripts/test-host-common.js scripts/test-renderer-boundary.js scripts/test-shared-format.js scripts/test-pm-common.js scripts/test-cc-switch-metrics.js scripts/test-cc-switch-accounts.js scripts/test-call-quality.js scripts/test-call-quality-watch.js scripts/test-call-quality-ui.js scripts/test-monitor-window.js scripts/test-network-watch.js scripts/test-network-compare.js scripts/test-network-health.js scripts/test-monitor-ui.js",
     "test:panel": "node scripts/test-panel-project-binding.js",
     "test:skills-ui": "electron scripts/test-skill-ui.js",
     "dist": "node scripts/build-editions.js",
@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "electron-updater": "^6.8.11",
+    "js-yaml": "4.3.2",
     "koffi": "^3.3.2"
   },
   "devDependencies": {

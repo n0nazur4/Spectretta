@@ -173,6 +173,8 @@
       <label title="模型 / 工具更新及额度预告"><input type="checkbox" data-n="toolNews"> 工具更新与额度预告</label>
       <div id="news-presets" class="hidden" style="margin-left:1.6em" aria-label="工具更新预设源"></div>
       <label>赠送额度隔多久再提醒 <input type="number" data-n="giftRemindMin" min="0" max="1440" step="5" style="width:64px"> 分钟（0 = 只提醒一次）</label>
+      <label><input type="checkbox" data-n="networkHealth"> 网络异常提醒</label>
+      <p class="hint">最近用过的工具连续报错时，检查连接并用桌宠气泡提醒。点气泡可查看网络诊断。</p>
       <div class="quality-setting">
         <label title="读 CC Switch 的请求日志（只读）"><input type="checkbox" data-n="callQuality"> 调用质量：在气泡信息页直接显示缓存命中率、首字延迟和错误率，偏低、偏慢或偏高时弹出气泡</label>
         <button id="call-quality-open" type="button" aria-controls="call-quality-trend" aria-expanded="false">查看24小时趋势</button>

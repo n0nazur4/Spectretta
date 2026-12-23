@@ -2455,6 +2455,8 @@ test('tray and right-click menus only list tools that exist locally, three dead 
   const ctx = mk();
   currentAvailable = false;
   vm.runInContext(source.slice(source.indexOf('function buildMenuTemplate('), source.indexOf('function updateTrayMenu(')), ctx);
+  const monitored = [];
+  ctx.monitorWindow = { open: (view) => monitored.push(view) };
   const trayAbsent = vm.runInContext('buildMenuTemplate()', ctx);
   const petAbsent = vm.runInContext('petMenuTemplate()', ctx);
   const rows = (m) => m.filter((x) => x.type !== 'separator').length;
@@ -2462,13 +2464,16 @@ test('tray and right-click menus only list tools that exist locally, three dead 
   assert.equal(trayAbsent.some((m) => m.label === '🚀 打开其他…'), false, '没有可确认入口时不留空的「打开其他」子菜单');
   assert.equal(trayAbsent.some((m) => m.label === '🔁 转接到其他工具…'), false, '没有可转接的工具时不挂「转接」入口');
   assert.equal(petAbsent.some((m) => String(m.label || '').startsWith('🚀') || m.label === '🔁 转接到其他工具…'), false, '右键同样不出现死入口');
-  // 最早三个入口无条件占行，托盘顶层 26 行（22 功能项 + 4 分隔线）；入口按存在性挂载后 23 行（19 功能项）；外观与开关收进子菜单后 12 行（10 功能项）。
-  assert.equal(trayAbsent.length, 12, '工具全缺失时托盘顶层行数（改前同场景为 26；外观与开关收进子菜单前为 23）');
-  assert.equal(rows(trayAbsent), 10, '工具全缺失时托盘功能项数（改前同场景为 22；外观与开关收进子菜单前为 19，收进去的 10 行见外观子菜单）');
-  // 工具缺失时右键自绘菜单：快捷组「摸摸头/说句话/消息记录」3 行 + 项目 1 行 + 「设置…/隐藏桌宠」2 行，组间 2 条分隔线 = 8 行。
-  // （T-105 前右键直接复用 buildMenuTemplate 的整段，工具组为空时 6 行含 1 条分隔线）
-  assert.equal(petAbsent.length, 8, '工具全缺失时右键 8 行（3 快捷 + 1 项目 + 2 设置 + 2 分隔线）');
+  assert.equal(trayAbsent.length, 14, '含两个独立监测入口与两条分隔线');
+  assert.equal(rows(trayAbsent), 12);
+  assert.equal(petAbsent.length, 10, '3 快捷 + 2 监测 + 1 项目 + 2 设置 + 2 分隔线');
+  for (const menu of [trayAbsent, petAbsent]) {
+    const actions = menu.filter(item => item.id?.startsWith('monitor-'));
+    assert.deepEqual(Array.from(actions, item => item.label), ['网络诊断', '调用质量']);
+    actions.forEach(item => item.click());
+  }
 
+  assert.deepEqual(monitored, ['network', 'quality', 'network', 'quality']);
   currentAvailable = true;
   const trayPresent = vm.runInContext('buildMenuTemplate()', ctx);
   assert.equal(trayPresent.length - trayAbsent.length, 4, '装了工具后托盘多出 打开当前/打开其他/转接 三行，外加工具组与前一组之间的 1 条分隔线（工具缺失时该组为空、不占位）');
@@ -2485,12 +2490,12 @@ test('tray and right-click menus only list tools that exist locally, three dead 
   const trayMsg = trayPresent.find((m) => m.id === 'notifications');
   assert.match(trayMsg.label, /消息记录/);
   trayMsg.click(); assert.deepEqual(opened, ['notifications'], '保留入口点击行为在册：消息记录进设置的通知页');
-  assert.equal(rows(trayPresent), 13, '工具齐全时托盘功能项数（外观与开关收进子菜单前为 22；少掉的 9 行是外观 10 行并成 1 行）');
+  assert.equal(rows(trayPresent), 15, '工具齐全时托盘功能项数（外观与开关收进子菜单前为 22；少掉的 9 行是外观 10 行并成 1 行）');
 
   const petPresent = vm.runInContext('petMenuTemplate()', ctx);
-  // 工具齐全时右键 9 行：快捷组「摸摸头/说句话/打开当前工具/消息记录」4 行 + 项目 1 行 + 「设置…/隐藏桌宠」2 行 + 2 条分隔线；
+  // 工具齐全时右键含两个监测入口和以下 9 行：快捷组「摸摸头/说句话/打开当前工具/消息记录」4 行 + 项目 1 行 + 「设置…/隐藏桌宠」2 行 + 2 条分隔线；
   // 「打开其他…」不再进右键（只在托盘），「转接」仍要前台有工具才出现。
-  assert.equal(petPresent.length, 9, '工具齐全时右键 9 行（4 快捷 + 1 项目 + 2 设置 + 2 分隔线）');
+  assert.equal(petPresent.length, 11, '4 快捷 + 2 监测 + 1 项目 + 2 设置 + 2 分隔线');
   assert.ok(petPresent.some((m) => m.id === 'launch-current'), '右键保留「打开当前工具」');
   assert.equal(petPresent.some((m) => m.id === 'launch-others'), false, '右键不重复「打开其他…」');
   assert.equal(petPresent.some((m) => m.id === 'handoff'), false, '右键的「转接」仍要前台有工具才出现');
@@ -7432,8 +7437,8 @@ test('T-093 菜单收敛不丢条目：可点击叶子数与基线 buildMenuTemp
     const now = t093Leaves(vm.runInContext('buildMenuTemplate()', nowCtx));
     const then = t093Leaves(vm.runInContext('buildMenuTemplate()', thenCtx));
     // T-100 在「项目与架构」子菜单新增 Agent 架构图入口：PM 可用时叶子数恰好多 1，不可用时不变。
-    const expected = combo.canPm ? then.length + 1 : then.length;
-    assert.equal(now.length, expected, combo.name + ' 改动后叶子数 = 基线 ' + then.length + (combo.canPm ? ' + 1 个新增架构入口' : ''));
+    const expected = then.length + 2 + (combo.canPm ? 1 : 0);
+    assert.equal(now.length, expected, combo.name + ' 改动后叶子数 = 两个监测入口 + 基线 ' + then.length + (combo.canPm ? ' + 1 个新增架构入口' : ''));
   }
 });
 

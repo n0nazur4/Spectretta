@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'">
+  <title>Spectretta · 运行监测</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="monitor.css">
+  <script src="monitor-charts.js" defer></script>
+  <script src="monitor-compare.js" defer></script>
+  <script src="monitor-theme.js" defer></script>
+  <script src="monitor.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 13h4l3-8 5 15 3-10 2 3h3"/></svg></span>
+      <strong class="brand">Spectretta</strong><span class="brand-caption">运行监测</span>
+      <select id="color-mode" aria-label="监测配色"><option value="model">跟随模型</option><option value="unified">统一配色</option></select>
+      <button id="close" class="icon" aria-label="关闭窗口" title="关闭 (Esc)"><svg viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></svg></button>
+    </header>
+    <div class="toolbar">
+      <div role="tablist" aria-label="监测视图">
+        <button role="tab" id="tab-network" aria-controls="page" data-view="network">网络诊断</button>
+        <button role="tab" id="tab-quality" aria-controls="page" data-view="quality">调用质量</button>
+      </div>
+      <button id="refresh" class="icon" title="刷新当前页" aria-label="刷新当前页"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1.5 7.5M20 4v6h-6"/></svg></button>
+    </div>
+    <div id="page" role="tabpanel" tabindex="0"><div id="notice" role="status"></div><div id="content"></div></div>
+    <footer><span id="source"></span><span id="stamp"></span></footer>
+  </main>
+</body>
+</html>

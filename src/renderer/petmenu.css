@@ -21,6 +21,9 @@
 
 html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
 body {
+  max-height: 100vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
   font-family: var(--font-sans);
   user-select: none;
   -webkit-user-select: none;
